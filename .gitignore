@@ -1,0 +1,15 @@
+.gradle/
+.kotlin/
+.idea/
+**/build/
+local.properties
+*.iml
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.pems
+*.pem
+*.key
+*signing*.properties
+release.keystore*

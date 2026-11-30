@@ -1,0 +1,92 @@
+name: Android release
+on:
+  push:
+    branches: [arena/5d71cd70-issue-and-feature-tracking-app]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  android-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      GITHUB_READ_CLIENT_ID: ${{ vars.GITHUB_READ_CLIENT_ID }}
+      GITHUB_WRITE_CLIENT_ID: ${{ vars.GITHUB_WRITE_CLIENT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: gradle/actions/wrapper-validation@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+      - uses: android-actions/setup-android@v3
+        id: setup-sdk
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
+      - name: Check release signing configuration
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          missing=0
+          for key in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [[ -z "${!key}" ]]; then
+              echo "::error::Add repository Actions secret $key (Settings > Secrets and variables > Actions). Fork PRs cannot access repository secrets; use a trusted branch or workflow_dispatch."
+              missing=1
+            fi
+          done
+          exit "$missing"
+      - name: Unit tests and lint
+        if: ${{ !cancelled() && steps.setup-sdk.outcome == 'success' }}
+        run: ./gradlew --no-daemon :app:testReleaseUnitTest :app:lintRelease
+      - name: Build and verify signed release APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          umask 077
+          export ANDROID_KEYSTORE_PATH
+          ANDROID_KEYSTORE_PATH="$(mktemp "$RUNNER_TEMP/release.XXXXXXXX.keystore")"
+          log="$(mktemp "$RUNNER_TEMP/release.XXXXXXXX.log")"
+          trap 'rm -f -- "$ANDROID_KEYSTORE_PATH" "$log"' EXIT
+          if ! printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH" 2>/dev/null || [[ ! -s "$ANDROID_KEYSTORE_PATH" ]]; then
+            echo '::error::ANDROID_KEYSTORE_BASE64 is not a valid nonempty base64 payload.'
+            exit 1
+          fi
+          unset ANDROID_KEYSTORE_BASE64
+          if ! ./gradlew --no-daemon --no-build-cache --no-scan :app:assembleRelease > "$log" 2>&1; then
+            echo '::error::Release assembly failed. Check the lint/test results and verify the keystore and the three matching signing values. Signing-task output is intentionally withheld.'
+            exit 1
+          fi
+          apk=app/build/outputs/apk/release/app-release.apk
+          if [[ ! -s "$apk" ]] || ! "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk" >/dev/null 2>&1; then
+            echo '::error::The release APK is missing or did not pass signature verification.'
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: github-tracker-release-apk-1.0.0-1
+          path: app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: android-check-reports
+          path: |
+            app/build/reports/lint-results-release.*
+            app/build/reports/tests/testReleaseUnitTest/
+            app/build/test-results/testReleaseUnitTest/TEST-*.xml
+          if-no-files-found: ignore

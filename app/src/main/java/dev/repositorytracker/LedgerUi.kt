@@ -1,0 +1,389 @@
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+package dev.repositorytracker
+
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.browser.customtabs.CustomTabsIntent
+import androidx.core.net.toUri
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.AsyncImage
+import kotlinx.coroutines.flow.collect
+import java.text.DateFormat
+import java.util.Date
+
+@Composable
+fun LedgerApp(vm: LedgerViewModel) {
+    val data by vm.workspace.collectAsStateWithLifecycle()
+    val prefs by vm.preferences.collectAsStateWithLifecycle()
+    val ready by vm.ready.collectAsStateWithLifecycle()
+    val online by vm.online.collectAsStateWithLifecycle()
+    val selection by vm.repoId.collectAsStateWithLifecycle()
+    val sync by vm.sync.collectAsStateWithLifecycle()
+    val readAuth by vm.readAuth.collectAsStateWithLifecycle()
+    val writeAuth by vm.writeAuth.collectAsStateWithLifecycle()
+    val device by vm.code.collectAsStateWithLifecycle()
+    val busy by vm.authBusy.collectAsStateWithLifecycle()
+    val error by vm.authError.collectAsStateWithLifecycle()
+    val matching = data.user?.id == prefs.active && data.user != null
+    val repo = data.repos.firstOrNull { it.id == selection }.takeIf { matching }
+    var settingsOpen by rememberSaveable { mutableStateOf(false) }
+    val snack = remember { SnackbarHostState() }
+    val context = LocalContext.current
+    LaunchedEffect(vm) { vm.messages.collect { snack.showSnackbar(it) } }
+    BackHandler(repo != null && !settingsOpen) { vm.back() }
+    Scaffold(containerColor = MaterialTheme.colorScheme.background, snackbarHost = { SnackbarHost(snack) }) { outer ->
+        Box(Modifier.fillMaxSize().padding(outer), contentAlignment = Alignment.TopCenter) {
+            when {
+                !ready || prefs.active != null && !matching -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                !matching -> Welcome(online, busy, { vm.authenticate(false) }, vm::sample)
+                repo == null -> key(prefs.active) {
+                    Home(data, sync, online, readAuth, { settingsOpen = true }, { vm.refresh() }, vm::open) { vm.authenticate(false) }
+                }
+                else -> key(repo.key) { RepositoryScreen(vm, repo, data, prefs, online, readAuth, writeAuth, sync) }
+            }
+        }
+    }
+    if (settingsOpen && matching) ModalBottomSheet(onDismissRequest = { settingsOpen = false }) {
+        val user = data.user ?: return@ModalBottomSheet
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Heading("Workspace settings")
+            Text(if (user.id == SAMPLE) "Sample workspace · local only" else "Signed in as @${user.username}")
+            if (user.id != SAMPLE) {
+                SwitchRow("Automatic GitHub refresh", "Refresh repositories and opened issue lists in the background.", prefs.auto, vm::toggleAuto)
+                SwitchRow("Include pull requests", "Show pull requests in the imported issue list.", prefs.pulls, vm::togglePulls)
+                HorizontalDivider()
+                Text("GitHub issue creation", style = MaterialTheme.typography.titleMedium)
+                Text(if (writeAuth) "Enabled. Every new GitHub issue still needs your confirmation." else "Off by default. Enable only if you want to publish local heavy bugs.")
+                if (writeAuth) OutlinedButton(onClick = { vm.signOut(true) }) { Text("Disable issue creation") }
+                else OutlinedButton(onClick = { settingsOpen = false; vm.authenticate(true) }, enabled = online && BuildConfig.GITHUB_WRITE_CLIENT_ID.isNotBlank()) { Text("Authorize issue creation") }
+                if (BuildConfig.GITHUB_WRITE_CLIENT_ID.isBlank()) Text("Issue creation is not configured in this build.", style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = { settingsOpen = false; vm.authenticate(false) }, enabled = online) { Text("Reconnect or switch account") }
+            } else Button(onClick = { settingsOpen = false; vm.authenticate(false) }, enabled = online) { Text("Connect GitHub") }
+            TextButton(onClick = { settingsOpen = false; vm.signOut() }) { Text(if (user.id == SAMPLE) "Leave sample workspace" else "Sign out") }
+        }
+    }
+    device?.let { ticket ->
+        AlertDialog(onDismissRequest = vm::cancelAuth, title = { Text("Authorize on GitHub") },
+            text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("Copy this one-time code, open GitHub in your browser, and enter the code there.")
+                Text(ticket.code, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+                OutlinedButton(onClick = {
+                    context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("GitHub device code", ticket.code))
+                }) { Text("Copy code") }
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                Text("Waiting for GitHub authorization…", style = MaterialTheme.typography.bodySmall)
+            } }, confirmButton = { Button(onClick = { openLink(context, ticket.url) }) { Text("Open GitHub") } },
+            dismissButton = { TextButton(onClick = vm::cancelAuth) { Text("Cancel") } })
+    }
+    if (busy && device == null) AlertDialog(onDismissRequest = vm::cancelAuth, title = { Text("Connecting to GitHub") },
+        text = { LinearProgressIndicator(Modifier.fillMaxWidth()) }, confirmButton = { TextButton(onClick = vm::cancelAuth) { Text("Cancel") } })
+    error?.let { AlertDialog(onDismissRequest = vm::cancelAuth, title = { Text("GitHub connection") }, text = { Text(it) },
+        confirmButton = { TextButton(onClick = vm::cancelAuth) { Text("OK") } }) }
+}
+
+@Composable
+private fun Welcome(online: Boolean, busy: Boolean, connect: () -> Unit, sample: () -> Unit) {
+    Column(Modifier.widthIn(max = 580.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp)) {
+        Brand()
+        Hero("YOUR PROJECT WORKSPACE", "Make room for\nbetter software.", "Triage the bugs that matter, plan what’s next, and track what can go.", Icons.Outlined.AutoAwesome)
+        Heading("One ledger for every repo")
+        Text("Connect GitHub to import repositories and issues. Your planning notes stay on this device, even when you’re offline.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Button(onClick = connect, enabled = online && !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
+            Icon(Icons.Outlined.Link, null); Spacer(Modifier.width(8.dp)); Text("Connect GitHub")
+        }
+        OutlinedButton(onClick = sample, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)) { Text("Explore a sample workspace") }
+        if (!online) Text("You’re offline. The sample workspace is available without a connection.", style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
+fun Brand() {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Box(Modifier.size(36.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.primaryContainer), contentAlignment = Alignment.Center) {
+            Icon(Icons.Outlined.FactCheck, null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(21.dp))
+        }
+        Text("Repo Ledger", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, letterSpacing = (-0.7).sp)
+    }
+}
+
+@Composable
+fun Hero(label: String, title: String, subtitle: String, icon: ImageVector, metrics: List<Pair<String, String>> = emptyList()) {
+    Surface(color = Color(0xFF292341), contentColor = Color(0xFFF8F4FF), shape = RoundedCornerShape(26.dp)) {
+        Box(Modifier.fillMaxWidth()) {
+            Canvas(Modifier.matchParentSize()) {
+                val center = Offset(size.width * .92f, size.height * .23f)
+                for (factor in listOf(.26f, .43f, .61f, .8f, .98f)) {
+                    drawCircle(Color(0xFFBCA6FF).copy(alpha = .15f), radius = size.height * factor, center = center, style = androidx.compose.ui.graphics.drawscope.Stroke(1.dp.toPx()))
+                }
+            }
+            Column(Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 20.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(icon, null, Modifier.size(17.dp), tint = Color(0xFFD7C8FF))
+                    Text(label, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp, color = Color(0xFFD7C8FF))
+                }
+                Text(title, style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold, letterSpacing = (-1).sp,
+                    modifier = Modifier.semantics { heading() })
+                Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = Color(0xFFE5DCF3))
+                if (metrics.isNotEmpty()) {
+                    Spacer(Modifier.height(4.dp))
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        metrics.forEach { (number, name) ->
+                            Surface(color = Color(0xFF3E335B), contentColor = Color(0xFFF7F0FF), shape = RoundedCornerShape(13.dp)) {
+                                Column(Modifier.padding(horizontal = 13.dp, vertical = 8.dp)) {
+                                    Text(number, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                                    Text(name, style = MaterialTheme.typography.labelMedium, color = Color(0xFFE2D5F7))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+data class Counts(val issues: Int = 0, val features: Int = 0, val removals: Int = 0, val bugs: Int = 0) {
+    val tracked get() = features + removals + bugs
+}
+
+@Composable
+private fun Home(data: Workspace, sync: SyncState, online: Boolean, authorized: Boolean, settings: () -> Unit,
+    refresh: () -> Unit, open: (Repo) -> Unit, reconnect: () -> Unit) {
+    var search by rememberSaveable { mutableStateOf("") }
+    var owner by rememberSaveable { mutableStateOf("All owners") }
+    var language by rememberSaveable { mutableStateOf("All languages") }
+    var visibility by rememberSaveable { mutableStateOf("Any visibility") }
+    var tracked by rememberSaveable { mutableStateOf(false) }
+    var sorting by rememberSaveable { mutableStateOf("Last updated") }
+    var filters by rememberSaveable { mutableStateOf(false) }
+    val sample = data.user?.id == SAMPLE
+    val counts = remember(data) {
+        val plans = data.features.filterNot { it.archived }.groupBy { it.repoId }
+        val bugs = data.bugs.filterNot { it.archived }.groupingBy { it.repoId }.eachCount()
+        data.repos.associate { repo ->
+            val items = plans[repo.id].orEmpty()
+            repo.id to Counts(repo.openIssueCount, items.count { it.type == ADD }, items.count { it.type == REMOVE }, bugs[repo.id] ?: 0)
+        }
+    }
+    val repos = data.repos.filter { it.available || (counts[it.id]?.tracked ?: 0) > 0 }
+    val selected = repos.filter { (search.isBlank() || "${it.owner}/${it.name}".contains(search.trim(), true)) &&
+        (owner == "All owners" || owner == it.owner) && (language == "All languages" || language == (it.language ?: "Unspecified")) &&
+        (visibility == "Any visibility" || visibility.equals(it.visibility, true)) && (!tracked || counts.getValue(it.id).tracked > 0) }
+        .let { list -> when (sorting) { "Name" -> list.sortedBy { it.name.lowercase() }; "Open issues" -> list.sortedByDescending { it.openIssueCount }
+            "Tracked items" -> list.sortedByDescending { counts.getValue(it.id).tracked }; else -> list.sortedByDescending { it.updatedAt } } }
+    Column(Modifier.widthIn(max = 1260.dp).fillMaxSize()) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Brand(); Spacer(Modifier.weight(1f))
+            IconButton(onClick = refresh, enabled = !sync.running && online) { Icon(Icons.Outlined.Sync, "Refresh repositories") }
+            IconButton(onClick = settings) {
+                val picture = data.user?.avatarUrl
+                if (!picture.isNullOrBlank()) AsyncImage(picture, "Workspace settings", Modifier.size(32.dp).clip(CircleShape))
+                else Icon(Icons.Outlined.AccountCircle, "Workspace settings")
+            }
+        }
+        PullToRefreshBox(isRefreshing = sync.running, onRefresh = refresh, modifier = Modifier.fillMaxSize()) {
+            LazyVerticalGrid(columns = GridCells.Adaptive(315.dp), modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 28.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Hero(if (sample) "SAMPLE WORKSPACE" else "GITHUB WORKSPACE", "Repositories",
+                        if (sample) "Explore with editable sample projects. No GitHub account needed." else "Plan what to fix, build, or retire across your repositories.",
+                        Icons.Outlined.FolderOpen, listOf(repos.size.toString() to "Repositories", counts.values.sumOf { it.tracked }.toString() to "Tracked items",
+                            counts.values.sumOf { it.bugs }.toString() to "Heavy bugs"))
+                }
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SyncNotice(sync, online, sample, authorized, reconnect)
+                        if (!sample && authorized && sync.last > 0 && sync.message == null && online) {
+                            Text("Last refreshed ${date(sync.last)}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Search(search, { search = it }, "Search repositories")
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(filters || owner != "All owners" || language != "All languages" || visibility != "Any visibility" || tracked,
+                                { filters = true }, { Text("Filters") }, leadingIcon = { Icon(Icons.Outlined.FilterList, null, Modifier.size(17.dp)) })
+                            Choice(sorting, listOf("Last updated", "Name", "Open issues", "Tracked items"), { sorting = it }, Icons.Outlined.Sort)
+                        }
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Heading("All repositories"); Spacer(Modifier.weight(1f)); Badge("${selected.size} shown")
+                        }
+                    }
+                }
+                if (selected.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
+                    when {
+                        sync.running && repos.isEmpty() -> Empty(Icons.Outlined.Sync, "Loading repositories", "Connecting to GitHub…")
+                        repos.isEmpty() -> Empty(Icons.Outlined.FolderOpen, "No repositories yet", "Repositories available to your GitHub app will appear after a successful refresh.")
+                        else -> Empty(Icons.Outlined.SearchOff, "No matching repositories", "Try a different search or clear the filters.", "Clear filters") {
+                            search = ""; owner = "All owners"; language = "All languages"; visibility = "Any visibility"; tracked = false
+                        }
+                    }
+                }
+                items(selected, key = { it.id }) { repo -> RepoCard(repo, counts.getValue(repo.id)) { open(repo) } }
+            }
+        }
+    }
+    if (filters) ModalBottomSheet(onDismissRequest = { filters = false }) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Heading("Repository filters")
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Choice(owner, listOf("All owners") + repos.map { it.owner }.distinct().sorted(), { owner = it })
+                Choice(language, listOf("All languages") + repos.map { it.language ?: "Unspecified" }.distinct().sorted(), { language = it })
+                Choice(visibility, listOf("Any visibility", "Public", "Private", "Internal"), { visibility = it })
+            }
+            SwitchRow("Only repositories with tracked items", "Features, removal plans or heavy bugs", tracked) { tracked = it }
+            Button(onClick = { filters = false }) { Text("Done") }
+        }
+    }
+}
+
+@Composable
+private fun RepoCard(repo: Repo, count: Counts, open: () -> Unit) {
+    OutlinedCard(onClick = open, colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surface), shape = RoundedCornerShape(20.dp)) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Box(Modifier.size(42.dp).clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.primaryContainer), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Outlined.Inventory2, null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(21.dp))
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(repo.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(repo.owner, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Icon(Icons.Outlined.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Text(repo.description ?: "No repository description", style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Badge(repo.language ?: "No language", true)
+                Badge(repo.visibility.replaceFirstChar { it.uppercase() })
+                if (!repo.available) Badge("Access unavailable")
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("${count.issues} GitHub open", style = MaterialTheme.typography.labelMedium)
+                Text("${count.bugs} heavy bugs", style = MaterialTheme.typography.labelMedium)
+                Text("${count.features} features", style = MaterialTheme.typography.labelMedium)
+                Text("${count.removals} removals", style = MaterialTheme.typography.labelMedium)
+            }
+            Text("Updated ${date(repo.updatedAt)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+fun SyncNotice(sync: SyncState, online: Boolean, sample: Boolean, authorized: Boolean, reconnect: () -> Unit) {
+    val text = when { sample -> null; !online -> "Offline · showing saved data"; !authorized -> "Connect to GitHub again to refresh your data."
+        sync.retryAt != null -> "Rate limit reached · retry after ${DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(sync.retryAt))}"
+        else -> sync.message }
+    text?.let {
+        Surface(color = MaterialTheme.colorScheme.secondaryContainer, contentColor = MaterialTheme.colorScheme.onSecondaryContainer, shape = RoundedCornerShape(14.dp)) {
+            Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(if (!online) Icons.Outlined.CloudOff else Icons.Outlined.Info, null, Modifier.size(19.dp))
+                Text(it, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                if (!authorized && online) TextButton(onClick = reconnect) { Text("Connect") }
+            }
+        }
+    }
+}
+
+@Composable
+fun Heading(text: String) = Text(text, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold,
+    modifier = Modifier.semantics { heading() })
+
+@Composable
+fun Badge(text: String, accent: Boolean = false) {
+    val colors = MaterialTheme.colorScheme
+    Surface(shape = RoundedCornerShape(8.dp), color = if (accent) colors.tertiaryContainer else colors.surfaceVariant,
+        contentColor = if (accent) colors.onTertiaryContainer else colors.onSurfaceVariant) {
+        Text(text, Modifier.padding(horizontal = 8.dp, vertical = 4.dp), style = MaterialTheme.typography.labelMedium)
+    }
+}
+
+@Composable
+fun Choice(label: String, options: List<String>, select: (String) -> Unit, icon: ImageVector? = null, enabled: Boolean = true) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        AssistChip(onClick = { expanded = true }, label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            leadingIcon = icon?.let { vector -> { Icon(vector, null, Modifier.size(17.dp)) } },
+            trailingIcon = { Icon(Icons.Outlined.ExpandMore, null, Modifier.size(16.dp)) }, enabled = enabled && options.isNotEmpty())
+        DropdownMenu(expanded, { expanded = false }) {
+            options.forEach { option -> DropdownMenuItem(text = { Text(option) }, onClick = { expanded = false; select(option) }) }
+        }
+    }
+}
+
+@Composable
+fun Search(value: String, change: (String) -> Unit, label: String) {
+    val focus = LocalFocusManager.current
+    OutlinedTextField(value, change, modifier = Modifier.fillMaxWidth(), label = { Text(label) }, singleLine = true,
+        shape = RoundedCornerShape(18.dp), leadingIcon = { Icon(Icons.Outlined.Search, null) },
+        trailingIcon = if (value.isNotEmpty()) ({ IconButton(onClick = { change("") }) { Icon(Icons.Outlined.Close, "Clear search") } }) else null,
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search), keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }))
+}
+
+@Composable
+fun SwitchRow(title: String, detail: String, value: Boolean, change: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.weight(1f)) { Text(title); Text(detail, style = MaterialTheme.typography.bodySmall) }
+        Switch(checked = value, onCheckedChange = change, modifier = Modifier.semantics { contentDescription = title })
+    }
+}
+
+@Composable
+fun Empty(icon: ImageVector, title: String, text: String, action: String? = null, onAction: () -> Unit = {}) {
+    OutlinedCard(shape = RoundedCornerShape(20.dp), colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+        Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(icon, null, tint = MaterialTheme.colorScheme.primary)
+            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (action != null) TextButton(onClick = onAction) { Text(action) }
+        }
+    }
+}
+
+fun openLink(context: Context, url: String) {
+    val parsed = url.toUri()
+    if (parsed.scheme != "https" || parsed.host != "github.com" || parsed.userInfo != null || parsed.port != -1) return
+    try { CustomTabsIntent.Builder().build().launchUrl(context, parsed) }
+    catch (_: ActivityNotFoundException) { Toast.makeText(context, "No browser is installed.", Toast.LENGTH_SHORT).show() }
+}
+fun date(value: Long) = if (value <= 0) "—" else DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(value))

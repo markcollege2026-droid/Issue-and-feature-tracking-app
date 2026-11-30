@@ -1,0 +1,201 @@
+package dev.repositorytracker
+
+import android.app.Application
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.os.SystemClock
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import androidx.hilt.work.HiltWorker
+import androidx.hilt.work.HiltWorkerFactory
+import androidx.room.Room
+import androidx.work.*
+import dagger.Module
+import dagger.Provides
+import dagger.assisted.Assisted
+import dagger.assisted.AssistedInject
+import dagger.hilt.InstallIn
+import dagger.hilt.android.HiltAndroidApp
+import dagger.hilt.android.qualifiers.ApplicationContext
+import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import retrofit2.Retrofit
+import retrofit2.converter.kotlinx.serialization.asConverterFactory
+import java.security.KeyStore
+import java.util.concurrent.TimeUnit
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+import javax.inject.Inject
+import javax.inject.Singleton
+
+@HiltAndroidApp
+class TrackerApp : Application(), Configuration.Provider {
+    @Inject lateinit var workerFactory: HiltWorkerFactory
+    override val workManagerConfiguration get() = Configuration.Builder().setWorkerFactory(workerFactory).build()
+}
+
+@Module @InstallIn(SingletonComponent::class)
+object TrackerModule {
+    @Provides @Singleton fun database(@ApplicationContext context: Context): TrackerDatabase =
+        Room.databaseBuilder(context, TrackerDatabase::class.java, "repo-ledger.db").build()
+
+    private fun client(base: String, api: Boolean): Retrofit {
+        val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
+            .callTimeout(35, TimeUnit.SECONDS).addInterceptor { chain ->
+                val request = chain.request().newBuilder().header("Accept", if (api) "application/vnd.github+json" else "application/json")
+                if (api) request.header("X-GitHub-Api-Version", "2022-11-28")
+                chain.proceed(request.build())
+            }.build()
+        return Retrofit.Builder().baseUrl(base).client(http)
+            .addConverterFactory(Json { ignoreUnknownKeys = true }.asConverterFactory("application/json".toMediaType())).build()
+    }
+    @Provides @Singleton fun github(): GithubApi = client("https://api.github.com/", true).create(GithubApi::class.java)
+    @Provides @Singleton fun device(): DeviceApi = client("https://github.com/", false).create(DeviceApi::class.java)
+}
+
+private val Context.settings by preferencesDataStore("ledger_settings")
+data class Preferences(val active: Long? = null, val pulls: Boolean = false, val auto: Boolean = true)
+
+@Singleton
+class Settings @Inject constructor(@ApplicationContext private val context: Context) {
+    private val active = longPreferencesKey("active_account")
+    private val pulls = booleanPreferencesKey("include_pull_requests")
+    private val auto = booleanPreferencesKey("automatic_sync")
+    val data = context.settings.data.catch { if (it is java.io.IOException) emit(androidx.datastore.preferences.core.emptyPreferences()) else throw it }
+        .map { Preferences(it[active], it[pulls] ?: false, it[auto] ?: true) }
+    suspend fun account(id: Long?) { context.settings.edit { if (id == null) it.remove(active) else it[active] = id }; schedule() }
+    suspend fun includePulls(value: Boolean) { context.settings.edit { it[pulls] = value } }
+    suspend fun automatic(value: Boolean) { context.settings.edit { it[auto] = value }; schedule() }
+    suspend fun schedule() {
+        val pref = data.first()
+        val work = WorkManager.getInstance(context)
+        if (!pref.auto || pref.active == null || pref.active == SAMPLE) work.cancelUniqueWork("github-refresh")
+        else work.enqueueUniquePeriodicWork("github-refresh", ExistingPeriodicWorkPolicy.KEEP,
+            PeriodicWorkRequestBuilder<RefreshWorker>(1, TimeUnit.HOURS)
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.MINUTES).build())
+    }
+    val online = callbackFlow {
+        val manager = context.getSystemService(ConnectivityManager::class.java)
+        fun check() { trySend(manager.getNetworkCapabilities(manager.activeNetwork)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true) }
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = check()
+            override fun onLost(network: Network) = check()
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) = check()
+        }
+        manager.registerDefaultNetworkCallback(cb); check()
+        awaitClose { manager.unregisterNetworkCallback(cb) }
+    }.distinctUntilChanged()
+}
+
+/** Only authenticated ciphertext and its random IV reach disk; the AES key cannot be exported. */
+@Singleton
+class TokenVault @Inject constructor(@ApplicationContext context: Context) {
+    private val files = context.getSharedPreferences("oauth_ciphertext", Context.MODE_PRIVATE)
+    private val namespace = "repo-ledger.oauth.v1"
+    private fun name(user: Long, write: Boolean) = "$user:${if (write) "write" else "read"}"
+    private fun key(): SecretKey {
+        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        return store.getKey(namespace, null) as? SecretKey ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
+            init(KeyGenParameterSpec.Builder(namespace, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
+            generateKey()
+        }
+    }
+    @Synchronized fun get(user: Long, write: Boolean = false): String? {
+        val name = name(user, write)
+        val data = files.getString(name, null) ?: return null
+        return try {
+            val bytes = Base64.decode(data, Base64.NO_WRAP)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
+            cipher.updateAAD(name.toByteArray())
+            cipher.doFinal(bytes, 12, bytes.size - 12).decodeToString()
+        } catch (_: Exception) { files.edit().remove(name).apply(); null }
+    }
+    @Synchronized fun set(user: Long, write: Boolean, token: String) {
+        val name = name(user, write)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key())
+        cipher.updateAAD(name.toByteArray())
+        val encoded = Base64.encodeToString(cipher.iv + cipher.doFinal(token.toByteArray()), Base64.NO_WRAP)
+        check(files.edit().putString(name, encoded).commit())
+    }
+    @Synchronized fun clear(user: Long, write: Boolean) { files.edit().remove(name(user, write)).apply() }
+}
+
+@Singleton
+class DeviceLogin @Inject constructor(private val device: DeviceApi, private val api: GithubApi,
+    private val vault: TokenVault, private val db: TrackerDatabase, private val settings: Settings) {
+    suspend fun start(write: Boolean, onCode: (DeviceCode) -> Unit) {
+        val initialUser = settings.data.first().active
+        val client = if (write) BuildConfig.GITHUB_WRITE_CLIENT_ID else BuildConfig.GITHUB_READ_CLIENT_ID
+        if (write && (initialUser == null || initialUser == SAMPLE)) throw UserError("Connect a GitHub account first.")
+        if (client.isBlank()) throw UserError(if (write) "Issue creation is not configured in this build." else "GitHub sign-in is not configured in this build. You can explore the sample workspace.")
+        val code = device.code(client).checked()
+        if (code.url != "https://github.com/login/device") throw UserError("GitHub returned an unexpected verification site.")
+        onCode(code)
+        val deadline = SystemClock.elapsedRealtime() + code.expires * 1000
+        var interval = code.interval.coerceAtLeast(5)
+        while (SystemClock.elapsedRealtime() < deadline) {
+            delay(interval * 1000)
+            if (SystemClock.elapsedRealtime() >= deadline) break
+            val result = try { device.token(client, code.device).checked() }
+                catch (_: java.io.IOException) { continue }
+            val token = result.token
+            if (token != null) {
+                val user = api.user(auth(token)).checked()
+                if (write && (user.id != initialUser || settings.data.first().active != initialUser)) {
+                    throw UserError("Authorize issue creation using the same GitHub account.")
+                }
+                withContext(Dispatchers.IO) { vault.set(user.id, write, token) }
+                if (!write) {
+                    val dao = db.dao()
+                    dao.saveUser(User(user.id, user.login, user.avatar, dao.user(user.id).first()?.createdAt ?: now()))
+                    settings.account(user.id)
+                }
+                return
+            }
+            when (result.error) {
+                "authorization_pending" -> Unit
+                "slow_down" -> interval += 5
+                "expired_token" -> break
+                "access_denied" -> throw UserError("Authorization was declined.")
+                else -> throw UserError("GitHub could not complete device sign-in. Check the app configuration.")
+            }
+        }
+        throw UserError("The device code expired. Start sign-in again.")
+    }
+}
+
+@HiltWorker
+class RefreshWorker @AssistedInject constructor(@Assisted context: Context, @Assisted params: WorkerParameters,
+    private val store: TrackerStore, private val settings: Settings) : CoroutineWorker(context, params) {
+    override suspend fun doWork(): Result {
+        val pref = settings.data.first()
+        val id = pref.active?.takeUnless { it == SAMPLE || !pref.auto } ?: return Result.success()
+        return try { store.refreshWorkspace(id); Result.success() }
+        catch (e: CancellationException) { throw e }
+        catch (e: GitFailure) { if (e.status == 429 || e.status in 500..599) Result.retry() else Result.success() }
+        catch (_: java.io.IOException) { Result.retry() }
+        catch (_: UserError) { Result.success() }
+        catch (_: Exception) { Result.failure() }
+    }
+}
