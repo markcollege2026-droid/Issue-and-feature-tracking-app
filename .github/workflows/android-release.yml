@@ -49,7 +49,23 @@ jobs:
           exit "$missing"
       - name: Unit tests and lint
         if: ${{ !cancelled() && steps.setup-sdk.outcome == 'success' }}
-        run: ./gradlew --no-daemon :app:testReleaseUnitTest :app:lintRelease
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/android-checks.log"
+          if ./gradlew --no-daemon :app:testReleaseUnitTest :app:lintRelease 2>&1 | tee "$log"; then
+            exit 0
+          fi
+          python3 - "$log" <<'PYTHON'
+          import pathlib, re, sys
+          lines = pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines()
+          diagnostics = [line for line in lines if re.match(r'^(e: |error: |> Task .* FAILED)', line)]
+          if not diagnostics and "* What went wrong:" in lines:
+              start = lines.index("* What went wrong:") + 1
+              diagnostics = [line for line in lines[start:start + 5] if line.strip()]
+          for line in diagnostics[:8]:
+              print("::error::" + line.replace("%", "%25"))
+          PYTHON
+          exit 1
       - name: Build and verify signed release APK
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}

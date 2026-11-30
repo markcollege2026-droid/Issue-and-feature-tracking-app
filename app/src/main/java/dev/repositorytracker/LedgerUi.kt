@@ -4,6 +4,7 @@ package dev.repositorytracker
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.os.PersistableBundle
 import android.content.Context
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -108,7 +109,9 @@ fun LedgerApp(vm: LedgerViewModel) {
                 Text("Copy this one-time code, open GitHub in your browser, and enter the code there.")
                 Text(ticket.code, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
                 OutlinedButton(onClick = {
-                    context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("GitHub device code", ticket.code))
+                    val clip = ClipData.newPlainText("GitHub device code", ticket.code)
+                    clip.description.extras = PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
+                    context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
                 }) { Text("Copy code") }
                 LinearProgressIndicator(Modifier.fillMaxWidth())
                 Text("Waiting for GitHub authorization…", style = MaterialTheme.typography.bodySmall)
@@ -206,7 +209,8 @@ private fun Home(data: Workspace, sync: SyncState, online: Boolean, authorized: 
             repo.id to Counts(repo.openIssueCount, items.count { it.type == ADD }, items.count { it.type == REMOVE }, bugs[repo.id] ?: 0)
         }
     }
-    val repos = data.repos.filter { it.available || (counts[it.id]?.tracked ?: 0) > 0 }
+    val localRepoIds = (data.features.map { it.repoId } + data.bugs.map { it.repoId } + data.categories.map { it.repoId }).toSet()
+    val repos = data.repos.filter { it.available || it.id in localRepoIds }
     val selected = repos.filter { (search.isBlank() || "${it.owner}/${it.name}".contains(search.trim(), true)) &&
         (owner == "All owners" || owner == it.owner) && (language == "All languages" || language == (it.language ?: "Unspecified")) &&
         (visibility == "Any visibility" || visibility.equals(it.visibility, true)) && (!tracked || counts.getValue(it.id).tracked > 0) }

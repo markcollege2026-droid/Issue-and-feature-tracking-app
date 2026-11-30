@@ -25,7 +25,7 @@ data class User(@PrimaryKey val id: Long, val username: String, val avatarUrl: S
 @Entity(tableName = "repos", primaryKeys = ["userId", "id"])
 data class Repo(val userId: Long, val id: Long, val owner: String, val name: String,
                 val description: String?, val visibility: String, val language: String?, val url: String,
-                val openIssueCount: Int, val updatedAt: Long, val lastSyncedAt: Long = 0, val available: Boolean = true) {
+                val openIssueCount: Int, val updatedAt: Long, val lastSyncedAt: Long = 0, val available: Boolean = true, val watchIssues: Boolean = false) {
     val key get() = RepoKey(userId, id)
 }
 
@@ -68,8 +68,9 @@ interface TrackerDao {
     @Upsert suspend fun saveRepos(value: List<Repo>)
     @Query("UPDATE repos SET available = 0 WHERE userId = :user") suspend fun hideRepos(user: Long)
     @Query("SELECT * FROM repos WHERE userId = :user ORDER BY name COLLATE NOCASE") fun repos(user: Long): Flow<List<Repo>>
-    @Query("SELECT * FROM repos WHERE userId = :user AND available = 1 AND lastSyncedAt > 0") suspend fun watchedRepos(user: Long): List<Repo>
+    @Query("SELECT * FROM repos WHERE userId = :user AND available = 1 AND watchIssues = 1") suspend fun watchedRepos(user: Long): List<Repo>
     @Query("SELECT * FROM repos WHERE userId = :user AND id = :repo") suspend fun repo(user: Long, repo: Long): Repo?
+    @Query("UPDATE repos SET watchIssues = 1 WHERE userId = :user AND id = :repo") suspend fun watchIssues(user: Long, repo: Long)
     @Query("UPDATE repos SET lastSyncedAt = :at WHERE userId = :user AND id = :repo") suspend fun markSynced(user: Long, repo: Long, at: Long)
     @Query("SELECT * FROM categories WHERE userId = :user ORDER BY sortOrder, nameKey") fun categories(user: Long): Flow<List<Category>>
     @Query("SELECT * FROM categories WHERE userId = :user AND repoId = :repo AND nameKey = :name LIMIT 1") suspend fun category(user: Long, repo: Long, name: String): Category?

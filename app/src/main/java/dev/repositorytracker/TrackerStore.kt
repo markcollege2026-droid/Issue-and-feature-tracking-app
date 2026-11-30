@@ -50,9 +50,10 @@ class TrackerStore @Inject constructor(private val db: TrackerDatabase, private 
             dao.hideRepos(user)
             dao.saveRepos(list.map { Repo(user, it.id, it.owner.login, it.name, it.description,
                 it.visibility ?: if (it.privateRepo) "private" else "public", it.language, it.url,
-                it.openIssues, githubTime(it.updated), known[it.id]?.lastSyncedAt ?: 0) })
+                it.openIssues, githubTime(it.updated), known[it.id]?.lastSyncedAt ?: 0, watchIssues = known[it.id]?.watchIssues ?: false) })
         }
     }
+    suspend fun watchIssues(repo: Repo) = dao.watchIssues(repo.userId, repo.id)
     suspend fun syncIssues(repo: Repo) = remote.withLock {
         authenticated(repo.userId) { refreshIssues(dao.repo(repo.userId, repo.id) ?: repo, it) }
     }

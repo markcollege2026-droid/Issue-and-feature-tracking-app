@@ -101,6 +101,7 @@ fun userMessage(error: Exception): String = when (error) {
         401 -> "GitHub authorization expired. Connect again to sync."
         403, 404 -> "GitHub did not grant access. Check the app installation and repository permissions."
         429 -> "GitHub rate limit reached. Local editing is still available."
+        410 -> "Issues are disabled for this repository. Local tracking still works."
         422 -> "GitHub rejected this issue. Check the repository and issue fields."
         else -> "GitHub could not complete the request. Try again later."
     }

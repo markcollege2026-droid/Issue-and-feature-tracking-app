@@ -15,7 +15,7 @@ Repo Ledger is a native Android workspace for triaging heavy bugs, planning feat
 
    Do not paste credentials into an issue, commit, or workflow. If you use a debug key, treat the resulting APK as a local-testing artifact only. The workflow decodes the file in the runner’s temporary directory, withholds signing-task logs, and removes the temporary material after packaging. Fork PRs do not receive these secrets. Run the workflow only for code trusted to access the signing key.
 2. Set the public client ID repository variables described below. Without a read client ID, the APK opens the sample workspace but cannot sign in to GitHub.
-3. In **Actions → Android release**, run the workflow from the implementation branch. Download **github-tracker-release-apk-1.0.0-1**, extract `app-release.apk`, and install it on a phone or emulator. The workflow publishes only a signature-verified `release` APK. A missing secret or failed quality check prevents APK publication. Lint and unit-test reports are uploaded separately when available.
+3. Open **Actions → Android release** to view the push-triggered run for the implementation branch. After adding secrets or variables, push another commit to the branch or use **Re-run all jobs** on a trusted branch run. Manual **Run workflow** becomes available after the workflow file exists on the default branch. Download **github-tracker-release-apk-1.0.0-1**, extract `app-release.apk`, and install it on a phone or emulator. The workflow publishes only a signature-verified `release` APK. A missing secret or failed quality check prevents APK publication. Lint and unit-test reports are uploaded separately when available.
 
 ## Configure GitHub sign-in
 
@@ -37,6 +37,7 @@ For local release packaging, use secure environment injection for `ANDROID_KEYST
 
 - Local records are scoped to GitHub user ID and repository ID. The editable sample workspace is separate and never syncs. Signing out clears local tokens but keeps Room data for that account; signing back in restores its workspace.
 - Features, categories, removal plans, and annotations have no equivalent GitHub records; they remain local by default. Sync imports GitHub repositories and issues. Only a confirmed **Create GitHub issue** action publishes a local heavy bug, then links it to the created issue. GitHub does not provide idempotent issue creation on this endpoint, so an uncertain publish is not retried automatically.
+- The home card’s open count is GitHub’s `open_issues_count`, which includes pull requests. Imported pull requests remain hidden unless enabled in workspace settings.
 - Imported issue metadata is separate from local triage fields. A failed or partial import does not replace the saved snapshot. Active accounts refresh on reconnect, and WorkManager optionally refreshes in the background. Previously fetched issue lists are refreshed without pushing local notes.
 - Simple features default to Uncategorized, Idea, and Medium; only the title needs to be typed. Hard features require planning details. Categories apply to both difficulty groups. Removal plans must be archived before they can be permanently deleted.
 - OAuth tokens are encrypted with AES-GCM and a non-exportable Android Keystore key. Backups and workspace screenshots are disabled. Local planning data is private to the app on the device and is not a cloud backup.

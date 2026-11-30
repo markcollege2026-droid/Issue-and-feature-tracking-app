@@ -57,7 +57,10 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
     }
     fun open(repo: Repo) {
         saved["repo"] = repo.id
-        if (repo.userId != SAMPLE && repo.available && repo.lastSyncedAt == 0L && online.value && readAuth.value) refresh(repo)
+        if (repo.userId != SAMPLE && repo.available) action {
+            watchIssues(repo)
+            if (repo.lastSyncedAt == 0L && online.value && readAuth.value) refresh(repo)
+        }
     }
     fun back() { saved["repo"] = null }
     fun refresh(repo: Repo? = null, all: Boolean = false) {
