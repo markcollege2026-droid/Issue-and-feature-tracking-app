@@ -12,7 +12,7 @@ val signingNames = listOf("ANDROID_KEYSTORE_PATH", "ANDROID_KEYSTORE_PASSWORD", 
 val signingReady = signingNames.all { !System.getenv(it).isNullOrBlank() }
 fun githubClientId(name: String): String {
     val value = System.getenv(name).orEmpty().trim()
-    require(value.matches(Regex("[A-Za-z0-9_]*"))) { "$name must be a GitHub App client ID." }
+    require(value.matches(Regex("[A-Za-z0-9_.-]*"))) { "$name must be a GitHub App client ID." }
     return "\"$value\""
 }
 
