@@ -2,7 +2,11 @@
 
 Repo Ledger is a native Android workspace for triaging heavy bugs, planning features, and tracking removals across GitHub repositories. It uses Kotlin, Jetpack Compose, Material 3, Room, Hilt, Retrofit, Coil, DataStore and WorkManager. Android 8.0 (API 26) or later is required.
 
-## Install a release APK
+## Install a local test APK (no signing secrets required)
+
+In **Actions → Android local test APK**, download `github-tracker-release-apk-debug-key-1.0.0-1` from a successful run. Extract and install `app-release.apk`. This is a non-debuggable `release` build signed with a temporary debug key generated for that run. The key is never uploaded. A new run uses a different key, so you cannot install it over a copy signed by an earlier run. Uninstalling that copy first deletes its local tracking data; use a stable key (below) to test in-place upgrades.
+
+## Build a release APK with a stable test key
 
 1. In the repository, open **Settings → Secrets and variables → Actions → Secrets**. Add these four repository secrets using the values from a local Android debug signing key. Use the same key on later releases if you want updates to install over existing copies.
 
