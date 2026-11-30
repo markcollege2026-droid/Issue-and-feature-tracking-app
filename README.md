@@ -53,3 +53,17 @@ For local release packaging, use secure environment injection for `ANDROID_KEYST
 ## Smoke-test checklist
 
 On a phone and a tablet, open the sample workspace and verify light/dark theme and TalkBack navigation. Create a Simple feature in Timers and a Hard feature with planning details. Collapse groups, move and bulk-edit items, merge categories, and confirm undo-by-restore for archives. Archive a removal before permanently deleting it. Reopen in airplane mode to verify edits persist. With the read app installed, sign in, refresh a repository with more than 100 issues, filter and mark issues, then reconnect after revoking access. With the optional write app, verify publishing is unavailable before consent and that publishing links exactly one new issue when successful.
+
+## AppLock automatic enrollment exemption
+
+Repo Ledger declares itself exempt from automatic enrollment by compatible AppLock implementations, including [AppLock Auto Lock](https://github.com/markcollege2026-droid/AppLock-auto-lock). The declaration is application-level metadata inside `<application>` in [`app/src/main/AndroidManifest.xml`](app/src/main/AndroidManifest.xml), shared by the Android build variants:
+
+```xml
+<meta-data
+    android:name="dev.pranav.applock.AUTOLOCK_EXEMPT"
+    android:value="true" />
+```
+
+This is a self-declared opt-out, not a security boundary. It does not remove Repo Ledger from a manually configured protected list or bypass manually applied protection. AppLock implementations that do not recognize the marker may ignore it.
+
+The **Android local test APK** workflow verifies the source, merged release manifest, and packaged APK. To check a downloaded APK, run `apkanalyzer manifest print app-release.apk` and locate the marker directly under `<application>`. To verify the compiled type, run `aapt2 dump xmltree --file AndroidManifest.xml app-release.apk` and look for the marker’s unquoted `true` value, which indicates a Boolean rather than a string.
