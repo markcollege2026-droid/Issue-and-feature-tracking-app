@@ -3,6 +3,7 @@ package dev.repositorytracker
 import kotlinx.coroutines.delay
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import retrofit2.Response
 import retrofit2.http.*
@@ -21,9 +22,57 @@ import java.io.IOException
     @SerialName("created_at") val created: String? = null, @SerialName("updated_at") val updated: String? = null,
     @SerialName("pull_request") val pull: kotlinx.serialization.json.JsonObject? = null)
 @Serializable data class NewIssue(val title: String, val body: String)
-@Serializable data class DeviceCode(@SerialName("device_code") val device: String, @SerialName("user_code") val code: String,
-    @SerialName("verification_uri") val url: String, @SerialName("expires_in") val expires: Long, val interval: Long = 5)
-@Serializable data class DeviceToken(@SerialName("access_token") val token: String? = null, val error: String? = null)
+const val GITHUB_DEVICE_PAGE = "https://github.com/login/device"
+private val githubAppId = Regex("Iv[A-Za-z0-9_.-]{6,126}")
+fun isGithubAppClientId(value: String): Boolean = githubAppId.matches(value.trim())
+
+class DeviceCode(val code: String, val verificationUrl: String)
+@Serializable class DeviceChallenge(
+    @SerialName("device_code") val device: String? = null,
+    @SerialName("user_code") val code: String? = null,
+    @SerialName("verification_uri") val url: String? = null,
+    @SerialName("expires_in") val expires: Long = 0,
+    val interval: Long = 5,
+    val error: String? = null
+) {
+    fun prompt(): DeviceCode {
+        error?.let { throw deviceError(it) }
+        if (url != GITHUB_DEVICE_PAGE || device.isNullOrBlank() || code.isNullOrBlank() || expires !in 1..3600) {
+            throw UserError("GitHub returned invalid device authorization information. Try again.")
+        }
+        return DeviceCode(code, GITHUB_DEVICE_PAGE)
+    }
+}
+@Serializable class DeviceToken(
+    @SerialName("access_token") val token: String? = null,
+    val error: String? = null,
+    val interval: Long? = null
+)
+private val deviceJson = Json { ignoreUnknownKeys = true }
+
+// GitHub's OAuth errors can be returned as JSON with either a successful or a 4xx HTTP status.
+internal fun Response<DeviceChallenge>.challengeResult(): DeviceChallenge = deviceResult(DeviceChallenge::error) { deviceJson.decodeFromString<DeviceChallenge>(it) }
+internal fun Response<DeviceToken>.tokenResult(): DeviceToken = deviceResult(DeviceToken::error) { deviceJson.decodeFromString<DeviceToken>(it) }
+
+private fun <T> Response<T>.deviceResult(error: (T) -> String?, parse: (String) -> T): T {
+    if (isSuccessful) return checked()
+    if (code() in 400..404 && headers()["Retry-After"] == null && headers()["X-RateLimit-Remaining"] != "0") {
+        val decoded = errorBody()?.use { runCatching { parse(it.string()) }.getOrNull() }
+        if (decoded != null && error(decoded) != null) return decoded
+        throw UserError("GitHub did not accept this client ID. Check that it belongs to a GitHub App with Device Flow enabled.")
+    }
+    return checked()
+}
+
+fun devicePollInterval(previous: Long, suggested: Long?) = maxOf(previous + 5, suggested ?: 0).coerceAtMost(3600)
+
+fun deviceError(code: String): UserError = UserError(when (code) {
+    "device_flow_disabled" -> "Enable Device Flow in the GitHub App settings, save, and try again."
+    "incorrect_client_credentials", "invalid_client", "not_found" -> "GitHub did not recognize this client ID. Copy the Client ID from the GitHub App's General settings."
+    "access_denied" -> "GitHub authorization was declined. No account changes were saved."
+    "expired_token", "token_expired", "incorrect_device_code" -> "The device code expired or is no longer valid. Start sign-in again."
+    else -> "GitHub could not complete sign-in. Check the GitHub App's Device Flow settings and try again."
+})
 
 interface GithubApi {
     @GET("user") suspend fun user(@Header("Authorization") auth: String): Response<GithubUser>
@@ -36,7 +85,7 @@ interface GithubApi {
         @Path("owner") owner: String, @Path("repo") repo: String, @Body body: NewIssue): Response<GithubIssue>
 }
 interface DeviceApi {
-    @FormUrlEncoded @POST("login/device/code") suspend fun code(@Field("client_id") client: String): Response<DeviceCode>
+    @FormUrlEncoded @POST("login/device/code") suspend fun code(@Field("client_id") client: String): Response<DeviceChallenge>
     @FormUrlEncoded @POST("login/oauth/access_token") suspend fun token(@Field("client_id") client: String,
         @Field("device_code") code: String, @Field("grant_type") grant: String = "urn:ietf:params:oauth:grant-type:device_code"): Response<DeviceToken>
 }

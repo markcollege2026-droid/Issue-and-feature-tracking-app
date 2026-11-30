@@ -7,6 +7,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -38,6 +39,8 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
     val code = MutableStateFlow<DeviceCode?>(null)
     val authBusy = MutableStateFlow(false)
     val authError = MutableStateFlow<String?>(null)
+    var lastAuthorizationWasForWriting: Boolean = false
+        private set
     val messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     private var authJob: Job? = null
     private var syncJob: Job? = null
@@ -45,7 +48,14 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
     init {
         viewModelScope.launch { settings.data.first(); ready.value = true }
         viewModelScope.launch {
+            var previousAccount: Long? = null
             combine(preferences.map { it.active }.distinctUntilChanged(), online) { id, connected -> id to connected }.collect { (id, connected) ->
+                if (previousAccount != id) {
+                    syncJob?.cancelAndJoin()
+                    queuedIssue = null
+                    sync.value = SyncState()
+                    previousAccount = id
+                }
                 updateAuthorization(id)
                 if (id != null && id != SAMPLE && connected && readAuth.value) refresh(all = true)
             }
@@ -92,13 +102,14 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
             }
         }
     }
-    fun authenticate(write: Boolean) {
+    fun authenticate(write: Boolean, client: String? = null) {
         if (authJob?.isActive == true) return
+        lastAuthorizationWasForWriting = write
         authJob = viewModelScope.launch {
             authError.value = null
             authBusy.value = true
             try {
-                login.start(write) { code.value = it }
+                login.start(write, client) { code.value = it }
                 if (!write) back()
                 val active = settings.data.first().active
                 updateAuthorization(active)

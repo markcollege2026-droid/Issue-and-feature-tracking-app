@@ -12,6 +12,7 @@ import android.util.Base64
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.hilt.work.HiltWorker
 import androidx.hilt.work.HiltWorkerFactory
@@ -71,15 +72,33 @@ object TrackerModule {
 }
 
 private val Context.settings by preferencesDataStore("ledger_settings")
-data class Preferences(val active: Long? = null, val pulls: Boolean = false, val auto: Boolean = true)
+data class Preferences(
+    val active: Long? = null,
+    val pulls: Boolean = false,
+    val auto: Boolean = true,
+    val readClient: String = BuildConfig.GITHUB_READ_CLIENT_ID,
+    val writeClient: String = BuildConfig.GITHUB_WRITE_CLIENT_ID
+) {
+    fun githubClient(write: Boolean) = if (write) writeClient else readClient
+}
 
 @Singleton
 class Settings @Inject constructor(@ApplicationContext private val context: Context) {
     private val active = longPreferencesKey("active_account")
     private val pulls = booleanPreferencesKey("include_pull_requests")
     private val auto = booleanPreferencesKey("automatic_sync")
+    private val readClient = stringPreferencesKey("public_github_read_client_id")
+    private val writeClient = stringPreferencesKey("public_github_write_client_id")
     val data = context.settings.data.catch { if (it is java.io.IOException) emit(androidx.datastore.preferences.core.emptyPreferences()) else throw it }
-        .map { Preferences(it[active], it[pulls] ?: false, it[auto] ?: true) }
+        .map { Preferences(it[active], it[pulls] ?: false, it[auto] ?: true,
+            it[readClient] ?: BuildConfig.GITHUB_READ_CLIENT_ID, it[writeClient] ?: BuildConfig.GITHUB_WRITE_CLIENT_ID) }
+    suspend fun connected(id: Long, client: String, write: Boolean) {
+        context.settings.edit {
+            it[if (write) writeClient else readClient] = client
+            if (!write) it[active] = id
+        }
+        if (!write) schedule()
+    }
     suspend fun account(id: Long?) { context.settings.edit { if (id == null) it.remove(active) else it[active] = id }; schedule() }
     suspend fun includePulls(value: Boolean) { context.settings.edit { it[pulls] = value } }
     suspend fun automatic(value: Boolean) { context.settings.edit { it[auto] = value }; schedule() }
@@ -139,49 +158,54 @@ class TokenVault @Inject constructor(@ApplicationContext context: Context) {
         check(files.edit().putString(name, encoded).commit())
     }
     @Synchronized fun clear(user: Long, write: Boolean) { files.edit().remove(name(user, write)).apply() }
+    @Synchronized fun clearIfMatching(user: Long, write: Boolean, token: String) {
+        if (get(user, write) == token) clear(user, write)
+    }
 }
 
 @Singleton
 class DeviceLogin @Inject constructor(private val device: DeviceApi, private val api: GithubApi,
     private val vault: TokenVault, private val db: TrackerDatabase, private val settings: Settings) {
-    suspend fun start(write: Boolean, onCode: (DeviceCode) -> Unit) {
-        val initialUser = settings.data.first().active
-        val client = if (write) BuildConfig.GITHUB_WRITE_CLIENT_ID else BuildConfig.GITHUB_READ_CLIENT_ID
+    suspend fun start(write: Boolean, enteredClient: String?, onCode: (DeviceCode) -> Unit) {
+        val prefs = settings.data.first()
+        val initialUser = prefs.active
         if (write && (initialUser == null || initialUser == SAMPLE)) throw UserError("Connect a GitHub account first.")
-        if (client.isBlank()) throw UserError(if (write) "Issue creation is not configured in this build." else "GitHub sign-in is not configured in this build. You can explore the sample workspace.")
-        val code = device.code(client).checked()
-        if (code.url != "https://github.com/login/device") throw UserError("GitHub returned an unexpected verification site.")
-        onCode(code)
-        val deadline = SystemClock.elapsedRealtime() + code.expires * 1000
-        var interval = code.interval.coerceAtLeast(5)
+        val client = (enteredClient ?: prefs.githubClient(write)).trim()
+        if (!isGithubAppClientId(client)) throw UserError("Enter the public Client ID of a GitHub App, not an App ID, token, or client secret.")
+        if (client == prefs.githubClient(!write)) throw UserError("Use separate GitHub Apps for read access and issue creation.")
+        val challenge = device.code(client).challengeResult()
+        onCode(challenge.prompt())
+        val deviceCode = checkNotNull(challenge.device)
+        val deadline = SystemClock.elapsedRealtime() + challenge.expires * 1000
+        var interval = challenge.interval.coerceIn(5, 3600)
         while (SystemClock.elapsedRealtime() < deadline) {
-            delay(interval * 1000)
+            delay(minOf(interval * 1000, (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0)))
             if (SystemClock.elapsedRealtime() >= deadline) break
-            val result = try { device.token(client, code.device).checked() }
+            val result = try { device.token(client, deviceCode).tokenResult() }
                 catch (_: java.io.IOException) { continue }
+                catch (e: GitFailure) { if (e.status in 500..599) continue else throw e }
             val token = result.token
-            if (token != null) {
-                val user = api.user(auth(token)).checked()
+            if (token != null && result.error == null) {
+                if (!token.startsWith("ghu_")) throw UserError("Use a GitHub App, not an OAuth App or a personal access token.")
+                val user = retryRead { api.user(auth(token)).checked() }
                 if (write && (user.id != initialUser || settings.data.first().active != initialUser)) {
                     throw UserError("Authorize issue creation using the same GitHub account.")
                 }
-                withContext(Dispatchers.IO) { vault.set(user.id, write, token) }
                 if (!write) {
                     val dao = db.dao()
                     dao.saveUser(User(user.id, user.login, user.avatar, dao.user(user.id).first()?.createdAt ?: now()))
-                    settings.account(user.id)
                 }
+                withContext(Dispatchers.IO) { vault.set(user.id, write, token) }
+                settings.connected(user.id, client, write)
                 return
             }
-            when (result.error) {
+            when (val error = result.error) {
                 "authorization_pending" -> Unit
-                "slow_down" -> interval += 5
-                "expired_token" -> break
-                "access_denied" -> throw UserError("Authorization was declined.")
-                else -> throw UserError("GitHub could not complete device sign-in. Check the app configuration.")
+                "slow_down" -> interval = devicePollInterval(interval, result.interval)
+                else -> throw deviceError(error.orEmpty())
             }
         }
-        throw UserError("The device code expired. Start sign-in again.")
+        throw deviceError("expired_token")
     }
 }
 

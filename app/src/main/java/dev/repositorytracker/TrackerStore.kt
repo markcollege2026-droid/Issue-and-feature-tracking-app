@@ -28,7 +28,7 @@ class TrackerStore @Inject constructor(private val db: TrackerDatabase, private 
         if (now() < retryAt) throw GitFailure(429, retryAt)
         val token = withContext(Dispatchers.IO) { vault.get(user, write) } ?: throw GitFailure(401)
         return try { block(auth(token)) } catch (e: GitFailure) {
-            if (e.status == 401) withContext(Dispatchers.IO) { vault.clear(user, write) }
+            if (e.status == 401) withContext(Dispatchers.IO) { vault.clearIfMatching(user, write, token) }
             e.retryAt?.let { retryAt = it }
             throw e
         }

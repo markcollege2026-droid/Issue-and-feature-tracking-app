@@ -25,7 +25,7 @@ private enum class Section(val label: String) { BUGS("Heavy bugs"), ADDITIONS("F
 
 @Composable
 fun RepositoryScreen(vm: LedgerViewModel, repo: Repo, workspace: Workspace, prefs: Preferences, online: Boolean,
-    readAuth: Boolean, writeAuth: Boolean, sync: SyncState) {
+    readAuth: Boolean, writeAuth: Boolean, sync: SyncState, reconnect: () -> Unit) {
     val context = LocalContext.current
     val imported by vm.issues.collectAsStateWithLifecycle()
     val issues = imported.filter { it.repoId == repo.id && it.userId == repo.userId }
@@ -82,7 +82,7 @@ fun RepositoryScreen(vm: LedgerViewModel, repo: Repo, workspace: Workspace, pref
                             bugs.count { !it.archived }.toString() to "Heavy bugs",
                             plans.count { it.type == ADD && !it.archived }.toString() to "Features",
                             plans.count { it.type == REMOVE && !it.archived }.toString() to "Removals"))
-                        SyncNotice(sync, online, sample, readAuth) { vm.authenticate(false) }
+                        SyncNotice(sync, online, sample, readAuth, reconnect)
                         if (!sample) FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.Center) {
                             OutlinedButton(onClick = { vm.refresh(repo) }, enabled = online && readAuth && repo.available && !sync.running) {
                                 Icon(Icons.Outlined.Sync, null, Modifier.size(17.dp)); Spacer(Modifier.width(7.dp)); Text("Sync from GitHub")

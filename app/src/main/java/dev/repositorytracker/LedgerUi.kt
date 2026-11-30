@@ -43,6 +43,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -68,6 +69,12 @@ fun LedgerApp(vm: LedgerViewModel) {
     val matching = data.user?.id == prefs.active && data.user != null
     val repo = data.repos.firstOrNull { it.id == selection }.takeIf { matching }
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
+    var connectionSetup by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    fun beginConnection(write: Boolean = false) {
+        settingsOpen = false
+        if (prefs.githubClient(write).isBlank()) connectionSetup = write
+        else vm.authenticate(write)
+    }
     val snack = remember { SnackbarHostState() }
     val context = LocalContext.current
     LaunchedEffect(vm) { vm.messages.collect { snack.showSnackbar(it) } }
@@ -76,11 +83,11 @@ fun LedgerApp(vm: LedgerViewModel) {
         Box(Modifier.fillMaxSize().padding(outer), contentAlignment = Alignment.TopCenter) {
             when {
                 !ready || prefs.active != null && !matching -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
-                !matching -> Welcome(online, busy, { vm.authenticate(false) }, vm::sample)
+                !matching -> Welcome(online, busy, { beginConnection() }, vm::sample)
                 repo == null -> key(prefs.active) {
-                    Home(data, sync, online, readAuth, { settingsOpen = true }, { vm.refresh() }, vm::open) { vm.authenticate(false) }
+                    Home(data, sync, online, readAuth, { settingsOpen = true }, { vm.refresh() }, vm::open) { beginConnection() }
                 }
-                else -> key(repo.key) { RepositoryScreen(vm, repo, data, prefs, online, readAuth, writeAuth, sync) }
+                else -> key(repo.key) { RepositoryScreen(vm, repo, data, prefs, online, readAuth, writeAuth, sync) { beginConnection() } }
             }
         }
     }
@@ -96,32 +103,89 @@ fun LedgerApp(vm: LedgerViewModel) {
                 Text("GitHub issue creation", style = MaterialTheme.typography.titleMedium)
                 Text(if (writeAuth) "Enabled. Every new GitHub issue still needs your confirmation." else "Off by default. Enable only if you want to publish local heavy bugs.")
                 if (writeAuth) OutlinedButton(onClick = { vm.signOut(true) }) { Text("Disable issue creation") }
-                else OutlinedButton(onClick = { settingsOpen = false; vm.authenticate(true) }, enabled = online && BuildConfig.GITHUB_WRITE_CLIENT_ID.isNotBlank()) { Text("Authorize issue creation") }
-                if (BuildConfig.GITHUB_WRITE_CLIENT_ID.isBlank()) Text("Issue creation is not configured in this build.", style = MaterialTheme.typography.bodySmall)
-                TextButton(onClick = { settingsOpen = false; vm.authenticate(false) }, enabled = online) { Text("Reconnect or switch account") }
-            } else Button(onClick = { settingsOpen = false; vm.authenticate(false) }, enabled = online) { Text("Connect GitHub") }
+                else OutlinedButton(onClick = { beginConnection(true) }, enabled = online) { Text("Authorize issue creation") }
+                TextButton(onClick = { beginConnection() }, enabled = online) { Text("Reconnect or switch account") }
+                TextButton(onClick = { settingsOpen = false; connectionSetup = false }) { Text("Change GitHub App setup") }
+            } else Button(onClick = { beginConnection() }, enabled = online) { Text("Connect GitHub") }
             TextButton(onClick = { settingsOpen = false; vm.signOut() }) { Text(if (user.id == SAMPLE) "Leave sample workspace" else "Sign out") }
+        }
+    }
+    connectionSetup?.let { write ->
+        GithubSetup(write, prefs.githubClient(write), prefs.githubClient(!write), online, { connectionSetup = null }) { id ->
+            connectionSetup = null
+            vm.authenticate(write, id)
         }
     }
     device?.let { ticket ->
         AlertDialog(onDismissRequest = vm::cancelAuth, title = { Text("Authorize on GitHub") },
             text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Copy this one-time code, open GitHub in your browser, and enter the code there.")
+                Text("Enter this one-time code on github.com, authorize the app you set up, then return here.")
                 Text(ticket.code, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-                OutlinedButton(onClick = {
-                    val clip = ClipData.newPlainText("GitHub device code", ticket.code)
-                    clip.description.extras = PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
-                    context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
-                }) { Text("Copy code") }
                 LinearProgressIndicator(Modifier.fillMaxWidth())
                 Text("Waiting for GitHub authorization…", style = MaterialTheme.typography.bodySmall)
-            } }, confirmButton = { Button(onClick = { openLink(context, ticket.url) }) { Text("Open GitHub") } },
+            } }, confirmButton = { Button(onClick = {
+                val clip = ClipData.newPlainText("GitHub device code", ticket.code)
+                clip.description.extras = PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
+                context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+                openLink(context, ticket.verificationUrl)
+            }) { Text("Copy code and open GitHub") } },
             dismissButton = { TextButton(onClick = vm::cancelAuth) { Text("Cancel") } })
     }
     if (busy && device == null) AlertDialog(onDismissRequest = vm::cancelAuth, title = { Text("Connecting to GitHub") },
         text = { LinearProgressIndicator(Modifier.fillMaxWidth()) }, confirmButton = { TextButton(onClick = vm::cancelAuth) { Text("Cancel") } })
     error?.let { AlertDialog(onDismissRequest = vm::cancelAuth, title = { Text("GitHub connection") }, text = { Text(it) },
-        confirmButton = { TextButton(onClick = vm::cancelAuth) { Text("OK") } }) }
+        confirmButton = { TextButton(onClick = vm::cancelAuth) { Text("OK") } }, dismissButton = {
+            TextButton(onClick = { vm.cancelAuth(); connectionSetup = vm.lastAuthorizationWasForWriting }) { Text("Edit setup") }
+        }) }
+}
+
+@Composable
+private fun GithubSetup(write: Boolean, initial: String, otherClient: String, online: Boolean,
+    dismiss: () -> Unit, connect: (String) -> Unit) {
+    var entered by remember(initial, write) { mutableStateOf(initial) }
+    var attempted by rememberSaveable(write) { mutableStateOf(false) }
+    val context = LocalContext.current
+    val client = entered.trim()
+    val validation = when {
+        client.isEmpty() -> "Enter the GitHub App’s public Client ID."
+        !isGithubAppClientId(client) -> "Use a GitHub App Client ID, not a numeric App ID, token, or secret."
+        client == otherClient -> "Use a separate GitHub App for issue creation."
+        else -> null
+    }
+    val register = remember(write) {
+        "https://github.com/settings/apps/new".toUri().buildUpon()
+            .appendQueryParameter("url", "https://github.com/markcollege2026-droid/Issue-and-feature-tracking-app")
+            .appendQueryParameter("description", "Repo Ledger for Android")
+            .appendQueryParameter("webhook_active", "false")
+            .appendQueryParameter("request_oauth_on_install", "false")
+            .appendQueryParameter("public", "false")
+            .appendQueryParameter("issues", if (write) "write" else "read")
+            .build().toString()
+    }
+    ModalBottomSheet(onDismissRequest = dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        Column(Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState())
+            .padding(start = 24.dp, end = 24.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Heading(if (write) "Set up issue creation" else "Connect to GitHub")
+            Text(if (write) "Use a second GitHub App with Issues: Read and write. This does not change your read connection."
+                else "Use a GitHub App with read-only access to the repositories and issues you choose.")
+            Text("1. On GitHub, create an App with a unique name. Enable Device Flow and leave webhooks off.")
+            OutlinedButton(onClick = { openLink(context, register) }, enabled = online, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Outlined.OpenInNew, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Open GitHub App registration")
+            }
+            Text("2. On the app’s settings page, select Install App and choose your repositories.")
+            Text("3. Under General, copy the public Client ID. You don’t need a client secret or private key.")
+            OutlinedTextField(value = entered, onValueChange = { if (it.length <= 160) entered = it }, modifier = Modifier.fillMaxWidth(),
+                label = { Text("GitHub App Client ID") }, singleLine = true, isError = attempted && validation != null,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, autoCorrectEnabled = false),
+                supportingText = if (attempted && validation != null) ({ Text(validation) }) else null)
+            if (!online) Text("Connect to the internet to authorize GitHub.", style = MaterialTheme.typography.bodySmall)
+            Button(onClick = { attempted = true; if (validation == null) connect(client) }, enabled = online, modifier = Modifier.fillMaxWidth()) {
+                Text("Continue to GitHub authorization")
+            }
+        }
+    }
 }
 
 @Composable
@@ -193,6 +257,7 @@ data class Counts(val issues: Int = 0, val features: Int = 0, val removals: Int 
 @Composable
 private fun Home(data: Workspace, sync: SyncState, online: Boolean, authorized: Boolean, settings: () -> Unit,
     refresh: () -> Unit, open: (Repo) -> Unit, reconnect: () -> Unit) {
+    val context = LocalContext.current
     var search by rememberSaveable { mutableStateOf("") }
     var owner by rememberSaveable { mutableStateOf("All owners") }
     var language by rememberSaveable { mutableStateOf("All languages") }
@@ -256,7 +321,11 @@ private fun Home(data: Workspace, sync: SyncState, online: Boolean, authorized: 
                 if (selected.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
                     when {
                         sync.running && repos.isEmpty() -> Empty(Icons.Outlined.Sync, "Loading repositories", "Connecting to GitHub…")
-                        repos.isEmpty() -> Empty(Icons.Outlined.FolderOpen, "No repositories yet", "Repositories available to your GitHub app will appear after a successful refresh.")
+                        repos.isEmpty() && authorized && online && sync.last > 0 && sync.message == null -> Empty(
+                            Icons.Outlined.FolderOpen, "No repositories available",
+                            "Check that the GitHub App is installed on the right account or organization and has access to the repositories you want. Then refresh.",
+                            "Manage GitHub installations") { openLink(context, "https://github.com/settings/installations") }
+                        repos.isEmpty() -> Empty(Icons.Outlined.FolderOpen, "No repositories loaded", "Repositories available to your GitHub App will appear after a successful refresh.")
                         else -> Empty(Icons.Outlined.SearchOff, "No matching repositories", "Try a different search or clear the filters.", "Clear filters") {
                             search = ""; owner = "All owners"; language = "All languages"; visibility = "Any visibility"; tracked = false
                         }
