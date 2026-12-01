@@ -101,7 +101,7 @@ fun LedgerApp(vm: LedgerViewModel) {
                 SwitchRow("Include pull requests", "Show pull requests in the imported issue list.", prefs.pulls, vm::togglePulls)
                 HorizontalDivider()
                 Text("GitHub issue creation", style = MaterialTheme.typography.titleMedium)
-                Text(if (writeAuth) "Enabled. Every new GitHub issue still needs your confirmation." else "Off by default. Enable only if you want to publish local heavy bugs.")
+                Text(if (writeAuth) "On. Publishing always requires confirmation." else "Off. Requires a separate GitHub App with issue-write access.")
                 if (writeAuth) OutlinedButton(onClick = { vm.signOut(true) }) { Text("Disable issue creation") }
                 else OutlinedButton(onClick = { beginConnection(true) }, enabled = online) { Text("Authorize issue creation") }
                 TextButton(onClick = { beginConnection() }, enabled = online) { Text("Reconnect or switch account") }
@@ -193,14 +193,12 @@ private fun Welcome(online: Boolean, busy: Boolean, connect: () -> Unit, sample:
     Column(Modifier.widthIn(max = 580.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(18.dp)) {
         Brand()
-        Hero("YOUR PROJECT WORKSPACE", "Make room for\nbetter software.", "Triage the bugs that matter, plan what’s next, and track what can go.", Icons.Outlined.AutoAwesome)
-        Heading("One ledger for every repo")
-        Text("Connect GitHub to import repositories and issues. Your planning notes stay on this device, even when you’re offline.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text("Connect GitHub to import repositories and issues. Planning data stays on this device.", color = MaterialTheme.colorScheme.onSurfaceVariant)
         Button(onClick = connect, enabled = online && !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
             Icon(Icons.Outlined.Link, null); Spacer(Modifier.width(8.dp)); Text("Connect GitHub")
         }
-        OutlinedButton(onClick = sample, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)) { Text("Explore a sample workspace") }
-        if (!online) Text("You’re offline. The sample workspace is available without a connection.", style = MaterialTheme.typography.bodySmall)
+        OutlinedButton(onClick = sample, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)) { Text("Open sample workspace") }
+        if (!online) Text("GitHub sign-in requires an internet connection.", style = MaterialTheme.typography.bodySmall)
     }
 }
 
@@ -231,7 +229,7 @@ fun Hero(label: String, title: String, subtitle: String, icon: ImageVector, metr
                 }
                 Text(title, style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold, letterSpacing = (-1).sp,
                     modifier = Modifier.semantics { heading() })
-                Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = Color(0xFFE5DCF3))
+                if (subtitle.isNotBlank()) Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = Color(0xFFE5DCF3))
                 if (metrics.isNotEmpty()) {
                     Spacer(Modifier.height(4.dp))
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -296,10 +294,9 @@ private fun Home(data: Workspace, sync: SyncState, online: Boolean, authorized: 
                 contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 28.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
-                    Hero(if (sample) "SAMPLE WORKSPACE" else "GITHUB WORKSPACE", "Repositories",
-                        if (sample) "Explore with editable sample projects. No GitHub account needed." else "Plan what to fix, build, or retire across your repositories.",
+                    Hero(if (sample) "Sample workspace" else "GitHub", "Repositories", "",
                         Icons.Outlined.FolderOpen, listOf(repos.size.toString() to "Repositories", counts.values.sumOf { it.tracked }.toString() to "Tracked items",
-                            counts.values.sumOf { it.bugs }.toString() to "Heavy bugs"))
+                            counts.values.sumOf { it.bugs }.toString() to "Bugs"))
                 }
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -343,7 +340,7 @@ private fun Home(data: Workspace, sync: SyncState, online: Boolean, authorized: 
                 Choice(language, listOf("All languages") + repos.map { it.language ?: "Unspecified" }.distinct().sorted(), { language = it })
                 Choice(visibility, listOf("Any visibility", "Public", "Private", "Internal"), { visibility = it })
             }
-            SwitchRow("Only repositories with tracked items", "Features, removal plans or heavy bugs", tracked) { tracked = it }
+            SwitchRow("Tracked repositories only", "Repositories with active bugs, features, or removals", tracked) { tracked = it }
             Button(onClick = { filters = false }) { Text("Done") }
         }
     }
@@ -363,7 +360,7 @@ private fun RepoCard(repo: Repo, count: Counts, open: () -> Unit) {
                 }
                 Icon(Icons.Outlined.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Text(repo.description ?: "No repository description", style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            repo.description?.takeIf(String::isNotBlank)?.let { Text(it, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis) }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Badge(repo.language ?: "No language", true)
                 Badge(repo.visibility.replaceFirstChar { it.uppercase() })
@@ -372,7 +369,7 @@ private fun RepoCard(repo: Repo, count: Counts, open: () -> Unit) {
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("${count.issues} GitHub open", style = MaterialTheme.typography.labelMedium)
-                Text("${count.bugs} heavy bugs", style = MaterialTheme.typography.labelMedium)
+                Text("${count.bugs} bugs", style = MaterialTheme.typography.labelMedium)
                 Text("${count.features} features", style = MaterialTheme.typography.labelMedium)
                 Text("${count.removals} removals", style = MaterialTheme.typography.labelMedium)
             }
@@ -447,7 +444,7 @@ fun Empty(icon: ImageVector, title: String, text: String, action: String? = null
         Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Icon(icon, null, tint = MaterialTheme.colorScheme.primary)
             Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (text.isNotBlank()) Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (action != null) TextButton(onClick = onAction) { Text(action) }
         }
     }

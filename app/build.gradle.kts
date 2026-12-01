@@ -10,6 +10,10 @@ plugins {
 
 val signingNames = listOf("ANDROID_KEYSTORE_PATH", "ANDROID_KEYSTORE_PASSWORD", "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD")
 val signingReady = signingNames.all { !System.getenv(it).isNullOrBlank() }
+val useTestSigning = providers.gradleProperty("repoLedgerTestSigning").orNull == "true"
+check(!useTestSigning || signingNames.none { !System.getenv(it).isNullOrBlank() }) {
+    "Do not combine public test signing with external signing credentials."
+}
 fun githubClientId(name: String): String {
     val value = System.getenv(name).orEmpty().trim()
     require(value.matches(Regex("[A-Za-z0-9_.-]*"))) { "$name must be a GitHub App client ID." }
@@ -23,12 +27,21 @@ android {
         applicationId = "dev.repositorytracker"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "1.2.0"
         buildConfigField("String", "GITHUB_READ_CLIENT_ID", githubClientId("GITHUB_READ_CLIENT_ID"))
         buildConfigField("String", "GITHUB_WRITE_CLIENT_ID", githubClientId("GITHUB_WRITE_CLIENT_ID"))
     }
     signingConfigs {
+        // This key is deliberately public. Never use it to establish a production identity.
+        val testKey = rootProject.file("signing/repo-ledger-test.p12")
+        getByName("debug").apply {
+            storeFile = testKey
+            storeType = "PKCS12"
+            storePassword = "repo-ledger-public-test"
+            keyAlias = "repo-ledger-test"
+            keyPassword = "repo-ledger-public-test"
+        }
         create("release") {
             if (signingReady) {
                 storeFile = file(System.getenv("ANDROID_KEYSTORE_PATH"))
@@ -42,7 +55,7 @@ android {
         release {
             isDebuggable = false
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = signingConfigs.getByName(if (useTestSigning) "debug" else "release")
         }
     }
     compileOptions {
@@ -50,6 +63,7 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     buildFeatures { compose = true; buildConfig = true }
+    testOptions { unitTests.isIncludeAndroidResources = true }
     lint { abortOnError = true; checkReleaseBuilds = true }
     packaging { resources.excludes += "/META-INF/{AL2.0,LGPL2.1}" }
 }
@@ -59,7 +73,7 @@ room { schemaDirectory("$projectDir/schemas") }
 
 val requireReleaseSigning = tasks.register("requireReleaseSigning") {
     doLast {
-        check(signingReady) { "Release signing is required. Configure the four Android signing secrets for GitHub Actions or supply the equivalent signing environment variables locally." }
+        check(signingReady || useTestSigning) { "Release signing is required. Configure the four Android signing secrets for GitHub Actions or supply the equivalent signing environment variables locally." }
     }
 }
 tasks.matching { it.name in setOf("packageRelease", "packageReleaseBundle", "validateSigningRelease") }.configureEach {
@@ -91,6 +105,9 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1")
     implementation("io.coil-kt:coil-compose:2.7.0")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("androidx.test:core:1.6.1")
+    testImplementation("androidx.work:work-testing:2.10.1")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
 }

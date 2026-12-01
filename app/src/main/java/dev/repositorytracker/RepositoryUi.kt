@@ -21,7 +21,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
-private enum class Section(val label: String) { BUGS("Heavy bugs"), ADDITIONS("Features"), REMOVALS("Removals") }
+private enum class Section(val label: String) { BUGS("Bugs"), ADDITIONS("Features"), REMOVALS("Removals") }
 
 @Composable
 fun RepositoryScreen(vm: LedgerViewModel, repo: Repo, workspace: Workspace, prefs: Preferences, online: Boolean,
@@ -36,7 +36,7 @@ fun RepositoryScreen(vm: LedgerViewModel, repo: Repo, workspace: Workspace, pref
     var tab by rememberSaveable { mutableStateOf(Section.ADDITIONS.name) }
     val section = Section.valueOf(tab)
     var planEditor by rememberSaveable { mutableStateOf<Feature?>(null) }
-    var bugEditor by rememberSaveable { mutableStateOf<HeavyBug?>(null) }
+    var bugEditor by rememberSaveable { mutableStateOf<Bug?>(null) }
     var initialCategory by rememberSaveable { mutableStateOf("") }
     var categoriesOpen by rememberSaveable { mutableStateOf(false) }
     val holder = rememberSaveableStateHolder()
@@ -46,7 +46,7 @@ fun RepositoryScreen(vm: LedgerViewModel, repo: Repo, workspace: Workspace, pref
             status = if (type == ADD) "Idea" else "Proposed", difficulty = difficulty)
     }
     fun editPlan(feature: Feature) { initialCategory = categories.find { it.id == feature.categoryId }?.name ?: "Uncategorized"; planEditor = feature }
-    fun newBug() { bugEditor = HeavyBug(userId = repo.userId, repoId = repo.id) }
+    fun newBug() { bugEditor = Bug(userId = repo.userId, repoId = repo.id) }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -61,7 +61,7 @@ fun RepositoryScreen(vm: LedgerViewModel, repo: Repo, workspace: Workspace, pref
         },
         floatingActionButton = {
             ExtendedFloatingActionButton(
-                text = { Text(when (section) { Section.BUGS -> "New heavy bug"; Section.ADDITIONS -> "New feature"; Section.REMOVALS -> "New removal" }) },
+                text = { Text(when (section) { Section.BUGS -> "New bug"; Section.ADDITIONS -> "New feature"; Section.REMOVALS -> "New removal" }) },
                 icon = { Icon(Icons.Outlined.Add, null) }, onClick = {
                     when (section) { Section.BUGS -> newBug(); Section.ADDITIONS -> newPlan(ADD); Section.REMOVALS -> newPlan(REMOVE) }
                 })
@@ -77,9 +77,9 @@ fun RepositoryScreen(vm: LedgerViewModel, repo: Repo, workspace: Workspace, pref
                 item("intro") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Hero(repo.owner.uppercase(), when (section) {
-                            Section.BUGS -> "Heavy Bugs"; Section.ADDITIONS -> "Features to Add"; Section.REMOVALS -> "Things to Remove"
-                        }, repo.description ?: "Planning workspace for ${repo.name}.", Icons.Outlined.FolderOpen, listOf(
-                            bugs.count { !it.archived }.toString() to "Heavy bugs",
+                            Section.BUGS -> "Bugs"; Section.ADDITIONS -> "Features"; Section.REMOVALS -> "Removals"
+                        }, repo.description.orEmpty(), Icons.Outlined.FolderOpen, listOf(
+                            bugs.count { !it.archived }.toString() to "Bugs",
                             plans.count { it.type == ADD && !it.archived }.toString() to "Features",
                             plans.count { it.type == REMOVE && !it.archived }.toString() to "Removals"))
                         SyncNotice(sync, online, sample, readAuth, reconnect)
@@ -118,6 +118,9 @@ private fun PlansPanel(modifier: Modifier, intro: LazyListScope.() -> Unit, vm: 
     var status by rememberSaveable { mutableStateOf("Any status") }
     var difficulty by rememberSaveable { mutableStateOf("Any difficulty") }
     var categoryId by rememberSaveable { mutableStateOf("") }
+    LaunchedEffect(categories, categoryId) {
+        if (categoryId.isNotEmpty() && categories.none { it.id == categoryId }) categoryId = ""
+    }
     var priority by rememberSaveable { mutableStateOf(if (type == ADD) "Any priority" else "Any risk") }
     var archived by rememberSaveable { mutableStateOf(false) }
     var collapsed by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
@@ -161,10 +164,7 @@ private fun PlansPanel(modifier: Modifier, intro: LazyListScope.() -> Unit, vm: 
                         { name -> categoryId = categories.find { it.name == name }?.id.orEmpty() })
                     FilterChip(archived, { archived = !archived; selected = arrayListOf() }, { Text("Archived") })
                 }
-                if (adding) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Feature backlog", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                    TextButton(onClick = manage) { Text("Manage categories") }
-                }
+                if (adding) TextButton(onClick = manage) { Text("Manage categories") }
                 if (picked.isNotEmpty()) {
                     Text("${picked.size} selected", style = MaterialTheme.typography.titleSmall)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -182,8 +182,8 @@ private fun PlansPanel(modifier: Modifier, intro: LazyListScope.() -> Unit, vm: 
             when {
                 hasFilters -> Empty(Icons.Outlined.SearchOff, "No matching items", "Try another search or reset the filters.", "Reset filters", ::reset)
                 archived -> Empty(Icons.Outlined.Archive, "Nothing archived", "Archived items appear here and can be restored.")
-                adding && categories.isEmpty() -> Empty(Icons.Outlined.AddTask, "No features yet", "Start with a title. You can add planning details later.", "Add a feature") { create(null, "Simple") }
-                !adding -> Empty(Icons.Outlined.RemoveCircleOutline, "No removal plans yet", "Record what you want to deprecate without mixing it into your feature backlog.", "Add a removal") { create(null, "Simple") }
+                adding && categories.isEmpty() -> Empty(Icons.Outlined.AddTask, "No features yet", "", "Add feature") { create(null, "Simple") }
+                !adding -> Empty(Icons.Outlined.RemoveCircleOutline, "No removal plans yet", "", "Add removal") { create(null, "Simple") }
             }
         }
         if (!adding) items(visible, key = { it.id }) { card(it) }

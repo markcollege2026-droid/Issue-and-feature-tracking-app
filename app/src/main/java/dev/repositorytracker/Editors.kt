@@ -22,17 +22,19 @@ fun PlanEditor(vm: LedgerViewModel, initial: Feature, initialCategory: String, c
     var details by rememberSaveable { mutableStateOf(initial.title.isNotBlank()) }
     var attempted by rememberSaveable { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
+    var saveError by rememberSaveable { mutableStateOf<String?>(null) }
     val removing = value.type == REMOVE
     val hard = value.difficulty == "Hard" && !removing
     val validationCategory = category.ifBlank { "Uncategorized" }
     val errors = if (attempted) featureErrors(value, validationCategory) else emptySet()
     val simpleLinks = plans.filter { it.type == ADD && it.difficulty == "Simple" && it.id != initial.id }
     val action = if (initial.title.isBlank()) "New" else "Edit"
-    EditorSheet("$action ${if (removing) "removal" else "feature"}", value != initial || category != initialCategory, saving, close, save = {
+    EditorSheet("$action ${if (removing) "removal" else "feature"}", value != initial || category != initialCategory, saving, close, error = saveError, save = {
+        saveError = null
         attempted = true
         if (featureErrors(value, validationCategory).isEmpty()) {
             saving = true
-            vm.action(after = close) { save(value, validationCategory) }.invokeOnCompletion { saving = false }
+            vm.action(after = close, onError = { saveError = it }) { save(value, validationCategory) }.invokeOnCompletion { saving = false }
         } else details = true
     }) {
         Field(value.title, { value = value.copy(title = it) }, "Title", "Title" in errors, true, limit = 200)
@@ -77,20 +79,24 @@ fun PlanEditor(vm: LedgerViewModel, initial: Feature, initialCategory: String, c
 }
 
 @Composable
-fun BugEditor(vm: LedgerViewModel, initial: HeavyBug, plans: List<Feature>, close: () -> Unit) {
+fun BugEditor(vm: LedgerViewModel, initial: Bug, plans: List<Feature>, close: () -> Unit) {
     var value by rememberSaveable { mutableStateOf(initial) }
     var attempted by rememberSaveable { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
-    EditorSheet(if (initial.title.isBlank()) "New heavy bug" else "Edit heavy bug", value != initial, saving, close, save = {
+    var saveError by rememberSaveable { mutableStateOf<String?>(null) }
+    EditorSheet(if (initial.title.isBlank()) "New bug" else "Edit bug", value != initial, saving, close, error = saveError, save = {
+        saveError = null
         attempted = true
         if (value.title.isNotBlank()) {
             saving = true
-            vm.action(after = close) { saveBug(value) }.invokeOnCompletion { saving = false }
+            vm.action(after = close, onError = { saveError = it }) { saveBug(value) }.invokeOnCompletion { saving = false }
         }
     }) {
         if (value.issueId == null) Field(value.title, { value = value.copy(title = it) }, "Title", attempted && value.title.isBlank(), true, limit = 200)
         else Text("GitHub #${value.issueNumber}: ${value.title}", style = MaterialTheme.typography.titleMedium)
-        Picker("Severity", value.severity, priorities) { value = value.copy(severity = it) }
+        val severity = BugSeverity.from(value.severity)
+        Picker("Severity", severity.label, BugSeverity.entries.map { it.label }) { value = value.copy(severity = it) }
+        Text(severity.definition, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         if (value.issueId == null) {
             Picker("Status", value.status, listOf("Open", "Closed")) { value = value.copy(status = it) }
             Field(value.description, { value = value.copy(description = it) }, "Description")
@@ -102,7 +108,7 @@ fun BugEditor(vm: LedgerViewModel, initial: HeavyBug, plans: List<Feature>, clos
 }
 
 @Composable
-private fun EditorSheet(title: String, dirty: Boolean, saving: Boolean, close: () -> Unit, save: () -> Unit,
+private fun EditorSheet(title: String, dirty: Boolean, saving: Boolean, close: () -> Unit, error: String?, save: () -> Unit,
     content: @Composable ColumnScope.() -> Unit) {
     var discard by rememberSaveable { mutableStateOf(false) }
     val latestDirty by rememberUpdatedState(dirty)
@@ -122,10 +128,11 @@ private fun EditorSheet(title: String, dirty: Boolean, saving: Boolean, close: (
             }
             HorizontalDivider()
             Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
+            if (error != null) Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             Button(onClick = save, enabled = !saving, modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp)) { Text(if (saving) "Saving…" else "Save") }
         }
     }
-    if (discard) Confirm("Discard unsaved changes?", "Return to the editor to continue working, or discard this draft.", "Discard changes", { discard = false }, close)
+    if (discard) Confirm("Discard unsaved changes?", "Unsaved changes will be lost.", "Discard changes", { discard = false }, close)
 }
 
 @Composable

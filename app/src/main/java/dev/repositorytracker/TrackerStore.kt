@@ -11,7 +11,7 @@ import javax.inject.Singleton
 
 @Singleton
 class TrackerStore @Inject constructor(private val db: TrackerDatabase, private val api: GithubApi,
-    private val vault: TokenVault, private val settings: Settings) {
+    private val vault: GithubCredentials, private val settings: Settings) {
     val dao get() = db.dao()
     private val remote = Mutex()
     private var retryAt = 0L
@@ -64,33 +64,61 @@ class TrackerStore @Inject constructor(private val db: TrackerDatabase, private 
         db.withTransaction {
             dao.clearIssues(repo.userId, repo.id)
             dao.saveIssues(rows)
+            val byMarker = rows.filterNot { it.pull }.mapNotNull { issue ->
+                publishMarkerId(issue.description)?.let { it to issue }
+            }.groupBy({ it.first }, { it.second })
+            for (bug in dao.unconfirmedBugs(repo.userId, repo.id)) {
+                val issue = byMarker[bug.id]?.singleOrNull() ?: continue
+                if (dao.findBug(repo.userId, repo.id, issue.id) == null) linkPublishedIssue(bug, issue)
+            }
             dao.markSynced(repo.userId, repo.id, now())
         }
     }
-    suspend fun publish(repo: Repo, bug: HeavyBug) = remote.withLock {
-        if (!repo.available || repo.userId == SAMPLE || repo.userId != bug.userId || repo.id != bug.repoId ||
+    suspend fun publish(repo: Repo, bug: Bug): Unit = remote.withLock {
+        val destination = dao.repo(repo.userId, repo.id)?.takeIf { it.available }
+        if (destination == null || repo.userId == SAMPLE || repo.userId != bug.userId || repo.id != bug.repoId ||
             settings.data.first().active != repo.userId) throw UserError("This repository is not connected.")
-        val current = dao.bugs(repo.userId).first().firstOrNull { it.id == bug.id }
+        val current = dao.bug(bug.id)?.takeIf { it.userId == repo.userId && it.repoId == repo.id }
             ?: throw UserError("This bug no longer exists.")
         if (current.issueId != null || current.archived) throw UserError("Only unlinked, active bugs can be published.")
+        if (current.syncStatus == PUBLISH_UNCONFIRMED) throw UserError(publishUnconfirmedMessage)
         authenticated(repo.userId, write = true) { bearer ->
             val body = buildString {
                 append(current.description)
                 append("\n\nSeverity: ${current.severity}")
                 if (current.steps.isNotBlank()) append("\n\n## Reproduction steps\n${current.steps}")
                 if (current.notes.isNotBlank()) append("\n\n## Impact and notes\n${current.notes}")
+                append("\n\n${publishMarker(current.id)}")
             }
-            // Never retry POST automatically: a transport failure can happen after GitHub creates the issue.
-            val issue = try { api.createIssue(bearer, repo.owner, repo.name, NewIssue(current.title, body)).checked().local(repo.key) }
-                catch (_: java.io.IOException) { throw UserError("GitHub may have created the issue. Refresh and check GitHub before retrying.") }
+            // Persist the guard before sending the POST, including across cancellation or process death.
+            dao.setPublishState(current.id, PUBLISH_UNCONFIRMED)
+            val issue = try {
+                api.createIssue(bearer, destination.owner, destination.name, NewIssue(current.title, body)).checked().local(repo.key)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: GitFailure) {
+                if (!publishWasRejected(e.status)) throw UserError(publishUnconfirmedMessage)
+                dao.setPublishState(current.id, "Local only")
+                throw e
+            } catch (_: Exception) {
+                throw UserError(publishUnconfirmedMessage)
+            }
             db.withTransaction {
                 dao.saveIssues(listOf(issue))
-                dao.attachIssue(current.id, issue.id, issue.number, issue.url)
-                dao.saveLinks(listOf(Link(userId = current.userId, repoId = current.repoId, sourceId = current.id,
-                    target = issue.url, relationship = "GitHub issue")))
+                linkPublishedIssue(current, issue)
             }
         }
     }
+    private suspend fun linkPublishedIssue(bug: Bug, issue: RemoteIssue) {
+        dao.attachIssue(bug.id, issue.id, issue.number, issue.url)
+        dao.saveLinks(listOf(Link(userId = bug.userId, repoId = bug.repoId, sourceId = bug.id,
+            target = issue.url, relationship = "GitHub issue")))
+    }
+    suspend fun resetUnconfirmedPublish(bug: Bug) = remote.withLock {
+        val current = dao.bug(bug.id)
+        if (current?.syncStatus == PUBLISH_UNCONFIRMED) dao.setPublishState(bug.id, "Local only")
+    }
+    suspend fun archiveBug(bug: Bug, archived: Boolean) = dao.archiveBug(bug.id, archived, now())
     private suspend fun category(key: RepoKey, value: String, type: String = ADD): Category {
         val name = value.trim().take(80)
         val nameKey = "$type:${categoryKey(name)}"
@@ -116,10 +144,10 @@ class TrackerStore @Inject constructor(private val db: TrackerDatabase, private 
         dao.deleteCategory(value)
     }
     suspend fun reorderCategories(categories: List<Category>, id: String, delta: Int) = db.withTransaction {
-        swap(categories, id, delta) { it.id }.forEachIndexed { i, c -> dao.saveCategory(c.copy(sortOrder = i.toLong())) }
+        swap(categories, id, delta) { it.id }.forEachIndexed { i, c -> dao.orderCategory(c.id, i.toLong()) }
     }
     suspend fun reorderFeatures(features: List<Feature>, id: String, delta: Int) = db.withTransaction {
-        dao.saveFeatures(swap(features, id, delta) { it.id }.mapIndexed { i, f -> f.copy(sortOrder = i.toLong()) })
+        swap(features, id, delta) { it.id }.forEachIndexed { i, f -> dao.orderFeature(f.id, i.toLong()) }
     }
     suspend fun save(item: Feature, categoryName: String) = db.withTransaction {
         val name = if (item.type == REMOVE) "Removal backlog" else categoryName.ifBlank { "Uncategorized" }
@@ -135,35 +163,36 @@ class TrackerStore @Inject constructor(private val db: TrackerDatabase, private 
             item.linkedSimpleId?.let { it to "Simple feature" }))
     }
     suspend fun bulk(items: List<Feature>, status: String? = null, difficulty: String? = null, category: Category? = null, archived: Boolean? = null) = db.withTransaction {
-        val changed = items.map { it.copy(status = status ?: it.status, difficulty = difficulty ?: it.difficulty,
+        val changed = items.mapNotNull { dao.feature(it.id) }.map { it.copy(status = status ?: it.status, difficulty = difficulty ?: it.difficulty,
             categoryId = category?.id ?: it.categoryId, archived = archived ?: it.archived, updatedAt = now()) }
         if (difficulty != null && changed.any { featureErrors(it, "Assigned").isNotEmpty() }) throw UserError("Add the required planning details in the editor before assigning Hard difficulty.")
         dao.saveFeatures(changed)
     }
     suspend fun delete(items: List<Feature>) = db.withTransaction {
-        if (items.any { it.type == REMOVE && !it.archived }) throw UserError("Archive removal items before deleting them.")
-        items.forEach {
+        val current = items.mapNotNull { dao.feature(it.id) }
+        if (current.any { it.type == REMOVE && !it.archived }) throw UserError("Archive removal items before deleting them.")
+        current.forEach {
             dao.clearLinks(it.id)
             dao.clearTargetLinks(it.userId, it.repoId, it.id)
             dao.unlinkFeature(it.userId, it.repoId, it.id)
             dao.unlinkBug(it.userId, it.repoId, it.id)
         }
-        dao.deleteFeatures(items)
+        dao.deleteFeatures(current)
     }
     suspend fun mark(issue: RemoteIssue) = db.withTransaction {
-        if (dao.findBug(issue.userId, issue.repoId, issue.id) == null) saveBugInternal(HeavyBug(userId = issue.userId, repoId = issue.repoId,
+        if (dao.findBug(issue.userId, issue.repoId, issue.id) == null) saveBugInternal(Bug(userId = issue.userId, repoId = issue.repoId,
             issueId = issue.id, issueNumber = issue.number, issueUrl = issue.url, title = issue.title,
             description = issue.description, status = issue.status, createdAt = issue.createdAt, syncStatus = "Synced"))
     }
-    suspend fun saveBug(bug: HeavyBug) = db.withTransaction {
+    suspend fun saveBug(bug: Bug) = db.withTransaction {
         if (bug.title.isBlank()) throw UserError("Enter a title.")
-        val current = dao.bugs(bug.userId).first().firstOrNull { it.id == bug.id }
-        // A publish finishing while the editor was open must not be accidentally undone.
-        val value = if (current?.issueId != null) bug.copy(issueId = current.issueId, issueNumber = current.issueNumber,
-            issueUrl = current.issueUrl, syncStatus = current.syncStatus) else bug
-        saveBugInternal(value.copy(title = value.title.trim(), updatedAt = now()))
+        val current = dao.bug(bug.id)
+        // Preserve remote association and publishing state if they changed while the editor was open.
+        val value = if (current != null) bug.copy(issueId = current.issueId, issueNumber = current.issueNumber,
+            issueUrl = current.issueUrl, syncStatus = current.syncStatus, archived = current.archived) else bug
+        saveBugInternal(value.copy(title = value.title.trim(), severity = BugSeverity.from(value.severity).label, updatedAt = now()))
     }
-    private suspend fun saveBugInternal(bug: HeavyBug) {
+    private suspend fun saveBugInternal(bug: Bug) {
         dao.saveBug(bug)
         links(bug.userId, bug.repoId, bug.id, listOfNotNull(bug.issueUrl?.let { it to "GitHub issue" },
             bug.linkedItemId?.let { it to "Tracked item" }))
@@ -198,7 +227,7 @@ class TrackerStore @Inject constructor(private val db: TrackerDatabase, private 
                 effort = "1 sprint", criteria = "Two timers can run and finish independently.", notes = "", linkedSimpleId = simple.id))
             persist(Feature(userId = SAMPLE, repoId = key.repoId, categoryId = removals.id, type = REMOVE,
                 title = "Retire the legacy timer preset", status = "Proposed", reason = "The new preset editor replaces it."))
-            saveBugInternal(HeavyBug(userId = SAMPLE, repoId = key.repoId, title = "Timer resets after screen rotation",
+            saveBugInternal(Bug(userId = SAMPLE, repoId = key.repoId, title = "Timer resets after screen rotation",
                 severity = "Critical", notes = "The running session is lost on rotation.", linkedItemId = simple.id))
             db.dao().saveIssues(listOf(RemoteIssue(SAMPLE, key.repoId, -301, 14, "Notifications arrive late", "", "", "Open", "bug", "", "Next release", ago, ago, false)))
         }
@@ -212,3 +241,9 @@ fun <T> swap(list: List<T>, id: String, delta: Int, key: (T) -> String): List<T>
     if (from !in list.indices || to !in list.indices) return list
     return list.toMutableList().apply { java.util.Collections.swap(this, from, to) }
 }
+
+internal const val publishUnconfirmedMessage = "GitHub may have created the issue. Sync before trying again."
+internal fun publishMarker(id: String) = "<!-- repo-ledger-bug:$id -->"
+internal fun publishMarkerId(body: String): String? =
+    Regex("""<!-- repo-ledger-bug:([a-f0-9-]{36}) -->\s*$""").find(body)?.groupValues?.get(1)
+internal fun publishWasRejected(status: Int) = status in setOf(400, 401, 403, 404, 410, 422, 429)

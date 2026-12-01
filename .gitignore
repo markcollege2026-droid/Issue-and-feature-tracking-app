@@ -13,3 +13,6 @@ local.properties
 *.key
 *signing*.properties
 release.keystore*
+
+# Sole intentional public test fixture; real signing keys stay ignored.
+!/signing/repo-ledger-test.p12

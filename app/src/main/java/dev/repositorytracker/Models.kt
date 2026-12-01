@@ -1,6 +1,8 @@
 package dev.repositorytracker
 
 import androidx.room.*
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 import java.time.Instant
 import java.util.UUID
@@ -12,6 +14,19 @@ val priorities = listOf("Low", "Medium", "High", "Critical")
 val featureStatuses = listOf("Idea", "Planned", "In Progress", "Blocked", "Done", "Removed")
 val removalStatuses = listOf("Proposed", "Approved", "In Progress", "Removed", "Cancelled")
 val risks = listOf("Low", "Medium", "High")
+enum class BugSeverity(val label: String, val definition: String) {
+    CRITICAL("Critical", "Blocks essential functionality, risks major data loss, or makes the app unusable."),
+    HIGH("High", "Seriously disrupts normal use, but the app remains usable."),
+    MEDIUM("Medium", "Affects functionality or usability, with a reasonable workaround."),
+    LOW("Low", "A minor visual, cosmetic, or convenience issue.");
+
+    companion object {
+        val default = MEDIUM
+        fun from(value: String) = entries.firstOrNull { it.label.equals(value.trim(), ignoreCase = true) } ?: default
+    }
+}
+const val PUBLISH_UNCONFIRMED = "Publish unconfirmed"
+
 const val SAMPLE = -1L
 fun uuid() = UUID.randomUUID().toString()
 fun now() = System.currentTimeMillis()
@@ -50,9 +65,10 @@ data class RemoteIssue(val userId: Long, val repoId: Long, val id: Long, val num
                        val assignees: String, val milestone: String?, val createdAt: Long, val updatedAt: Long, val pull: Boolean)
 
 @Entity(tableName = "heavy_bugs", indices = [Index(value = ["userId", "repoId", "issueId"], unique = true)])
-data class HeavyBug(@PrimaryKey val id: String = uuid(), val userId: Long, val repoId: Long,
+// Keep the original table and index names so upgrades preserve existing bugs.
+data class Bug(@PrimaryKey val id: String = uuid(), val userId: Long, val repoId: Long,
                     val issueId: Long? = null, val issueNumber: Int? = null, val issueUrl: String? = null,
-                    val title: String = "", val description: String = "", val severity: String = "High",
+                    val title: String = "", val description: String = "", val severity: String = BugSeverity.default.label,
                     val status: String = "Open", val steps: String = "", val notes: String = "",
                     val linkedItemId: String? = null, val archived: Boolean = false, val createdAt: Long = now(),
                     val updatedAt: Long = now(), val syncStatus: String = "Local only") : java.io.Serializable
@@ -75,6 +91,9 @@ interface TrackerDao {
     @Query("SELECT * FROM categories WHERE userId = :user ORDER BY sortOrder, nameKey") fun categories(user: Long): Flow<List<Category>>
     @Query("SELECT * FROM categories WHERE userId = :user AND repoId = :repo AND nameKey = :name LIMIT 1") suspend fun category(user: Long, repo: Long, name: String): Category?
     @Upsert suspend fun saveCategory(value: Category)
+    @Query("UPDATE categories SET sortOrder = :position WHERE id = :id") suspend fun orderCategory(id: String, position: Long)
+    @Query("UPDATE features SET sortOrder = :position WHERE id = :id") suspend fun orderFeature(id: String, position: Long)
+    @Query("SELECT * FROM features WHERE id = :id") suspend fun feature(id: String): Feature?
     @Delete suspend fun deleteCategory(value: Category)
     @Query("UPDATE features SET categoryId = :target, updatedAt = :at WHERE userId = :user AND repoId = :repo AND categoryId = :source")
     suspend fun moveCategory(user: Long, repo: Long, source: String, target: String, at: Long)
@@ -88,10 +107,17 @@ interface TrackerDao {
     @Query("SELECT * FROM remote_issues WHERE userId = :user AND repoId = :repo ORDER BY updatedAt DESC") fun issues(user: Long, repo: Long): Flow<List<RemoteIssue>>
     @Query("DELETE FROM remote_issues WHERE userId = :user AND repoId = :repo") suspend fun clearIssues(user: Long, repo: Long)
     @Upsert suspend fun saveIssues(value: List<RemoteIssue>)
-    @Query("SELECT * FROM heavy_bugs WHERE userId = :user ORDER BY updatedAt DESC") fun bugs(user: Long): Flow<List<HeavyBug>>
+    @Query("SELECT * FROM heavy_bugs WHERE userId = :user ORDER BY updatedAt DESC") fun bugs(user: Long): Flow<List<Bug>>
+    @Query("SELECT * FROM heavy_bugs WHERE id = :id") suspend fun bug(id: String): Bug?
+    @Query("SELECT * FROM heavy_bugs WHERE userId = :user AND repoId = :repo AND issueId IS NULL AND syncStatus = 'Publish unconfirmed'")
+    suspend fun unconfirmedBugs(user: Long, repo: Long): List<Bug>
+    @Query("UPDATE heavy_bugs SET syncStatus = :next WHERE id = :id AND issueId IS NULL")
+    suspend fun setPublishState(id: String, next: String)
+    @Query("UPDATE heavy_bugs SET archived = :archived, updatedAt = :at WHERE id = :id")
+    suspend fun archiveBug(id: String, archived: Boolean, at: Long)
     @Query("SELECT * FROM heavy_bugs WHERE userId = :user AND repoId = :repo AND issueId = :issue LIMIT 1")
-    suspend fun findBug(user: Long, repo: Long, issue: Long): HeavyBug?
-    @Upsert suspend fun saveBug(value: HeavyBug)
+    suspend fun findBug(user: Long, repo: Long, issue: Long): Bug?
+    @Upsert suspend fun saveBug(value: Bug)
     @Query("UPDATE heavy_bugs SET issueId = :issueId, issueNumber = :number, issueUrl = :url, syncStatus = 'Synced' WHERE id = :id AND issueId IS NULL")
     suspend fun attachIssue(id: String, issueId: Long, number: Int, url: String)
     @Query("DELETE FROM links WHERE sourceId = :id") suspend fun clearLinks(id: String)
@@ -99,9 +125,19 @@ interface TrackerDao {
     @Insert suspend fun saveLinks(value: List<Link>)
 }
 
-@Database(entities = [User::class, Repo::class, Category::class, Feature::class, RemoteIssue::class, HeavyBug::class, Link::class], version = 1)
+@Database(entities = [User::class, Repo::class, Category::class, Feature::class, RemoteIssue::class, Bug::class, Link::class], version = 2)
 abstract class TrackerDatabase : RoomDatabase() {
     abstract fun dao(): TrackerDao
+}
+
+/** Version 1 already stores severity. Keep recognized values and repair only invalid labels. */
+val MIGRATION_1_2 = object : Migration(1, 2) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("""UPDATE heavy_bugs SET severity = CASE lower(trim(severity))
+            WHEN 'critical' THEN 'Critical' WHEN 'high' THEN 'High'
+            WHEN 'medium' THEN 'Medium' WHEN 'low' THEN 'Low' ELSE 'Medium' END
+            WHERE severity NOT IN ('Critical', 'High', 'Medium', 'Low')""")
+    }
 }
 
 fun categoryKey(value: String) = value.trim().lowercase(java.util.Locale.ROOT)

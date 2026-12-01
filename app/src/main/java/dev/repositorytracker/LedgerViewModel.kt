@@ -13,7 +13,7 @@ import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 data class Workspace(val user: User? = null, val repos: List<Repo> = emptyList(), val categories: List<Category> = emptyList(),
-    val features: List<Feature> = emptyList(), val bugs: List<HeavyBug> = emptyList())
+    val features: List<Feature> = emptyList(), val bugs: List<Bug> = emptyList())
 
 data class SyncState(val running: Boolean = false, val message: String? = null, val last: Long = 0, val retryAt: Long? = null)
 
@@ -131,9 +131,13 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
     fun sample() = action { back(); store.sample() }
     fun togglePulls(value: Boolean) = action { settings.includePulls(value) }
     fun toggleAuto(value: Boolean) = action { settings.automatic(value) }
-    fun action(after: () -> Unit = {}, block: suspend TrackerStore.() -> Unit): Job = viewModelScope.launch {
+    fun action(after: () -> Unit = {}, onError: ((String) -> Unit)? = null, block: suspend TrackerStore.() -> Unit): Job = viewModelScope.launch {
         try { store.block(); after() }
         catch (e: CancellationException) { throw e }
-        catch (e: Exception) { messages.emit(userMessage(e)); if (e is GitFailure && e.status == 401) updateAuthorization() }
+        catch (e: Exception) {
+            val message = userMessage(e)
+            if (onError != null) onError(message) else messages.emit(message)
+            if (e is GitFailure && e.status == 401) updateAuthorization()
+        }
     }
 }

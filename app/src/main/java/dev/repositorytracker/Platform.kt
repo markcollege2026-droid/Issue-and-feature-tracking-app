@@ -55,7 +55,7 @@ class TrackerApp : Application(), Configuration.Provider {
 @Module @InstallIn(SingletonComponent::class)
 object TrackerModule {
     @Provides @Singleton fun database(@ApplicationContext context: Context): TrackerDatabase =
-        Room.databaseBuilder(context, TrackerDatabase::class.java, "repo-ledger.db").build()
+        Room.databaseBuilder(context, TrackerDatabase::class.java, "repo-ledger.db").addMigrations(MIGRATION_1_2).build()
 
     private fun client(base: String, api: Boolean): Retrofit {
         val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
@@ -68,6 +68,7 @@ object TrackerModule {
             .addConverterFactory(Json { ignoreUnknownKeys = true }.asConverterFactory("application/json".toMediaType())).build()
     }
     @Provides @Singleton fun github(): GithubApi = client("https://api.github.com/", true).create(GithubApi::class.java)
+    @Provides fun githubCredentials(vault: TokenVault): GithubCredentials = vault
     @Provides @Singleton fun device(): DeviceApi = client("https://github.com/", false).create(DeviceApi::class.java)
 }
 
@@ -124,9 +125,15 @@ class Settings @Inject constructor(@ApplicationContext private val context: Cont
     }.distinctUntilChanged()
 }
 
+interface GithubCredentials {
+    fun get(user: Long, write: Boolean): String?
+    fun clear(user: Long, write: Boolean)
+    fun clearIfMatching(user: Long, write: Boolean, token: String)
+}
+
 /** Only authenticated ciphertext and its random IV reach disk; the AES key cannot be exported. */
 @Singleton
-class TokenVault @Inject constructor(@ApplicationContext context: Context) {
+class TokenVault @Inject constructor(@ApplicationContext context: Context) : GithubCredentials {
     private val files = context.getSharedPreferences("oauth_ciphertext", Context.MODE_PRIVATE)
     private val namespace = "repo-ledger.oauth.v1"
     private fun name(user: Long, write: Boolean) = "$user:${if (write) "write" else "read"}"
@@ -138,7 +145,7 @@ class TokenVault @Inject constructor(@ApplicationContext context: Context) {
             generateKey()
         }
     }
-    @Synchronized fun get(user: Long, write: Boolean = false): String? {
+    @Synchronized override fun get(user: Long, write: Boolean): String? {
         val name = name(user, write)
         val data = files.getString(name, null) ?: return null
         return try {
@@ -157,8 +164,8 @@ class TokenVault @Inject constructor(@ApplicationContext context: Context) {
         val encoded = Base64.encodeToString(cipher.iv + cipher.doFinal(token.toByteArray()), Base64.NO_WRAP)
         check(files.edit().putString(name, encoded).commit())
     }
-    @Synchronized fun clear(user: Long, write: Boolean) { files.edit().remove(name(user, write)).apply() }
-    @Synchronized fun clearIfMatching(user: Long, write: Boolean, token: String) {
+    @Synchronized override fun clear(user: Long, write: Boolean) { files.edit().remove(name(user, write)).apply() }
+    @Synchronized override fun clearIfMatching(user: Long, write: Boolean, token: String) {
         if (get(user, write) == token) clear(user, write)
     }
 }
