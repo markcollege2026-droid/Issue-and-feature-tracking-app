@@ -55,6 +55,18 @@ jobs:
             grep -E '^e: |^> Task .* FAILED| > .* FAILED|^ERROR' "$out" | head -15 | while IFS= read -r line; do
               echo "::error::${line//%/%25}"
             done || true
+            python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          for path in Path('app/build/test-results/testReleaseUnitTest').glob('TEST-*.xml'):
+              for case in ET.parse(path).getroot().iter('testcase'):
+                  failure = case.find('failure')
+                  if failure is None:
+                      failure = case.find('error')
+                  if failure is not None:
+                      message = f"{case.get('name')}: {failure.get('message', '')}"
+                      print('::error::' + message.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A'))
+          PY
             exit 1
           fi
       - name: Assemble with the persistent public test key

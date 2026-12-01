@@ -14,7 +14,6 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
-import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -35,6 +34,7 @@ class WorkspacePersistenceTest {
     private lateinit var settings: Settings
     private lateinit var store: TrackerStore
     private lateinit var login: DeviceLogin
+    @Volatile private var offline = false
     private val repo = Repo(10, 42, "team", "test", "Private test repository", "private", "Kotlin", "", 1, 0)
     private val other = repo.copy(userId = 11)
     private val credentials = object : GithubCredentials {
@@ -49,7 +49,10 @@ class WorkspacePersistenceTest {
     private fun open() {
         db = Room.databaseBuilder(context, TrackerDatabase::class.java, name).addMigrations(MIGRATION_1_2).build()
         val client = Retrofit.Builder().baseUrl(server.url("/"))
-            .client(OkHttpClient.Builder().retryOnConnectionFailure(false).build())
+            .client(OkHttpClient.Builder().retryOnConnectionFailure(false).addInterceptor { chain ->
+                if (offline) throw java.io.IOException("Offline fixture")
+                chain.proceed(chain.request())
+            }.build())
             .addConverterFactory(Json { ignoreUnknownKeys = true }.asConverterFactory("application/json".toMediaType()))
             .build()
         val api = client.create(GithubApi::class.java)
@@ -154,9 +157,12 @@ class WorkspacePersistenceTest {
     @Test fun disconnectedRequestDoesNotReplaceCachedIssues() = runBlocking {
         db.dao().saveRepos(listOf(repo))
         server.enqueue(json("[${issue()}]")); store.syncIssues(repo)
-        repeat(3) { server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AT_START)) }
+        offline = true
         try { store.syncIssues(repo); fail("Expected transport failure") } catch (_: java.io.IOException) { }
         assertEquals(9, db.dao().issues(repo.userId, repo.id).first().single().number)
+        offline = false
+        server.enqueue(json("[]")); store.syncIssues(repo)
+        assertTrue(db.dao().issues(repo.userId, repo.id).first().isEmpty())
     }
 
     @Test fun ambiguousPublishPersistsGuardAndReconcilesToExistingIssue() = runBlocking {
