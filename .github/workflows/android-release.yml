@@ -1,0 +1,105 @@
+name: Android Release Build (Agent B)
+
+on:
+  push:
+    branches:
+      - arena/b796e630-issue-and-feature-tracking-app
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licenses and install build-tools
+        run: |
+          yes | sdkmanager --licenses || true
+          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Bootstrap Gradle wrapper
+        run: gradle wrapper --gradle-version 8.11.1
+
+      - name: Run Release Lint
+        run: ./gradlew :app:lintRelease --stacktrace
+
+      - name: Run Release Unit Tests
+        run: ./gradlew :app:testReleaseUnitTest --stacktrace
+
+      - name: Assemble Signed Release APK
+        run: ./gradlew :app:assembleRelease --stacktrace
+
+      - name: Verify APK exists, is signed, non-debuggable, and has exact Application ID
+        run: |
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK_PATH" ]; then
+            echo "ERROR: Release APK not found at $APK_PATH"
+            exit 1
+          fi
+
+          BUILD_TOOLS="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          echo "=== Verifying APK signature ==="
+          "$BUILD_TOOLS/apksigner" verify --verbose "$APK_PATH"
+
+          echo "=== Verifying APK metadata ==="
+          BADGING=$("$BUILD_TOOLS/aapt2" dump badging "$APK_PATH")
+          echo "$BADGING" | head -n 20
+
+          echo "$BADGING" | grep -q "package: name='io.github.markcollege2026droid.issuetracker.agentb'" || {
+            echo "ERROR: Application ID mismatch!"
+            exit 1
+          }
+
+          echo "$BADGING" | grep -q "application-label:'Issue Tracker - Agent B'" || {
+            echo "ERROR: Application label mismatch!"
+            exit 1
+          }
+
+          if echo "$BADGING" | grep -q "application-debuggable"; then
+            echo "ERROR: Release APK must not be debuggable!"
+            exit 1
+          fi
+
+          echo "APK verification passed!"
+
+      - name: Upload Signed Release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: github-tracker-agentb-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+
+      - name: Upload Unit Test Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: github-tracker-agentb-test-reports
+          path: app/build/reports/tests/testReleaseUnitTest/
+          if-no-files-found: ignore
+
+      - name: Upload Lint Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: github-tracker-agentb-lint-reports
+          path: app/build/reports/lint-results-release.*
+          if-no-files-found: ignore
