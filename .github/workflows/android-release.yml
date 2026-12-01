@@ -23,13 +23,11 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Accept Android SDK licenses and install build-tools
         run: |
-          yes | sdkmanager --licenses || true
-          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -56,7 +54,7 @@ jobs:
             exit 1
           fi
 
-          BUILD_TOOLS="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
           echo "=== Verifying APK signature ==="
           "$BUILD_TOOLS/apksigner" verify --verbose "$APK_PATH"
 
