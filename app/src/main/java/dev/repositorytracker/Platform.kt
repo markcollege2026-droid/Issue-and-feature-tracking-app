@@ -126,6 +126,7 @@ class Settings @Inject constructor(@ApplicationContext private val context: Cont
 }
 
 interface GithubCredentials {
+    fun set(user: Long, write: Boolean, token: String)
     fun get(user: Long, write: Boolean): String?
     fun clear(user: Long, write: Boolean)
     fun clearIfMatching(user: Long, write: Boolean, token: String)
@@ -156,7 +157,7 @@ class TokenVault @Inject constructor(@ApplicationContext context: Context) : Git
             cipher.doFinal(bytes, 12, bytes.size - 12).decodeToString()
         } catch (_: Exception) { files.edit().remove(name).apply(); null }
     }
-    @Synchronized fun set(user: Long, write: Boolean, token: String) {
+    @Synchronized override fun set(user: Long, write: Boolean, token: String) {
         val name = name(user, write)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key())
@@ -172,7 +173,7 @@ class TokenVault @Inject constructor(@ApplicationContext context: Context) : Git
 
 @Singleton
 class DeviceLogin @Inject constructor(private val device: DeviceApi, private val api: GithubApi,
-    private val vault: TokenVault, private val db: TrackerDatabase, private val settings: Settings) {
+    private val vault: GithubCredentials, private val db: TrackerDatabase, private val settings: Settings) {
     suspend fun start(write: Boolean, enteredClient: String?, onCode: (DeviceCode) -> Unit) {
         val prefs = settings.data.first()
         val initialUser = prefs.active

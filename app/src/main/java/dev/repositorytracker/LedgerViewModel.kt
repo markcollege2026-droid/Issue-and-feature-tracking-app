@@ -75,6 +75,7 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
     fun back() { saved["repo"] = null }
     fun refresh(repo: Repo? = null, all: Boolean = false) {
         val user = preferences.value.active ?: return
+        if (repo != null && repo.userId != user) return
         if (user == SAMPLE) { messages.tryEmit("Sample workspace is stored on this device."); return }
         if (!online.value) { sync.value = sync.value.copy(message = "Offline · showing saved data"); return }
         if (syncJob?.isActive == true) { if (repo != null) queuedIssue = repo; return }

@@ -1,7 +1,6 @@
-name: Android release
+name: Android release (private signing)
+# Reserved for a deliberate production-signing transition; branch tests use android-local-test-apk.yml.
 on:
-  push:
-    branches: [arena/5d71cd70-issue-and-feature-tracking-app]
   workflow_dispatch:
 permissions:
   contents: read

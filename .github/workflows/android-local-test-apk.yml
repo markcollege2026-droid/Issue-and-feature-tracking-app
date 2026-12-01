@@ -39,8 +39,24 @@ jobs:
           accept-android-sdk-licenses: true
           log-accepted-android-sdk-licenses: false
       - name: Unit tests and lint
-        if: matrix.build == 'primary'
-        run: ./gradlew --no-daemon --continue :app:testReleaseUnitTest :app:lintRelease
+        shell: bash
+        run: |
+          out="$RUNNER_TEMP/quality-checks.log"
+          if ./gradlew --no-daemon --continue :app:testReleaseUnitTest :app:lintRelease 2>&1 | tee "$out"; then
+            python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          suites = [ET.parse(p).getroot() for p in Path('app/build/test-results/testReleaseUnitTest').glob('TEST-*.xml')]
+          assert suites, 'No unit test reports were generated'
+          counts = {key: sum(int(x.get(key, 0)) for x in suites) for key in ('tests', 'failures', 'errors', 'skipped')}
+          print('::notice::Release unit test results: ' + ', '.join(f'{k}={v}' for k, v in counts.items()))
+          PY
+          else
+            grep -E '^e: |^> Task .* FAILED| > .* FAILED|^ERROR' "$out" | head -15 | while IFS= read -r line; do
+              echo "::error::${line//%/%25}"
+            done || true
+            exit 1
+          fi
       - name: Assemble with the persistent public test key
         run: ./gradlew --no-daemon --no-build-cache -PrepoLedgerTestSigning=true :app:assembleRelease :app:assembleDebug
       - name: Verify both APK signatures and release debuggability
@@ -96,7 +112,7 @@ jobs:
               sys.exit(f"Packaged {marker} is not a compiled Boolean true.")
           print("Packaged APK: verified compiled Boolean true, not a string.")
           PY
-      - name: Upload debug-key-signed release APK
+      - name: Upload signed release and debug APKs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: github-tracker-test-apks-1.2.0-3-${{ matrix.build }}

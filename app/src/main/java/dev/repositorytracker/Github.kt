@@ -155,6 +155,6 @@ fun userMessage(error: Exception): String = when (error) {
         else -> "GitHub could not complete the request. Try again later."
     }
     is UserError -> error.message.orEmpty()
-    else -> "Something went wrong. Your local data was not cleared."
+    else -> "Could not complete the action. Try again."
 }
 class UserError(message: String) : Exception(message)

@@ -14,6 +14,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -33,10 +34,12 @@ class WorkspacePersistenceTest {
     private lateinit var server: MockWebServer
     private lateinit var settings: Settings
     private lateinit var store: TrackerStore
+    private lateinit var login: DeviceLogin
     private val repo = Repo(10, 42, "team", "test", "Private test repository", "private", "Kotlin", "", 1, 0)
     private val other = repo.copy(userId = 11)
     private val credentials = object : GithubCredentials {
         private val tokens = mutableMapOf((repo.userId to false) to "read-fixture", (repo.userId to true) to "write-fixture")
+        override fun set(user: Long, write: Boolean, token: String) { tokens[user to write] = token }
         override fun get(user: Long, write: Boolean) = tokens[user to write]
         override fun clear(user: Long, write: Boolean) { tokens.remove(user to write) }
         override fun clearIfMatching(user: Long, write: Boolean, token: String) {
@@ -45,17 +48,20 @@ class WorkspacePersistenceTest {
     }
     private fun open() {
         db = Room.databaseBuilder(context, TrackerDatabase::class.java, name).addMigrations(MIGRATION_1_2).build()
-        val api = Retrofit.Builder().baseUrl(server.url("/"))
+        val client = Retrofit.Builder().baseUrl(server.url("/"))
             .client(OkHttpClient.Builder().retryOnConnectionFailure(false).build())
             .addConverterFactory(Json { ignoreUnknownKeys = true }.asConverterFactory("application/json".toMediaType()))
-            .build().create(GithubApi::class.java)
+            .build()
+        val api = client.create(GithubApi::class.java)
         store = TrackerStore(db, api, credentials, settings)
+        login = DeviceLogin(client.create(DeviceApi::class.java), api, credentials, db, settings)
     }
     @Before fun setup() {
         context.deleteDatabase(name)
         server = MockWebServer().apply { start() }
         WorkManagerTestInitHelper.initializeTestWorkManager(context, Configuration.Builder().build())
         settings = Settings(context)
+        runBlocking { settings.automatic(false) }
         open()
     }
     @After fun teardown() {
@@ -145,6 +151,14 @@ class WorkspacePersistenceTest {
         assertEquals("Bearer read-fixture", server.takeRequest().getHeader("Authorization"))
     }
 
+    @Test fun disconnectedRequestDoesNotReplaceCachedIssues() = runBlocking {
+        db.dao().saveRepos(listOf(repo))
+        server.enqueue(json("[${issue()}]")); store.syncIssues(repo)
+        repeat(3) { server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AT_START)) }
+        try { store.syncIssues(repo); fail("Expected transport failure") } catch (_: java.io.IOException) { }
+        assertEquals(9, db.dao().issues(repo.userId, repo.id).first().single().number)
+    }
+
     @Test fun ambiguousPublishPersistsGuardAndReconcilesToExistingIssue() = runBlocking {
         settings.account(repo.userId)
         db.dao().saveRepos(listOf(repo))
@@ -163,6 +177,43 @@ class WorkspacePersistenceTest {
         assertEquals("Local impact", saved.notes)
         assertEquals("Synced", saved.syncStatus)
         assertEquals("GET", server.takeRequest().method)
+    }
+
+    @Test fun deviceAuthorizationBindsTokenToVerifiedAccountAndLoadsPrivateRepo() = runBlocking {
+        server.enqueue(json("""{"device_code":"one-time","user_code":"ABCD-1234","verification_uri":"https://github.com/login/device","expires_in":900}"""))
+        server.enqueue(json("""{"access_token":"ghu_test-fixture"}"""))
+        server.enqueue(json("""{"id":10,"login":"octocat"}"""))
+        login.start(false, "Iv23testfixture") { assertEquals("ABCD-1234", it.code) }
+        assertEquals("octocat", db.dao().user(repo.userId).first()!!.username)
+        assertEquals("Iv23testfixture", settings.data.first().readClient)
+        assertEquals(repo.userId, settings.data.first().active)
+        server.enqueue(json("""[{"id":42,"owner":{"id":10,"login":"team"},"name":"test","private":true,"html_url":"https://github.com/team/test"}]"""))
+        store.syncRepos(repo.userId)
+        assertEquals("private", db.dao().repos(repo.userId).first().single().visibility)
+        assertEquals("/login/device/code", server.takeRequest().path)
+        assertEquals("/login/oauth/access_token", server.takeRequest().path)
+        assertEquals("Bearer ghu_test-fixture", server.takeRequest().getHeader("Authorization"))
+        assertEquals("Bearer ghu_test-fixture", server.takeRequest().getHeader("Authorization"))
+        server.enqueue(json("{}", 401))
+        try { store.syncRepos(repo.userId); fail("Expected revoked authorization") } catch (e: GitFailure) { assertEquals(401, e.status) }
+        assertFalse(store.authorized(repo.userId))
+        assertEquals(42L, db.dao().repos(repo.userId).first().single().id)
+    }
+
+    @Test fun successfulPublishLinksIssueAndBlocksSecondPost() = runBlocking {
+        settings.account(repo.userId)
+        db.dao().saveRepos(listOf(repo))
+        val bug = Bug(userId = repo.userId, repoId = repo.id, title = "Crash", description = "Details", steps = "Launch", severity = "High")
+        store.saveBug(bug)
+        server.enqueue(json(issue(), 201))
+        store.publish(repo, bug)
+        val request = server.takeRequest()
+        val body = request.body.readUtf8()
+        assertEquals("Bearer write-fixture", request.getHeader("Authorization"))
+        assertTrue(body.contains("Launch")); assertTrue(body.contains("Severity: High")); assertTrue(body.contains(publishMarker(bug.id)))
+        assertEquals(9, db.dao().bug(bug.id)?.issueNumber)
+        try { store.publish(repo, bug); fail("A linked bug cannot be published again") } catch (_: UserError) { }
+        assertEquals(1, server.requestCount)
     }
 
     @Test fun editorDraftSurvivesAndroidParcelRoundTrip() {
