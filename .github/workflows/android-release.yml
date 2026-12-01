@@ -38,13 +38,28 @@ jobs:
         run: gradle wrapper --gradle-version 8.11.1
 
       - name: Run Release Lint
-        run: ./gradlew :app:lintRelease --stacktrace
+        run: |
+          set -o pipefail
+          ./gradlew :app:lintRelease --stacktrace 2>&1 | tee lint.log || {
+            tail -n 60 lint.log | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          }
 
       - name: Run Release Unit Tests
-        run: ./gradlew :app:testReleaseUnitTest --stacktrace
+        run: |
+          set -o pipefail
+          ./gradlew :app:testReleaseUnitTest --stacktrace 2>&1 | tee test.log || {
+            tail -n 60 test.log | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          }
 
       - name: Assemble Signed Release APK
-        run: ./gradlew :app:assembleRelease --stacktrace
+        run: |
+          set -o pipefail
+          ./gradlew :app:assembleRelease --stacktrace 2>&1 | tee assemble.log || {
+            tail -n 60 assemble.log | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          }
 
       - name: Verify APK exists, is signed, non-debuggable, and has exact Application ID
         run: |
