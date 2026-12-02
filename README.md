@@ -1,2 +1,2 @@
 # Issue-and-feature-tracking-app
-An application to track bugs features editions items for removal from Kings being built inside GitHub repositories
+An application to track bugs, features and items for removal from apps being built inside GitHub repositories
