@@ -16,12 +16,18 @@ class DeviceJourneysTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val device = UiDevice.getInstance(instrumentation)
     private fun find(text: String) = requireNotNull(device.wait(Until.findObject(By.text(text)), 12_000)) { "Missing UI label: $text" }
+    private fun repository() = device.wait(Until.findObject(By.text("Timer App")), 3_000) ?: run {
+        // Compact emulator profiles can put the first repository card below the summary and filters.
+        val x = device.displayWidth / 2
+        device.swipe(x, device.displayHeight * 3 / 4, x, device.displayHeight / 3, 25)
+        find("Timer App")
+    }
 
     @Test fun sampleWorkspaceOpensRepositoryAndPreservesNavigationOnRecreate() {
         ActivityScenario.launch(MainActivity::class.java).use { activity ->
             val entry = device.wait(Until.findObject(By.text("Open sample workspace")), 10_000)
             entry?.click()
-            find("Timer App").click()
+            repository().click()
             find("Bugs").let { bugs ->
                 val tabs = device.findObjects(By.text("Bugs"))
                 (tabs.maxByOrNull { it.visibleBounds.centerY() } ?: bugs).click()
@@ -34,7 +40,7 @@ class DeviceJourneysTest {
             requireNotNull(device.wait(Until.findObject(By.desc("Close editor")), 8_000)).click()
             find("New bug")
             requireNotNull(device.wait(Until.findObject(By.desc("Back to repositories")), 8_000)).click()
-            find("Timer App")
+            repository()
         }
     }
 
