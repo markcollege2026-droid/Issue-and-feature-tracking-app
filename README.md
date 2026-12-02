@@ -25,12 +25,16 @@ Debug always uses the public key. Release uses it only when `repoLedgerTestSigni
 
 ## GitHub connection and sync
 
-- **Connect GitHub** uses Device Flow in the browser. Register and install a GitHub App with **Issues: Read-only**, enable Device Flow, and enter the public **Client ID** in Repo Ledger. The app only sees repositories available to both the account and the installation. No client secret or private key is required. Build maintainers may optionally prefill the public ID using `GITHUB_READ_CLIENT_ID`.
+- **Connect GitHub** opens a Custom Tab with browser authorization when built for a configured HTTPS broker; see [deployment, App Links, and the trust model](docs/oauth.md). The stock APK uses **Device Flow** unless a broker host is configured. To use Device Flow, register and install a GitHub App with **Issues: Read-only**, enable Device Flow, and enter the public **Client ID** in Repo Ledger. The app only sees repositories available to both the account and the installation. No client secret or private key is required for Device Flow. Browser mode keeps client secrets on the broker only. Build maintainers may optionally prefill the public ID using `GITHUB_READ_CLIENT_ID`.
 - Room stores local records and the last complete repository/issue snapshots by account and repository. A failed refresh preserves the previous snapshot. Local plans, notes, and severity are not uploaded by sync. Reconnect or enable background refresh to update remote metadata. GitHub’s repository open count can include pull requests; the imported list hides them by default.
-- OAuth tokens are encrypted with Android Keystore-backed AES-GCM. Sign-out clears the active account’s stored tokens, not its Room data. App data is not backed up to GitHub, and Android application backup is disabled.
+- GitHub App user tokens (`ghu_`) are encrypted with Android Keystore-backed AES-GCM. Sign-out and switching clear the previous account’s stored tokens, not its Room data. Expired or revoked tokens need reauthorization; there is no automatic refresh. App data is not backed up to GitHub, and Android application backup is disabled.
 - **Authorize issue creation** requires a separate GitHub App with **Issues: Read and write** and the same account (`GITHUB_WRITE_CLIENT_ID` can prefill its public ID). Publishing is explicit. If GitHub’s response is inconclusive, sync can recover the issue link using an opaque marker included in the issue body. Another POST is blocked until the issue is linked or you deliberately enable a retry after checking GitHub.
 
+Database schema v2 retains `MIGRATION_1_2`: recognized bug severities are preserved and invalid values normalize to Medium. This version introduces no new schema or destructive upgrade.
+
 ## Testing
+
+Branch pushes and PRs to `main` run host JVM tests, Robolectric/Room and mocked GitHub integration tests, release lint, a broker contract suite, independent signed APK builds, and Android emulator instrumentation. CI checks application ID, minimum/target SDK, version, release debuggability, signatures and the AppLock marker. The private-signing workflow is deliberately separate and opt-in. Manual dispatch is only available when GitHub enables it for the workflow on the default branch; push checks work on the implementation branch now.
 
 See the [manual device-testing protocol](docs/device-testing.md) for update, data survival, GitHub, offline, accessibility, and stability checks. Automated test results are available on the test workflow run and are not evidence of a real-device pass.
 

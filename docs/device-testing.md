@@ -113,3 +113,14 @@ For BUG-01–04: open **Bugs → New bug**, enter the name below and a descripti
 |---|---|---|---|---|---|
 | STAB-01 / E | Spend at least 30 minutes alternating edits, searches, tab switching, relaunches, and sync in two repos. Keep a short list of expected counts and sentinels. | No crash, freeze, permanent spinner, duplicate, lost edit, incorrect count, or unexpected account/navigation change. | — | Not Tested | High |
 | STAB-02 / S | Repeat small batches of save/archive/restore while a large test issue import runs, then close and reopen. | Records and counts converge consistently; no actions silently revert edits. | — | Not Tested | High |
+
+## Configured browser OAuth (additional essential cases)
+
+Run only against an operator-provisioned test broker and disposable GitHub Apps/repos. If the APK was built without a broker, leave these rows Not Tested and use AUTH-01 through AUTH-04 for Device Flow.
+
+| ID / gate | Exact steps | Expected / failure signal | Actual result | Status | Failure severity |
+|---|---|---|---|---|---|
+| WEB-01 / E | On a configured build, tap Connect GitHub; verify the page is on `github.com`, authorize in the Custom Tab, then tap **Return to Repo Ledger**. | Android returns to Repo Ledger without a code-entry prompt; the correct read account and its installed repositories appear. | — | Not Tested | High |
+| WEB-02 / E | Start sign-in, dismiss it, then try returning from the previous browser page. Repeat after Android kills the background task. | The stale return cannot change the account. Starting a new session works and existing Room data remains. | — | Not Tested | Critical |
+| WEB-03 / E | On a configured write broker, authorize publishing first with a different GitHub user, then with the active read user. Test one post in a disposable repo. | The first attempt is rejected without affecting reading; only the second enables explicit publication. | — | Not Tested | Critical |
+| WEB-04 / E | Interrupt internet immediately before tapping the App Link; then reconnect and use a new attempt or **Use Device Flow**. If the link opens a web page, inspect **Open supported links** and verify the TLS host's `assetlinks.json`. | Failure gives a recovery path without displaying credentials, hanging indefinitely, or replacing the active account. | — | Not Tested | High |
