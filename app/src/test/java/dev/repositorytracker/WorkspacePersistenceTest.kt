@@ -7,13 +7,19 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
 import androidx.work.testing.WorkManagerTestInitHelper
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
+import java.util.concurrent.TimeUnit
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -36,6 +42,7 @@ class WorkspacePersistenceTest {
     private lateinit var login: DeviceLogin
     private lateinit var authorization: GithubAuthorization
     @Volatile private var offline = false
+    @Volatile private var failAfterPost = false
     private val repo = Repo(10, 42, "team", "test", "Private test repository", "private", "Kotlin", "", 1, 0)
     private val other = repo.copy(userId = 11)
     private val credentials = object : GithubCredentials {
@@ -55,7 +62,12 @@ class WorkspacePersistenceTest {
                 // Preserve production pagination origin validation, but send fixture traffic to the local test server.
                 val request = chain.request()
                 val local = server.url(request.url.encodedPath).newBuilder().encodedQuery(request.url.encodedQuery).build()
-                chain.proceed(request.newBuilder().url(local).build())
+                val response = chain.proceed(request.newBuilder().url(local).build())
+                if (failAfterPost && request.method == "POST") {
+                    response.close()
+                    throw java.net.SocketTimeoutException("Test fixture lost response after server received POST")
+                }
+                response
             }.build())
             .addConverterFactory(Json { ignoreUnknownKeys = true }.asConverterFactory("application/json".toMediaType()))
             .build()
@@ -289,6 +301,46 @@ class WorkspacePersistenceTest {
         assertEquals(9, db.dao().issues(repo.userId, repo.id).first().single().number)
         server.enqueue(json("[]")); store.syncRepos(repo.userId)
         assertFalse(db.dao().repo(repo.userId, repo.id)!!.available)
+    }
+
+    @Test fun simultaneousPublicationSendsOnlyOnePost() = runBlocking {
+        settings.account(repo.userId); db.dao().saveRepos(listOf(repo))
+        val bug = Bug(userId = repo.userId, repoId = repo.id, title = "Duplicate tap")
+        store.saveBug(bug)
+        server.enqueue(json(issue(), 201))
+        val attempts = List(2) { async { try { store.publish(repo, bug); true } catch (_: UserError) { false } } }
+        assertEquals(1, attempts.count { it.await() })
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test fun cancellationAfterPostPersistsGuardAcrossRestartAndReauthorization() = runBlocking {
+        settings.account(repo.userId); db.dao().saveRepos(listOf(repo))
+        val bug = Bug(userId = repo.userId, repoId = repo.id, title = "Interrupted")
+        store.saveBug(bug)
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+        val job = async { store.publish(repo, bug) }
+        val request = withContext(Dispatchers.IO) { server.takeRequest(10, TimeUnit.SECONDS) }
+        job.cancelAndJoin()
+        assertEquals("POST", request?.method)
+        db.close(); open()
+        server.enqueue(json("""{"id":10,"login":"same"}"""))
+        authorization.complete(true, repo.userId, "Iv23writefixture", "ghu_reauthorized")
+        try { store.publish(repo, bug); fail("An interrupted post must not retry") } catch (e: UserError) { assertEquals(publishUnconfirmedMessage, e.message) }
+        assertEquals(2, server.requestCount)
+        assertEquals(PUBLISH_UNCONFIRMED, db.dao().bug(bug.id)!!.syncStatus)
+    }
+
+    @Test fun lostSuccessResponseReconcilesWithoutRepeatingPost() = runBlocking {
+        settings.account(repo.userId); db.dao().saveRepos(listOf(repo))
+        val bug = Bug(userId = repo.userId, repoId = repo.id, title = "Response lost")
+        store.saveBug(bug)
+        server.enqueue(json(issue(), 201)); failAfterPost = true
+        try { store.publish(repo, bug); fail("Expected an unconfirmed result") } catch (e: UserError) { assertEquals(publishUnconfirmedMessage, e.message) }
+        assertEquals(1, server.requestCount)
+        failAfterPost = false
+        server.enqueue(json("[${issue(publishMarker(bug.id))}]")); store.syncIssues(repo)
+        assertEquals("Synced", db.dao().bug(bug.id)!!.syncStatus)
+        assertEquals(2, server.requestCount)
     }
 
     @Test fun editorDraftSurvivesAndroidParcelRoundTrip() {

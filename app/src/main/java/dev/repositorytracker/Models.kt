@@ -115,8 +115,8 @@ interface TrackerDao {
     suspend fun unconfirmedBugs(user: Long, repo: Long): List<Bug>
     @Query("UPDATE heavy_bugs SET syncStatus = :next WHERE id = :id AND issueId IS NULL")
     suspend fun setPublishState(id: String, next: String)
-    @Query("UPDATE heavy_bugs SET archived = :archived, updatedAt = :at WHERE id = :id")
-    suspend fun archiveBug(id: String, archived: Boolean, at: Long)
+    @Query("UPDATE heavy_bugs SET archived = :archived, updatedAt = :at WHERE id = :id AND userId = :user AND repoId = :repo")
+    suspend fun archiveBug(id: String, user: Long, repo: Long, archived: Boolean, at: Long)
     @Query("SELECT * FROM heavy_bugs WHERE userId = :user AND repoId = :repo AND issueId = :issue LIMIT 1")
     suspend fun findBug(user: Long, repo: Long, issue: Long): Bug?
     @Upsert suspend fun saveBug(value: Bug)
