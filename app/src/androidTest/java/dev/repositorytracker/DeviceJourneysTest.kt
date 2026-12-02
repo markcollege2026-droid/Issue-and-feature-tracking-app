@@ -38,6 +38,16 @@ class DeviceJourneysTest {
             compose.onNodeWithTag("bug-editor").assertDoesNotExist()
             compose.onNodeWithTag("repository-tab-bugs").assertIsSelected()
 
+            compose.onNodeWithTag("repository-create-item").performClick()
+            waitForTag("bug-title")
+            compose.onNodeWithTag("bug-title").performTextInput("Unsaved rotation fixture")
+            activity.recreate()
+            waitForTag("bug-title")
+            compose.onNodeWithTag("bug-title").assertTextContains("Unsaved rotation fixture")
+            compose.onNodeWithContentDescription("Close editor").performClick()
+            compose.onNodeWithText("Discard changes").performClick()
+            compose.onNodeWithTag("bug-editor").assertDoesNotExist()
+
             compose.onNodeWithContentDescription("Back to repositories").performClick()
             compose.onNodeWithTag("repository-grid").assertIsDisplayed()
         }

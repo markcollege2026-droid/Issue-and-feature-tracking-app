@@ -64,6 +64,7 @@ fun LedgerApp(vm: LedgerViewModel) {
     val ready by vm.ready.collectAsStateWithLifecycle()
     val online by vm.online.collectAsStateWithLifecycle()
     val selection by vm.repoId.collectAsStateWithLifecycle()
+    val selectionOwner by vm.repoOwner.collectAsStateWithLifecycle()
     val sync by vm.sync.collectAsStateWithLifecycle()
     val readAuth by vm.readAuth.collectAsStateWithLifecycle()
     val writeAuth by vm.writeAuth.collectAsStateWithLifecycle()
@@ -77,7 +78,7 @@ fun LedgerApp(vm: LedgerViewModel) {
     val context = LocalContext.current
     val error by vm.authError.collectAsStateWithLifecycle()
     val matching = data.user?.id == prefs.active && data.user != null
-    val repo = data.repos.firstOrNull { it.id == selection }.takeIf { matching }
+    val repo = data.repos.firstOrNull { it.id == selection }.takeIf { matching && selectionOwner == prefs.active }
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
     var connectionSetup by rememberSaveable { mutableStateOf<Boolean?>(null) }
     fun beginConnection(write: Boolean = false) {

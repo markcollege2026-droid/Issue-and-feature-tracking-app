@@ -93,7 +93,7 @@ fun BugEditor(vm: LedgerViewModel, initial: Bug, plans: List<Feature>, close: ()
             vm.action(after = close, onError = { saveError = it }) { saveBug(value) }.invokeOnCompletion { saving = false }
         }
     }, tag = "bug-editor") {
-        if (value.issueId == null) Field(value.title, { value = value.copy(title = it) }, "Title", attempted && value.title.isBlank(), true, limit = 200)
+        if (value.issueId == null) Field(value.title, { value = value.copy(title = it) }, "Title", attempted && value.title.isBlank(), true, limit = 200, tag = "bug-title")
         else Text("GitHub #${value.issueNumber}: ${value.title}", style = MaterialTheme.typography.titleMedium)
         val severity = BugSeverity.from(value.severity)
         Picker("Severity", severity.label, BugSeverity.entries.map { it.label }) { value = value.copy(severity = it) }
@@ -138,8 +138,8 @@ private fun EditorSheet(title: String, dirty: Boolean, saving: Boolean, close: (
 
 @Composable
 private fun Field(value: String, change: (String) -> Unit, label: String, error: Boolean = false,
-    single: Boolean = false, errorText: String = "$label is required.", limit: Int = 3000) {
-    OutlinedTextField(value, { change(it.take(limit)) }, modifier = Modifier.fillMaxWidth(), label = { Text(label) }, singleLine = single,
+    single: Boolean = false, errorText: String = "$label is required.", limit: Int = 3000, tag: String? = null) {
+    OutlinedTextField(value, { change(it.take(limit)) }, modifier = (if (tag != null) Modifier.testTag(tag) else Modifier).fillMaxWidth(), label = { Text(label) }, singleLine = single,
         minLines = if (single) 1 else 2, maxLines = if (single) 1 else 5, isError = error,
         supportingText = if (error) ({ Text(errorText) }) else null)
 }

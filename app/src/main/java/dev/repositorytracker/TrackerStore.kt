@@ -73,7 +73,7 @@ class TrackerStore @Inject internal constructor(private val db: TrackerDatabase,
         var current = (if (slot) load(user, true) else read) ?: throw GitFailure(401)
         var rotated = false
         try {
-            if (current.refresh != null && current.expiresAt?.let { it <= now() + 60_000 } == true && current.verified) {
+            if (current.refresh != null && current.expiresAt?.let { it <= now() + 60_000 } == true) {
                 current = rotate(user, slot, current)
                 rotated = true
             }
@@ -97,6 +97,7 @@ class TrackerStore @Inject internal constructor(private val db: TrackerDatabase,
         }
     }
     suspend fun refreshWorkspace(user: Long) = remote.withLock {
+        if (settings.data.first().active != user) return@withLock
         authenticated(user) { bearer ->
             refreshRepos(user, bearer)
             for (repo in dao.watchedRepos(user)) {

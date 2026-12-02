@@ -26,6 +26,7 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
     val ready = MutableStateFlow(false)
     val online = settings.online.stateIn(viewModelScope, SharingStarted.Eagerly, true)
     val repoId = saved.getStateFlow<Long?>("repo", null)
+    val repoOwner = saved.getStateFlow<Long?>("repo_owner", null)
     val workspace = preferences.map { it.active }.distinctUntilChanged().flatMapLatest { id ->
         if (id == null) flowOf(Workspace()) else combine(dao.user(id), dao.browsableRepos(id), dao.categories(id), dao.features(id), dao.bugs(id), ::Workspace)
     }.stateIn(viewModelScope, SharingStarted.Eagerly, Workspace())
@@ -78,13 +79,14 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
         writeAuth.value = id != null && readAuth.value && store.authorized(id, true)
     }
     fun open(repo: Repo) {
+        saved["repo_owner"] = repo.userId
         saved["repo"] = repo.id
         if (repo.userId != SAMPLE && repo.available) action {
             watchIssues(repo)
             if (repo.lastSyncedAt == 0L && online.value && readAuth.value) refresh(repo)
         }
     }
-    fun back() { saved["repo"] = null }
+    fun back() { saved["repo"] = null; saved["repo_owner"] = null }
     fun refresh(repo: Repo? = null, all: Boolean = false) {
         val user = preferences.value.active ?: return
         if (repo != null && repo.userId != user) return

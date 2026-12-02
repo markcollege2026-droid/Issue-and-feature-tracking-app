@@ -164,11 +164,24 @@ internal class TokenVault @Inject constructor(@ApplicationContext context: Conte
         val data = files.getString(name, null) ?: return null
         return try {
             val bytes = Base64.decode(data, Base64.NO_WRAP)
+            require(bytes.size >= 28) // 12-byte IV plus the GCM authentication tag.
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
             cipher.updateAAD(name.toByteArray())
             cipher.doFinal(bytes, 12, bytes.size - 12).decodeToString()
-        } catch (_: Exception) { files.edit().remove(name).apply(); null }
+        } catch (_: javax.crypto.AEADBadTagException) {
+            erase(name); null
+        } catch (_: IllegalArgumentException) {
+            erase(name); null
+        } catch (_: android.security.keystore.KeyPermanentlyInvalidatedException) {
+            // All encrypted slots use this key and can no longer be decrypted.
+            KeyStore.getInstance("AndroidKeyStore").apply { load(null); deleteEntry(namespace) }
+            check(files.edit().clear().commit())
+            null
+        } catch (_: java.security.GeneralSecurityException) {
+            // Do not delete saved credentials on a temporary Keystore/provider failure.
+            null
+        } catch (_: java.io.IOException) { null }
     }
     @Synchronized internal fun write(name: String, token: String) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
