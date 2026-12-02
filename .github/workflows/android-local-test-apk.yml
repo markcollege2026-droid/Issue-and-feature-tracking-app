@@ -66,7 +66,8 @@ jobs:
               if failure is None:
                   failure = case.find('error')
               if failure is not None:
-                  message = f"{case.get('name')}: {failure.get('message', '')}"
+                  reason = (failure.get('message') or failure.text or 'No failure details').strip().splitlines()[:5]
+                  message = f"{case.get('name')}: " + ' | '.join(reason)
                   print('::error::' + message.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')[:1200])
           print(f'::notice::Android instrumentation: tests={len(cases)}, failures={failures}, skipped={skipped}')
           assert len(cases) >= 2, 'Instrumentation did not run the required tests'
@@ -137,7 +138,8 @@ jobs:
                   if failure is None:
                       failure = case.find('error')
                   if failure is not None:
-                      message = f"{case.get('name')}: {failure.get('message', '')}"
+                      reason = (failure.get('message') or failure.text or 'No failure details').strip().splitlines()[:5]
+                  message = f"{case.get('name')}: " + ' | '.join(reason)
                       print('::error::' + message.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A'))
           PY
             exit 1
