@@ -85,7 +85,7 @@ class WorkspacePersistenceTest {
         server = MockWebServer().apply { start() }
         WorkManagerTestInitHelper.initializeTestWorkManager(context, Configuration.Builder().build())
         settings = Settings(context)
-        runBlocking { settings.automatic(false) }
+        runBlocking { settings.automatic(false); settings.account(null) }
         open()
     }
     @After fun teardown() {
