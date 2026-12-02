@@ -340,6 +340,30 @@ class WorkspacePersistenceTest {
         assertEquals("read-fixture", credentials.get(repo.userId, false))
     }
 
+    @Test fun pendingPatCannotOverwriteAnAccountThatChangedDuringConfirmation() = runBlocking {
+        settings.account(repo.userId)
+        val token = "github_pat_" + "x".repeat(40)
+        server.enqueue(json("""{"id":10,"login":"team"}""")); server.enqueue(json("[]"))
+        val pending = authorization.verifyPat(token, false)
+        settings.account(other.userId)
+        try { authorization.acceptPat(pending); fail("Applied a stale approval") } catch (_: UserError) { }
+        assertEquals(other.userId, settings.data.first().active)
+        assertEquals("read-fixture", credentials.get(repo.userId, false))
+        assertNull(credentials.get(other.userId, false))
+    }
+
+    @Test fun mismatchedRotatedIdentityNeverReadsOrOverwritesWorkspace() = runBlocking {
+        credentials.save(repo.userId, false, Credential("ghu_expired", AuthMethod.DEVICE, "Iv23readfixture", "ghr_old", now() - 1))
+        db.dao().saveRepos(listOf(repo))
+        server.enqueue(json("""{"access_token":"ghu_other","refresh_token":"ghr_other"}"""))
+        server.enqueue(json("""{"id":11,"login":"other"}"""))
+        try { store.syncRepos(repo.userId); fail("Accepted mismatched rotated identity") } catch (_: UserError) { }
+        assertEquals(2, server.requestCount)
+        assertNull(credentials.get(repo.userId, false))
+        assertEquals("write-fixture", credentials.get(repo.userId, true))
+        assertEquals(repo, db.dao().repo(repo.userId, repo.id))
+    }
+
     @Test fun patValidationConfirmationReplacementPermissionAndRemoval() = runBlocking {
         fun pat(fill: Char) = "github_pat_" + fill.toString().repeat(40)
         settings.account(repo.userId); db.dao().saveRepos(listOf(repo))

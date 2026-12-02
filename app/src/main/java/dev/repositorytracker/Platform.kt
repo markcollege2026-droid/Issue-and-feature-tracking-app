@@ -182,6 +182,7 @@ internal class TokenVault @Inject constructor(@ApplicationContext context: Conte
             // Do not delete saved credentials on a temporary Keystore/provider failure.
             null
         } catch (_: java.io.IOException) { null }
+        catch (_: java.security.ProviderException) { null }
     }
     @Synchronized internal fun write(name: String, token: String) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")

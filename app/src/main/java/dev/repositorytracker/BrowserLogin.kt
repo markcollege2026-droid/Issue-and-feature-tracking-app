@@ -120,7 +120,7 @@ internal fun brokerApi(host: String) = Retrofit.Builder().baseUrl("https://$host
 class BrowserLogin @Inject internal constructor(private val authorization: GithubAuthorization, private val pending: BrowserPending) {
     val configured: Boolean get() = BuildConfig.OAUTH_HOST.isNotBlank()
     private val host get() = BuildConfig.OAUTH_HOST
-    internal suspend fun restored() = if (configured) withContext(Dispatchers.IO) { pending.load(host) } else null
+    internal suspend fun restored() = withContext(Dispatchers.IO) { pending.load(host) }
     internal suspend fun cancel() = withContext(Dispatchers.IO) { pending.clear() }
     suspend fun start(write: Boolean, launch: (String) -> Unit) {
         check(configured)

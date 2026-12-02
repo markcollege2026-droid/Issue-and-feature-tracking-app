@@ -86,15 +86,33 @@ class BrokerContract(unittest.TestCase):
     def test_rotates_only_the_configured_github_app_refresh_token(self):
         self.reply = {'access_token': 'ghu_second', 'refresh_token': 'ghr_second', 'expires_in': 28800,
                       'refresh_token_expires_in': 16000000, 'client_secret': 'never forward'}
-        status, body, _ = self.app.refresh({'mode': 'write', 'client_id': 'Iv23writefixture', 'refresh_token': 'ghr_first'})
+        payload = {'mode': 'write', 'client_id': 'Iv23writefixture', 'refresh_token': 'ghr_first'}
+        status, body = self.request('/oauth/refresh', payload)
         self.assertEqual(status, '200 OK')
-        self.assertEqual(body, {'access_token': 'ghu_second', 'refresh_token': 'ghr_second', 'client_id': 'Iv23writefixture',
-                                'expires_in': 28800, 'refresh_token_expires_in': 16000000})
-        self.assertEqual(self.app.refresh({'mode': 'read', 'client_id': 'Iv23writefixture', 'refresh_token': 'ghr_first'})[0], '400 Bad Request')
-        self.assertEqual(self.app.refresh({'mode': 'write', 'client_id': 'Iv23writefixture', 'refresh_token': 'github_pat_fixture'})[0], '400 Bad Request')
+        self.assertEqual(json.loads(body), {'access_token': 'ghu_second', 'refresh_token': 'ghr_second', 'client_id': 'Iv23writefixture',
+                                             'expires_in': 28800, 'refresh_token_expires_in': 16000000})
+        self.assertEqual(self.sent[-1], dict(client_id='Iv23writefixture', client_secret='write-fixture',
+                                              grant_type='refresh_token', refresh_token='ghr_first'))
+        self.assertEqual(self.request('/oauth/refresh', dict(payload, mode='read'))[0], '400 Bad Request')
+        self.assertEqual(self.request('/oauth/refresh', dict(payload, refresh_token='github_pat_fixture'))[0], '400 Bad Request')
+        self.assertEqual(len(self.sent), 1)
         self.reply = {'error': 'bad_refresh_token', 'error_description': 'private detail'}
-        self.assertEqual(self.app.refresh({'mode': 'write', 'client_id': 'Iv23writefixture', 'refresh_token': 'ghr_first'})[:2],
-                         ('401 Unauthorized', {'error': 'bad_refresh_token'}))
+        status, body = self.request('/oauth/refresh', payload)
+        self.assertEqual((status, json.loads(body)), ('401 Unauthorized', {'error': 'bad_refresh_token'}))
+        self.reply = TimeoutError('private details')
+        status, body = self.request('/oauth/refresh', payload)
+        self.assertEqual((status, json.loads(body)), ('502 Bad Gateway', {'error': 'github_unavailable'}))
+
+    def test_assetlinks_document_uses_the_configured_signer_and_package(self):
+        digest = ':'.join(['AB'] * 32)
+        self.app = Broker('login.example.com', {'read': ('Iv23readfixture', 'fixture')}, self.app.db,
+                          self.exchange, lambda: self.now, fingerprints=(digest,))
+        status, body = self.request('/.well-known/assetlinks.json')
+        self.assertEqual(status, '200 OK')
+        self.assertEqual(json.loads(body), [{
+            'relation': ['delegate_permission/common.handle_all_urls'],
+            'target': {'namespace': 'android_app', 'package_name': 'dev.repositorytracker', 'sha256_cert_fingerprints': [digest]},
+        }])
 
     def test_denial_and_unfinished_session(self):
         sid, _ = self.start()
