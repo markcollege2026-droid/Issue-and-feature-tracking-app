@@ -46,7 +46,10 @@ class DeviceCode(val code: String, val verificationUrl: String)
 @Serializable class DeviceToken(
     @SerialName("access_token") val token: String? = null,
     val error: String? = null,
-    val interval: Long? = null
+    val interval: Long? = null,
+    @SerialName("refresh_token") val refresh: String? = null,
+    @SerialName("expires_in") val expires: Long? = null,
+    @SerialName("refresh_token_expires_in") val refreshExpires: Long? = null
 )
 private val deviceJson = Json { ignoreUnknownKeys = true }
 
@@ -85,6 +88,8 @@ interface GithubApi {
         @Path("owner") owner: String, @Path("repo") repo: String, @Body body: NewIssue): Response<GithubIssue>
 }
 interface DeviceApi {
+    @FormUrlEncoded @POST("login/oauth/access_token") suspend fun refresh(@Field("client_id") client: String,
+        @Field("refresh_token") refresh: String, @Field("grant_type") grant: String = "refresh_token"): Response<DeviceToken>
     @FormUrlEncoded @POST("login/device/code") suspend fun code(@Field("client_id") client: String): Response<DeviceChallenge>
     @FormUrlEncoded @POST("login/oauth/access_token") suspend fun token(@Field("client_id") client: String,
         @Field("device_code") code: String, @Field("grant_type") grant: String = "urn:ietf:params:oauth:grant-type:device_code"): Response<DeviceToken>
@@ -147,8 +152,8 @@ fun GithubIssue.local(key: RepoKey) = RemoteIssue(key.userId, key.repoId, id, nu
 fun userMessage(error: Exception): String = when (error) {
     is IOException -> "GitHub is unreachable. Your local changes are safe."
     is GitFailure -> when (error.status) {
-        401 -> "GitHub authorization expired. Connect again to sync."
-        403, 404 -> "GitHub did not grant access. Check the app installation and repository permissions."
+        401 -> "GitHub did not accept the credential. Retry sync or reconnect if it was revoked or expired."
+        403, 404 -> "GitHub did not grant access. Check the GitHub App installation or token permissions for this repository."
         429 -> "GitHub rate limit reached. Local editing is still available."
         410 -> "Issues are disabled for this repository. Local tracking still works."
         422 -> "GitHub rejected this issue. Check the repository and issue fields."

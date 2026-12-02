@@ -106,10 +106,19 @@ class Broker:
                                           redirect_uri=self.redirect, code_verifier=github_verifier))
         except (OSError, ValueError):
             return '502 Bad Gateway', {'error': 'github_unavailable'}, []
-        token = response.get('access_token') if isinstance(response, dict) else None
-        if not isinstance(token, str) or not token.startswith('ghu_'):
-            return '400 Bad Request', {'error': 'invalid_code'}, []
-        return '200 OK', {'access_token': token, 'client_id': client}, []
+        return token_result(response, client, rotating=False)
+
+    def refresh(self, data):
+        mode, client, refresh = (data.get(k) for k in ('mode', 'client_id', 'refresh_token'))
+        if (not isinstance(mode, str) or mode not in self.apps or client != self.apps[mode][0]
+                or not isinstance(refresh, str) or not re.fullmatch(r'ghr_[A-Za-z0-9_]{1,508}', refresh)):
+            return '400 Bad Request', {'error': 'invalid_request'}, []
+        try:
+            response = self.exchange(dict(client_id=client, client_secret=self.apps[mode][1],
+                                          grant_type='refresh_token', refresh_token=refresh))
+        except (OSError, ValueError):
+            return '502 Bad Gateway', {'error': 'github_unavailable'}, []
+        return token_result(response, client, rotating=True)
 
     def __call__(self, env, respond):
         method, path = env['REQUEST_METHOD'], env['PATH_INFO']
@@ -123,14 +132,14 @@ class Broker:
                 status, body, headers = self.callback(query)
             elif method == 'GET' and path == '/oauth/return':
                 status, body, headers = '200 OK', 'Open Repo Ledger and check that it can open supported links for this host.', [('Content-Type', 'text/plain; charset=utf-8')]
-            elif method == 'POST' and path in ('/oauth/start', '/oauth/redeem'):
+            elif method == 'POST' and path in ('/oauth/start', '/oauth/redeem', '/oauth/refresh'):
                 size = int(env.get('CONTENT_LENGTH') or 0)
                 if not 0 < size <= 2048 or env.get('CONTENT_TYPE', '').split(';')[0] != 'application/json':
                     raise ValueError()
                 data = json.loads(env['wsgi.input'].read(size))
                 if not isinstance(data, dict):
                     raise ValueError()
-                status, body, headers = (self.start if path.endswith('/start') else self.redeem)(data)
+                status, body, headers = {'/oauth/start': self.start, '/oauth/redeem': self.redeem, '/oauth/refresh': self.refresh}[path](data)
             else:
                 status, body, headers = '404 Not Found', {'error': 'not_found'}, []
         except (UnicodeError, ValueError):
@@ -145,6 +154,26 @@ class Broker:
                                     ('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'"),
                                     ('X-Content-Type-Options', 'nosniff')])
         return [body.encode()]
+
+
+def token_result(response, client, rotating):
+    if not isinstance(response, dict):
+        return '502 Bad Gateway', {'error': 'github_unavailable'}, []
+    if rotating and response.get('error') == 'bad_refresh_token':
+        return '401 Unauthorized', {'error': 'bad_refresh_token'}, []
+    token = response.get('access_token')
+    refresh = response.get('refresh_token')
+    if not isinstance(token, str) or not re.fullmatch(r'ghu_[A-Za-z0-9_]{1,508}', token):
+        return ('502 Bad Gateway', {'error': 'github_unavailable'}, []) if rotating else ('400 Bad Request', {'error': 'invalid_code'}, [])
+    result = {'access_token': token, 'client_id': client}
+    if isinstance(refresh, str) and re.fullmatch(r'ghr_[A-Za-z0-9_]{1,508}', refresh):
+        result['refresh_token'] = refresh
+    elif rotating:
+        return '502 Bad Gateway', {'error': 'github_unavailable'}, []
+    for key in ('expires_in', 'refresh_token_expires_in'):
+        if type(response.get(key)) is int and 0 < response[key] <= 315_576_000:
+            result[key] = response[key]
+    return '200 OK', result, []
 
 
 class ClosingConnection(sqlite3.Connection):

@@ -83,6 +83,19 @@ class BrokerContract(unittest.TestCase):
         self.assertEqual(self.request('/oauth/github/callback', query=f'state={sid}&code=test')[0], '400 Bad Request')
         self.assertFalse(self.sent)
 
+    def test_rotates_only_the_configured_github_app_refresh_token(self):
+        self.reply = {'access_token': 'ghu_second', 'refresh_token': 'ghr_second', 'expires_in': 28800,
+                      'refresh_token_expires_in': 16000000, 'client_secret': 'never forward'}
+        status, body, _ = self.app.refresh({'mode': 'write', 'client_id': 'Iv23writefixture', 'refresh_token': 'ghr_first'})
+        self.assertEqual(status, '200 OK')
+        self.assertEqual(body, {'access_token': 'ghu_second', 'refresh_token': 'ghr_second', 'client_id': 'Iv23writefixture',
+                                'expires_in': 28800, 'refresh_token_expires_in': 16000000})
+        self.assertEqual(self.app.refresh({'mode': 'read', 'client_id': 'Iv23writefixture', 'refresh_token': 'ghr_first'})[0], '400 Bad Request')
+        self.assertEqual(self.app.refresh({'mode': 'write', 'client_id': 'Iv23writefixture', 'refresh_token': 'github_pat_fixture'})[0], '400 Bad Request')
+        self.reply = {'error': 'bad_refresh_token', 'error_description': 'private detail'}
+        self.assertEqual(self.app.refresh({'mode': 'write', 'client_id': 'Iv23writefixture', 'refresh_token': 'ghr_first'})[:2],
+                         ('401 Unauthorized', {'error': 'bad_refresh_token'}))
+
     def test_denial_and_unfinished_session(self):
         sid, _ = self.start()
         self.assertEqual(self.redeem(sid, 'z' * 43)[0], '400 Bad Request')

@@ -10,27 +10,88 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 @Singleton
-class TrackerStore @Inject constructor(private val db: TrackerDatabase, private val api: GithubApi,
-    private val vault: GithubCredentials, private val settings: Settings) {
+class TrackerStore @Inject internal constructor(private val db: TrackerDatabase, private val api: GithubApi,
+    private val vault: GithubCredentials, private val settings: Settings, private val rotation: CredentialRefresh) {
     val dao get() = db.dao()
     private val remote = Mutex()
     // Order account changes with refresh and publication; a queued operation rechecks its account.
     internal suspend fun <T> accountTransition(block: suspend () -> T): T = remote.withLock { block() }
     private var retryAt = 0L
 
-    suspend fun authorized(user: Long, write: Boolean = false) = withContext(Dispatchers.IO) { vault.get(user, write) != null }
+    private suspend fun load(user: Long, write: Boolean) = withContext(Dispatchers.IO) { vault.load(user, write) }
+    internal suspend fun method(user: Long) = load(user, false)?.method
+    suspend fun authorized(user: Long, write: Boolean = false): Boolean {
+        val read = load(user, false) ?: return false
+        if (!write) return true
+        return if (read.method == AuthMethod.PAT) read.publish else load(user, true) != null
+    }
+    internal suspend fun setPatPublish(user: Long, enabled: Boolean) = remote.withLock {
+        if (settings.data.first().active != user) throw UserError("The active account changed.")
+        val current = load(user, false)?.takeIf { it.method == AuthMethod.PAT } ?: throw GitFailure(401)
+        withContext(Dispatchers.IO) { vault.save(user, false, current.publishing(enabled)) }
+    }
     suspend fun disconnect(user: Long, writeOnly: Boolean) = remote.withLock {
         withContext(Dispatchers.IO) {
             vault.clear(user, true)
             if (!writeOnly) vault.clear(user, false)
+            else vault.load(user, false)?.takeIf { it.method == AuthMethod.PAT }?.let { vault.save(user, false, it.publishing(false)) }
         }
         if (!writeOnly && settings.data.first().active == user) settings.account(null)
     }
+    // Called under the same remote mutex by UI, worker, and publication. Commit the rotated pair
+    // together before verification, so a cancelled caller or temporary /user outage cannot lose it.
+    private suspend fun rotate(user: Long, slot: Boolean, old: Credential): Credential =
+        withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+            val next = try { rotation.rotate(old, slot) } catch (e: GitFailure) {
+                if (e.status == 401) vault.clearIfMatching(user, slot, old.access)
+                throw e
+            }
+            vault.save(user, slot, next)
+            next
+        }
+
+    private suspend fun verify(user: Long, slot: Boolean, current: Credential): Credential {
+        val identity = try { retryRead { api.user(auth(current.access)).checked() } } catch (e: GitFailure) {
+            if (e.status == 401) withContext(Dispatchers.IO) { vault.clearIfMatching(user, slot, current.access) }
+            throw e
+        }
+        if (identity.id != user) {
+            withContext(Dispatchers.IO) { vault.clearIfMatching(user, slot, current.access) }
+            throw UserError("GitHub returned a different account. Reconnect before continuing.")
+        }
+        return current.verified().also { withContext(Dispatchers.IO) { vault.save(user, slot, it) } }
+    }
+
     private suspend fun <T> authenticated(user: Long, write: Boolean = false, block: suspend (String) -> T): T {
         if (now() < retryAt) throw GitFailure(429, retryAt)
-        val token = withContext(Dispatchers.IO) { vault.get(user, write) } ?: throw GitFailure(401)
-        return try { block(auth(token)) } catch (e: GitFailure) {
-            if (e.status == 401) withContext(Dispatchers.IO) { vault.clearIfMatching(user, write, token) }
+        val read = load(user, false) ?: throw GitFailure(401)
+        val slot = write && read.method != AuthMethod.PAT
+        if (write && !slot && !read.publish) throw UserError("Enable issue creation for this token first.")
+        if (slot && (!read.verified || read.expiresAt?.let { it <= now() + 60_000 } == true)) {
+            authenticated(user) { /* Keep the active read identity valid before a write. */ }
+        }
+        var current = (if (slot) load(user, true) else read) ?: throw GitFailure(401)
+        var rotated = false
+        try {
+            if (current.refresh != null && current.expiresAt?.let { it <= now() + 60_000 } == true && current.verified) {
+                current = rotate(user, slot, current)
+                rotated = true
+            }
+            if (!current.verified) current = verify(user, slot, current)
+            try { return block(auth(current.access)) }
+            catch (e: GitFailure) {
+                if (e.status != 401) throw e
+                if (!rotated && current.refresh != null) {
+                    val next = verify(user, slot, rotate(user, slot, current))
+                    if (!write) return block(auth(next.access))
+                    // Do not replay mutation callbacks, even after a definitive rejection.
+                    throw UserError("GitHub authorization was refreshed. Review the issue and try publishing again.")
+                }
+                // A single endpoint's 401 is not enough to discard an access-only credential.
+                verify(user, slot, current)
+                throw e
+            }
+        } catch (e: GitFailure) {
             e.retryAt?.let { retryAt = it }
             throw e
         }

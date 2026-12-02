@@ -68,7 +68,7 @@ object TrackerModule {
             .addConverterFactory(Json { ignoreUnknownKeys = true }.asConverterFactory("application/json".toMediaType())).build()
     }
     @Provides @Singleton fun github(): GithubApi = client("https://api.github.com/", true).create(GithubApi::class.java)
-    @Provides fun githubCredentials(vault: TokenVault): GithubCredentials = vault
+    @Provides internal fun githubCredentials(vault: TokenVault): GithubCredentials = vault
     @Provides @Singleton fun device(): DeviceApi = client("https://github.com/", false).create(DeviceApi::class.java)
 }
 
@@ -125,16 +125,18 @@ class Settings @Inject constructor(@ApplicationContext private val context: Cont
     }.distinctUntilChanged()
 }
 
-interface GithubCredentials {
-    fun set(user: Long, write: Boolean, token: String)
-    fun get(user: Long, write: Boolean): String?
+internal interface GithubCredentials {
+    fun save(user: Long, write: Boolean, credential: Credential)
+    fun load(user: Long, write: Boolean): Credential?
+    fun set(user: Long, write: Boolean, token: String) = save(user, write, Credential(token))
+    fun get(user: Long, write: Boolean) = load(user, write)?.access
     fun clear(user: Long, write: Boolean)
     fun clearIfMatching(user: Long, write: Boolean, token: String)
 }
 
 /** Only authenticated ciphertext and its random IV reach disk; the AES key cannot be exported. */
 @Singleton
-class TokenVault @Inject constructor(@ApplicationContext context: Context) : GithubCredentials {
+internal class TokenVault @Inject constructor(@ApplicationContext context: Context) : GithubCredentials {
     private val files = context.getSharedPreferences("oauth_ciphertext", Context.MODE_PRIVATE)
     private val namespace = "repo-ledger.oauth.v1"
     private fun name(user: Long, write: Boolean) = "$user:${if (write) "write" else "read"}"
@@ -146,8 +148,16 @@ class TokenVault @Inject constructor(@ApplicationContext context: Context) : Git
             generateKey()
         }
     }
-    @Synchronized override fun get(user: Long, write: Boolean): String? {
-        val name = name(user, write)
+    @Synchronized override fun load(user: Long, write: Boolean): Credential? {
+        val value = read(name(user, write)) ?: return null
+        if (!value.startsWith("{")) return Credential(value) // Existing encrypted access-only slot.
+        return try { Json.decodeFromString<Credential>(value) }
+        catch (_: Exception) { clear(user, write); null }
+    }
+    @Synchronized override fun save(user: Long, write: Boolean, credential: Credential) =
+        write(name(user, write), Json.encodeToString(Credential.serializer(), credential))
+
+    @Synchronized internal fun read(name: String): String? {
         val data = files.getString(name, null) ?: return null
         return try {
             val bytes = Base64.decode(data, Base64.NO_WRAP)
@@ -157,15 +167,15 @@ class TokenVault @Inject constructor(@ApplicationContext context: Context) : Git
             cipher.doFinal(bytes, 12, bytes.size - 12).decodeToString()
         } catch (_: Exception) { files.edit().remove(name).apply(); null }
     }
-    @Synchronized override fun set(user: Long, write: Boolean, token: String) {
-        val name = name(user, write)
+    @Synchronized internal fun write(name: String, token: String) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key())
         cipher.updateAAD(name.toByteArray())
         val encoded = Base64.encodeToString(cipher.iv + cipher.doFinal(token.toByteArray()), Base64.NO_WRAP)
         check(files.edit().putString(name, encoded).commit())
     }
-    @Synchronized override fun clear(user: Long, write: Boolean) { files.edit().remove(name(user, write)).apply() }
+    @Synchronized internal fun erase(name: String) { check(files.edit().remove(name).commit()) }
+    @Synchronized override fun clear(user: Long, write: Boolean) = erase(name(user, write))
     @Synchronized override fun clearIfMatching(user: Long, write: Boolean, token: String) {
         if (get(user, write) == token) clear(user, write)
     }
@@ -173,43 +183,72 @@ class TokenVault @Inject constructor(@ApplicationContext context: Context) : Git
 
 /** Shared account verification and credential lifecycle for both sign-in methods. */
 @Singleton
-class GithubAuthorization @Inject constructor(private val api: GithubApi, private val vault: GithubCredentials,
+class GithubAuthorization @Inject internal constructor(private val api: GithubApi, private val vault: GithubCredentials,
     private val db: TrackerDatabase, private val settings: Settings, private val store: TrackerStore) {
     suspend fun initialAccount(write: Boolean): Long? {
         val active = settings.data.first().active
-        if (write && (active == null || active == SAMPLE || withContext(Dispatchers.IO) { vault.get(active, false) } == null)) {
+        if (write && (active == null || active == SAMPLE || !store.authorized(active) || store.method(active) == AuthMethod.PAT)) {
             throw UserError("Connect a GitHub account for reading before enabling issue creation.")
         }
         return active
     }
 
-    suspend fun complete(write: Boolean, initialUser: Long?, client: String, token: String) {
-        if (!token.startsWith("ghu_")) throw UserError("Use a GitHub App, not an OAuth App or a personal access token.")
-        val user = retryRead { api.user(auth(token)).checked() }
-        store.accountTransition { saveAuthorization(write, initialUser, client, token, user) }
+    suspend fun complete(write: Boolean, initialUser: Long?, client: String, token: String) =
+        complete(write, initialUser, Credential(token, client = client))
+
+    internal suspend fun complete(write: Boolean, initialUser: Long?, credential: Credential) {
+        if (!credential.access.startsWith("ghu_")) throw UserError("GitHub did not return a GitHub App user token.")
+        val user = retryRead { api.user(auth(credential.access)).checked() }
+        store.accountTransition { saveAuthorization(write, initialUser, credential, user) }
     }
 
-    private suspend fun saveAuthorization(write: Boolean, initialUser: Long?, client: String, token: String, user: GithubUser) {
+    internal suspend fun verifyPat(token: String, publish: Boolean): PatApproval {
+        val trimmed = token.trim()
+        if (!trimmed.startsWith("github_pat_") || !trimmed.matches(Regex("[A-Za-z0-9_]{30,512}"))) {
+            throw UserError("Enter a fine-grained GitHub personal access token.")
+        }
+        val active = settings.data.first().active
+        val user = retryRead { api.user(auth(trimmed)).checked() }
+        // Non-mutating permission/access check. Empty is valid (e.g. approval pending / no selected repos).
+        retryRead { api.repos(auth(trimmed)).checked() }
+        return PatApproval(active, user, Credential(trimmed, AuthMethod.PAT, publish = publish))
+    }
+
+    internal suspend fun acceptPat(approval: PatApproval) = store.accountTransition {
+        saveAuthorization(false, approval.initial, approval.credential, approval.user)
+    }
+
+    private suspend fun saveAuthorization(write: Boolean, initialUser: Long?, credential: Credential, user: GithubUser) {
         val prefs = settings.data.first()
         if (prefs.active != initialUser) throw UserError("The active account changed. Start authorization again.")
-        if (client == prefs.githubClient(!write)) throw UserError("Use separate GitHub Apps for read access and issue creation.")
-        if (write && (initialUser != user.id || withContext(Dispatchers.IO) { vault.get(user.id, false) } == null)) {
-            throw UserError("Authorize issue creation using the same connected GitHub account.")
+        if (credential.method != AuthMethod.PAT && credential.client == prefs.githubClient(!write))
+            throw UserError("Use separate GitHub Apps for read access and issue creation.")
+        val previous = if (initialUser != null) withContext(Dispatchers.IO) { vault.load(initialUser, false) } else null
+        if (write && (initialUser != user.id || previous == null || previous.method == AuthMethod.PAT)) {
+            throw UserError("Authorize issue creation using the same connected GitHub App account.")
         }
-        if (!write) {
-            val dao = db.dao()
-            dao.saveUser(User(user.id, user.login, user.avatar, dao.user(user.id).first()?.createdAt ?: now()))
-        }
-        withContext(Dispatchers.IO) { vault.set(user.id, write, token) }
-        settings.connected(user.id, client, write)
-        if (!write && initialUser != null && initialUser != SAMPLE && initialUser != user.id) {
+        // Do not leave half a completed sign-in on lifecycle cancellation.
+        withContext(kotlinx.coroutines.NonCancellable) {
+            if (!write) {
+                val dao = db.dao()
+                dao.saveUser(User(user.id, user.login, user.avatar, dao.user(user.id).first()?.createdAt ?: now()))
+            }
             withContext(Dispatchers.IO) {
-                vault.clear(initialUser, true)
-                vault.clear(initialUser, false)
+                if (!write && (credential.method == AuthMethod.PAT || previous?.method == AuthMethod.PAT || initialUser != user.id)) {
+                    vault.clear(user.id, true)
+                }
+                vault.save(user.id, write, credential)
+            }
+            if (credential.method == AuthMethod.PAT) settings.account(user.id)
+            else settings.connected(user.id, credential.client, write)
+            if (!write && initialUser != null && initialUser != SAMPLE && initialUser != user.id) {
+                withContext(Dispatchers.IO) { vault.clear(initialUser, true); vault.clear(initialUser, false) }
             }
         }
     }
 }
+
+internal class PatApproval(val initial: Long?, val user: GithubUser, val credential: Credential)
 
 @Singleton
 class DeviceLogin @Inject constructor(private val device: DeviceApi, private val authorization: GithubAuthorization,
@@ -233,8 +272,14 @@ class DeviceLogin @Inject constructor(private val device: DeviceApi, private val
                 catch (e: GitFailure) { if (e.status in 500..599) continue else throw e }
             val token = result.token
             if (token != null && result.error == null) {
-                authorization.complete(write, initialUser, client, token)
-                return
+                val credentials = issued(result, AuthMethod.DEVICE, client)
+                // Once GitHub has consumed the device code, retry verification, not the exchange.
+                while (SystemClock.elapsedRealtime() < deadline) {
+                    try { authorization.complete(write, initialUser, credentials); return }
+                    catch (_: java.io.IOException) { delay(5_000) }
+                    catch (e: GitFailure) { if (e.status !in 500..599) throw e; delay(5_000) }
+                }
+                break
             }
             when (val error = result.error) {
                 "authorization_pending" -> Unit

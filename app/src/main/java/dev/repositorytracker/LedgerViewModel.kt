@@ -20,7 +20,7 @@ data class SyncState(val running: Boolean = false, val message: String? = null, 
 @OptIn(ExperimentalCoroutinesApi::class)
 @HiltViewModel
 class LedgerViewModel @Inject constructor(val store: TrackerStore, private val settings: Settings,
-    private val login: DeviceLogin, private val browser: BrowserLogin, private val saved: SavedStateHandle) : ViewModel() {
+    private val login: DeviceLogin, private val browser: BrowserLogin, private val authorization: GithubAuthorization, private val saved: SavedStateHandle) : ViewModel() {
     private val dao = store.dao
     val preferences = settings.data.stateIn(viewModelScope, SharingStarted.Eagerly, Preferences())
     val ready = MutableStateFlow(false)
@@ -36,6 +36,9 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
     val sync = MutableStateFlow(SyncState())
     val readAuth = MutableStateFlow(false)
     val writeAuth = MutableStateFlow(false)
+    internal val authMethod = MutableStateFlow<AuthMethod?>(null)
+    val patAccount = MutableStateFlow<String?>(null)
+    private var patApproval: PatApproval? = null
     val code = MutableStateFlow<DeviceCode?>(null)
     val authBusy = MutableStateFlow(false)
     val browserReady get() = browser.configured
@@ -48,7 +51,7 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
     private var syncJob: Job? = null
     private var queuedIssue: Repo? = null
     init {
-        viewModelScope.launch { settings.data.first(); ready.value = true }
+        viewModelScope.launch { settings.data.first(); ready.value = true; resumeBrowser() }
         viewModelScope.launch {
             var previousAccount: Long? = null
             combine(preferences.map { it.active }.distinctUntilChanged(), online) { id, connected -> id to connected }.collect { (id, connected) ->
@@ -64,6 +67,7 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
         }
     }
     private suspend fun updateAuthorization(id: Long? = preferences.value.active) {
+        authMethod.value = id?.let { store.method(it) }
         readAuth.value = id != null && id != SAMPLE && store.authorized(id)
         writeAuth.value = id != null && readAuth.value && store.authorized(id, true)
     }
@@ -111,6 +115,39 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
         browser.start(write) { url -> browserWaiting.value = true; launch(url) }
     }
 
+    fun resumeBrowser() {
+        viewModelScope.launch {
+            val pending = browser.restored() ?: return@launch
+            authorize(pending.write) { browserWaiting.value = true; browser.finish(pending) }
+        }
+    }
+    fun validatePat(token: String, publish: Boolean) {
+        if (authJob?.isActive == true) return
+        authJob = viewModelScope.launch {
+            authBusy.value = true
+            authError.value = null
+            try {
+                val candidate = authorization.verifyPat(token, publish)
+                patApproval = candidate
+                patAccount.value = candidate.user.login
+            } catch (e: CancellationException) { throw e }
+            catch (e: GitFailure) {
+                authError.value = if (e.status == 401) "GitHub did not accept this token. It may be invalid, revoked, or expired." else userMessage(e)
+            } catch (e: Exception) { authError.value = userMessage(e) }
+            finally { authBusy.value = false }
+        }
+    }
+    fun confirmPat() {
+        val candidate = patApproval ?: return
+        discardPat()
+        authorize(false) { authorization.acceptPat(candidate) }
+    }
+    fun discardPat() { patApproval = null; patAccount.value = null }
+    fun enablePatPublishing() = action(after = { viewModelScope.launch { updateAuthorization() } }) {
+        val user = preferences.value.active ?: return@action
+        setPatPublish(user, true)
+    }
+
     private fun authorize(write: Boolean, connect: suspend () -> Unit) {
         if (authJob?.isActive == true) return
         lastAuthorizationWasForWriting = write
@@ -118,18 +155,26 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
             authError.value = null
             authBusy.value = true
             try {
+                val before = settings.data.first().active
                 connect()
-                if (!write) back()
                 val active = settings.data.first().active
+                if (!write && before != active) back()
                 updateAuthorization(active)
                 if (!write && active != null && active == preferences.value.active && syncJob?.isActive != true) refresh()
                 if (write) messages.tryEmit("Issue creation enabled. Nothing will be posted automatically.")
+                else messages.tryEmit("GitHub connected. Local work is unchanged.")
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { authError.value = userMessage(e) }
             finally { code.value = null; browserWaiting.value = false; authBusy.value = false }
         }
     }
-    fun cancelAuth() { authJob?.cancel(); authError.value = null }
+    fun cancelAuth() {
+        val previous = authJob
+        previous?.cancel()
+        discardPat()
+        authError.value = null
+        if (browser.configured) viewModelScope.launch { previous?.join(); browser.cancel() }
+    }
     fun signOut(writeOnly: Boolean = false) = action {
         val id = preferences.value.active ?: return@action
         cancelAuth()

@@ -6,6 +6,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.os.PersistableBundle
 import android.content.Context
+import android.content.Intent
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.browser.customtabs.CustomTabsIntent
@@ -33,6 +34,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -64,6 +67,10 @@ fun LedgerApp(vm: LedgerViewModel) {
     val sync by vm.sync.collectAsStateWithLifecycle()
     val readAuth by vm.readAuth.collectAsStateWithLifecycle()
     val writeAuth by vm.writeAuth.collectAsStateWithLifecycle()
+    val authMethod by vm.authMethod.collectAsStateWithLifecycle()
+    val patAccount by vm.patAccount.collectAsStateWithLifecycle()
+    var patSetup by rememberSaveable { mutableStateOf(false) }
+    var patWrite by rememberSaveable { mutableStateOf(false) }
     val device by vm.code.collectAsStateWithLifecycle()
     val busy by vm.authBusy.collectAsStateWithLifecycle()
     val browserWaiting by vm.browserWaiting.collectAsStateWithLifecycle()
@@ -88,7 +95,7 @@ fun LedgerApp(vm: LedgerViewModel) {
         Box(Modifier.fillMaxSize().padding(outer), contentAlignment = Alignment.TopCenter) {
             when {
                 !ready || prefs.active != null && !matching -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
-                !matching -> Welcome(online, busy, { beginConnection() }, vm::sample)
+                !matching -> Welcome(online, busy, { beginConnection() }, { patSetup = true }, vm::sample)
                 repo == null -> key(prefs.active) {
                     Home(data, sync, online, readAuth, { settingsOpen = true }, { vm.refresh() }, vm::open) { beginConnection() }
                 }
@@ -102,19 +109,38 @@ fun LedgerApp(vm: LedgerViewModel) {
             Heading("Workspace settings")
             Text(if (user.id == SAMPLE) "Sample workspace · local only" else "Signed in as @${user.username}")
             if (user.id != SAMPLE) {
+                Text(authMethod?.label ?: "Not connected · local data available")
                 SwitchRow("Automatic GitHub refresh", "Refresh repositories and opened issue lists in the background.", prefs.auto, vm::toggleAuto)
                 SwitchRow("Include pull requests", "Show pull requests in the imported issue list.", prefs.pulls, vm::togglePulls)
                 HorizontalDivider()
                 Text("GitHub issue creation", style = MaterialTheme.typography.titleMedium)
-                Text(if (writeAuth) "On. Publishing always requires confirmation." else "Off. Requires a separate GitHub App with issue-write access.")
-                if (writeAuth) OutlinedButton(onClick = { vm.signOut(true) }) { Text("Disable issue creation") }
-                else OutlinedButton(onClick = { beginConnection(true) }, enabled = online && readAuth) { Text("Authorize issue creation") }
-                TextButton(onClick = { beginConnection() }, enabled = online) { Text("Reconnect or switch account") }
+                if (authMethod == AuthMethod.PAT) {
+                    Text(if (writeAuth) "Issue creation enabled locally. GitHub checks Issues write access for each repository." else "Read connection · issue creation disabled locally.")
+                    if (writeAuth) OutlinedButton(onClick = { vm.signOut(true) }) { Text("Disable issue creation") }
+                    else OutlinedButton(onClick = { patWrite = true }, enabled = readAuth) { Text("Enable issue creation") }
+                } else {
+                    Text(if (writeAuth) "On. Publishing always requires confirmation." else "Off. Requires a separate GitHub App with issue-write access.")
+                    if (writeAuth) OutlinedButton(onClick = { vm.signOut(true) }) { Text("Disable issue creation") }
+                    else OutlinedButton(onClick = { beginConnection(true) }, enabled = online && readAuth) { Text("Authorize issue creation") }
+                }
+                TextButton(onClick = { beginConnection() }, enabled = online) { Text("Connect using GitHub App") }
+                TextButton(onClick = { settingsOpen = false; patSetup = true }, enabled = online) {
+                    Text(if (authMethod == AuthMethod.PAT) "Replace personal access token" else "Connect using personal access token")
+                }
                 TextButton(onClick = { settingsOpen = false; connectionSetup = false }) { Text("Change GitHub App setup") }
-            } else Button(onClick = { beginConnection() }, enabled = online) { Text("Connect GitHub") }
-            TextButton(onClick = { settingsOpen = false; vm.signOut() }) { Text(if (user.id == SAMPLE) "Leave sample workspace" else "Sign out") }
+            } else {
+                Button(onClick = { beginConnection() }, enabled = online) { Text("Connect GitHub App") }
+                TextButton(onClick = { settingsOpen = false; patSetup = true }, enabled = online) { Text("Connect using personal access token") }
+            }
+            TextButton(onClick = { settingsOpen = false; vm.signOut() }) { Text(if (user.id == SAMPLE) "Leave sample workspace" else if (authMethod == AuthMethod.PAT) "Remove token from this device" else "Sign out") }
+            if (authMethod == AuthMethod.PAT) Text("Removing the token here does not revoke it on GitHub. To revoke it, visit GitHub token settings.", style = MaterialTheme.typography.bodySmall)
         }
     }
+    if (patSetup) PatSetup({ patSetup = false }) { token, write -> patSetup = false; vm.validatePat(token, write) }
+    patAccount?.let { login -> Confirm("Connect as @$login?", "This token was verified by GitHub. Connecting a different account opens that account's workspace without moving or deleting your local data.",
+        "Use this account", vm::discardPat, vm::confirmPat) }
+    if (patWrite) Confirm("Enable issue creation?", "Only enable this if the token has Issues: Read and write. GitHub checks the permission for the selected repository. Nothing is posted automatically.",
+        "Enable", { patWrite = false }) { patWrite = false; vm.enablePatPublishing() }
     connectionSetup?.let { write ->
         GithubSetup(write, prefs.githubClient(write), prefs.githubClient(!write), online, { connectionSetup = null }) { id ->
             connectionSetup = null
@@ -124,7 +150,7 @@ fun LedgerApp(vm: LedgerViewModel) {
     device?.let { ticket ->
         AlertDialog(onDismissRequest = vm::cancelAuth, title = { Text("Authorize on GitHub") },
             text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Enter this one-time code on github.com, authorize the app you set up, then return here.")
+                Text("Enter this code in your external browser. Return to Repo Ledger using Recent apps; authorization continues while the browser is open.")
                 Text(ticket.code, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
                 LinearProgressIndicator(Modifier.fillMaxWidth())
                 Text("Waiting for GitHub authorization…", style = MaterialTheme.typography.bodySmall)
@@ -132,7 +158,8 @@ fun LedgerApp(vm: LedgerViewModel) {
                 val clip = ClipData.newPlainText("GitHub device code", ticket.code)
                 clip.description.extras = PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
                 context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
-                openLink(context, ticket.verificationUrl)
+                try { context.startActivity(Intent(Intent.ACTION_VIEW, ticket.verificationUrl.toUri()).addCategory(Intent.CATEGORY_BROWSABLE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                catch (_: ActivityNotFoundException) { Toast.makeText(context, "No browser is installed.", Toast.LENGTH_SHORT).show() }
             }) { Text("Copy code and open GitHub") } },
             dismissButton = { TextButton(onClick = vm::cancelAuth) { Text("Cancel") } })
     }
@@ -141,8 +168,30 @@ fun LedgerApp(vm: LedgerViewModel) {
         text = { LinearProgressIndicator(Modifier.fillMaxWidth()) }, confirmButton = { TextButton(onClick = vm::cancelAuth) { Text("Cancel") } })
     error?.let { AlertDialog(onDismissRequest = vm::cancelAuth, title = { Text("GitHub connection") }, text = { Text(it) },
         confirmButton = { TextButton(onClick = vm::cancelAuth) { Text("OK") } }, dismissButton = {
-            TextButton(onClick = { vm.cancelAuth(); connectionSetup = vm.lastAuthorizationWasForWriting }) { Text(if (vm.browserReady) "Use Device Flow" else "Edit setup") }
+            Row {
+                if (vm.browserReady) TextButton(onClick = vm::resumeBrowser) { Text("Resume browser sign-in") }
+                TextButton(onClick = { vm.cancelAuth(); connectionSetup = vm.lastAuthorizationWasForWriting }) { Text(if (vm.browserReady) "Use Device Flow" else "Edit app setup") }
+            }
         }) }
+}
+
+@Composable
+private fun PatSetup(close: () -> Unit, validate: (String, Boolean) -> Unit) {
+    // Never put a token in the saved Activity state. The text field supports standard Android paste.
+    var token by remember { mutableStateOf("") }
+    var visible by remember { mutableStateOf(false) }
+    var publish by remember { mutableStateOf(false) }
+    AlertDialog(onDismissRequest = close, title = { Text("Personal access token") }, text = {
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Create a fine-grained token for selected repositories. Grant Metadata: Read-only and Issues: Read-only. Issue creation requires Issues: Read and write.")
+            OutlinedTextField(token, { if (it.length <= 512) token = it }, label = { Text("Fine-grained token") }, singleLine = true,
+                modifier = Modifier.testTag("pat-input"), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = { TextButton(onClick = { visible = !visible }) { Text(if (visible) "Hide" else "Show") } })
+            SwitchRow("Enable issue creation", "GitHub will enforce this token's permissions on each repository.", publish) { publish = it }
+        }
+    }, confirmButton = { Button(onClick = { validate(token, publish); token = "" }, enabled = token.isNotBlank()) { Text("Verify token") } },
+        dismissButton = { TextButton(onClick = close) { Text("Cancel") } })
 }
 
 @Composable
@@ -195,7 +244,7 @@ private fun GithubSetup(write: Boolean, initial: String, otherClient: String, on
 }
 
 @Composable
-private fun Welcome(online: Boolean, busy: Boolean, connect: () -> Unit, sample: () -> Unit) {
+private fun Welcome(online: Boolean, busy: Boolean, connect: () -> Unit, pat: () -> Unit, sample: () -> Unit) {
     Column(Modifier.widthIn(max = 580.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(18.dp)) {
         Brand()
@@ -203,6 +252,7 @@ private fun Welcome(online: Boolean, busy: Boolean, connect: () -> Unit, sample:
         Button(onClick = connect, enabled = online && !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
             Icon(Icons.Outlined.Link, null); Spacer(Modifier.width(8.dp)); Text("Connect GitHub")
         }
+        OutlinedButton(onClick = pat, enabled = online && !busy, modifier = Modifier.fillMaxWidth().testTag("connect-pat")) { Text("Connect using personal access token") }
         OutlinedButton(onClick = sample, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp).testTag("open-sample-workspace")) { Text("Open sample workspace") }
         if (!online) Text("GitHub sign-in requires an internet connection.", style = MaterialTheme.typography.bodySmall)
     }

@@ -46,9 +46,9 @@ class WorkspacePersistenceTest {
     private val repo = Repo(10, 42, "team", "test", "Private test repository", "private", "Kotlin", "", 1, 0)
     private val other = repo.copy(userId = 11)
     private val credentials = object : GithubCredentials {
-        private val tokens = mutableMapOf((repo.userId to false) to "read-fixture", (repo.userId to true) to "write-fixture")
-        override fun set(user: Long, write: Boolean, token: String) { tokens[user to write] = token }
-        override fun get(user: Long, write: Boolean) = tokens[user to write]
+        private val tokens = mutableMapOf((repo.userId to false) to Credential("read-fixture"), (repo.userId to true) to Credential("write-fixture"))
+        override fun save(user: Long, write: Boolean, credential: Credential) { tokens[user to write] = credential }
+        override fun load(user: Long, write: Boolean) = tokens[user to write]
         override fun clear(user: Long, write: Boolean) { tokens.remove(user to write) }
         override fun clearIfMatching(user: Long, write: Boolean, token: String) {
             if (get(user, write) == token) clear(user, write)
@@ -72,7 +72,7 @@ class WorkspacePersistenceTest {
             .addConverterFactory(Json { ignoreUnknownKeys = true }.asConverterFactory("application/json".toMediaType()))
             .build()
         val api = client.create(GithubApi::class.java)
-        store = TrackerStore(db, api, credentials, settings)
+        store = TrackerStore(db, api, credentials, settings, CredentialRefresh(client.create(DeviceApi::class.java)))
         authorization = GithubAuthorization(api, credentials, db, settings, store)
         login = DeviceLogin(client.create(DeviceApi::class.java), authorization, settings)
     }
@@ -263,10 +263,78 @@ class WorkspacePersistenceTest {
         assertEquals("/login/oauth/access_token", server.takeRequest().path)
         assertEquals("Bearer ghu_test-fixture", server.takeRequest().getHeader("Authorization"))
         assertEquals("Bearer ghu_test-fixture", server.takeRequest().getHeader("Authorization"))
-        server.enqueue(json("{}", 401))
+        server.enqueue(json("{}", 401)); server.enqueue(json("{}", 401))
         try { store.syncRepos(repo.userId); fail("Expected revoked authorization") } catch (e: GitFailure) { assertEquals(401, e.status) }
         assertFalse(store.authorized(repo.userId))
         assertEquals(42L, db.dao().repos(repo.userId).first().single().id)
+    }
+
+    @Test fun simultaneousSyncRotatesDevicePairOnceAndVerifiesBeforeUse() = runBlocking {
+        credentials.save(repo.userId, false, Credential("ghu_expired", AuthMethod.DEVICE, "Iv23readfixture", "ghr_old", now() - 1))
+        server.enqueue(json("""{"access_token":"ghu_rotated","refresh_token":"ghr_rotated","expires_in":28800,"refresh_token_expires_in":100000}"""))
+        server.enqueue(json("""{"id":10,"login":"team"}"""))
+        repeat(2) { server.enqueue(json("[]")) }
+        val jobs = List(2) { async { store.syncRepos(repo.userId) } }
+        jobs.forEach { it.await() }
+        val rotation = server.takeRequest()
+        assertEquals("/login/oauth/access_token", rotation.path)
+        val fields = rotation.body.readUtf8()
+        assertTrue(fields.contains("refresh_token=ghr_old"))
+        assertFalse(fields.contains("client_secret"))
+        repeat(3) { assertEquals("Bearer ghu_rotated", server.takeRequest().getHeader("Authorization")) }
+        assertEquals("ghr_rotated", credentials.load(repo.userId, false)?.refresh)
+        assertTrue(credentials.load(repo.userId, false)!!.verified)
+    }
+
+    @Test fun failedRotationKeepsSnapshotAndCredentialAndCanRecoverAfter401() = runBlocking {
+        val old = Credential("ghu_old", AuthMethod.DEVICE, "Iv23readfixture", "ghr_old", now() + 200_000)
+        credentials.save(repo.userId, false, old)
+        db.dao().saveRepos(listOf(repo))
+        server.enqueue(json("{}", 401)); server.enqueue(json("{}", 503))
+        try { store.syncRepos(repo.userId); fail("Expected refresh failure") } catch (e: GitFailure) { assertEquals(503, e.status) }
+        assertEquals("ghr_old", credentials.load(repo.userId, false)?.refresh)
+        assertEquals(repo, db.dao().repo(repo.userId, repo.id))
+        server.enqueue(json("{}", 401))
+        server.enqueue(json("""{"access_token":"ghu_next","refresh_token":"ghr_next"}"""))
+        server.enqueue(json("""{"id":10,"login":"team"}""")); server.enqueue(json("[]"))
+        store.syncRepos(repo.userId)
+        assertEquals("ghr_next", credentials.load(repo.userId, false)?.refresh)
+        assertFalse(db.dao().repo(repo.userId, repo.id)!!.available)
+    }
+
+    @Test fun isolated401DoesNotRemoveCredentialWhenIdentityStillValid() = runBlocking {
+        server.enqueue(json("{}", 401)); server.enqueue(json("""{"id":10,"login":"team"}"""))
+        try { store.syncRepos(repo.userId); fail("Expected a request failure") } catch (e: GitFailure) { assertEquals(401, e.status) }
+        assertEquals("read-fixture", credentials.get(repo.userId, false))
+    }
+
+    @Test fun patValidationConfirmationReplacementPermissionAndRemoval() = runBlocking {
+        fun pat(fill: Char) = "github_pat_" + fill.toString().repeat(40)
+        settings.account(repo.userId); db.dao().saveRepos(listOf(repo))
+        val bug = Bug(userId = repo.userId, repoId = repo.id, title = "PAT issue")
+        store.saveBug(bug)
+        server.enqueue(json("{}", 401))
+        try { authorization.verifyPat(pat('x'), false); fail("Invalid PAT accepted") } catch (e: GitFailure) { assertEquals(401, e.status) }
+        assertEquals("read-fixture", credentials.get(repo.userId, false))
+        server.enqueue(json("""{"id":10,"login":"team"}""")); server.enqueue(json("[]"))
+        val read = authorization.verifyPat(pat('r'), false)
+        assertEquals("team", read.user.login)
+        assertEquals("read-fixture", credentials.get(repo.userId, false))
+        authorization.acceptPat(read)
+        assertNull(credentials.get(repo.userId, true))
+        try { store.publish(repo, bug); fail("Read-only setting allowed publication") } catch (_: UserError) { }
+        assertEquals(3, server.requestCount)
+        server.enqueue(json("""{"id":10,"login":"team"}""")); server.enqueue(json("[]"))
+        authorization.acceptPat(authorization.verifyPat(pat('w'), true))
+        server.enqueue(json("{}", 403)) // GitHub, not the token's prefix or the UI, enforces Issues write access.
+        try { store.publish(repo, bug); fail("Permission rejection ignored") } catch (e: GitFailure) { assertEquals(403, e.status) }
+        assertEquals("Local only", db.dao().bug(bug.id)?.syncStatus)
+        server.enqueue(json(issue(), 201)); store.publish(repo, bug)
+        repeat(5) { server.takeRequest() }
+        repeat(2) { assertEquals("Bearer ${pat('w')}", server.takeRequest().getHeader("Authorization")) }
+        store.disconnect(repo.userId, false)
+        assertNull(credentials.get(repo.userId, false))
+        assertNotNull(db.dao().bug(bug.id))
     }
 
     @Test fun successfulPublishLinksIssueAndBlocksSecondPost() = runBlocking {
