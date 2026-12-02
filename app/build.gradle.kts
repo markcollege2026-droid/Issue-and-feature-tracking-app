@@ -20,15 +20,24 @@ fun githubClientId(name: String): String {
     return "\"$value\""
 }
 
+val oauthHost = System.getenv("REPO_LEDGER_OAUTH_HOST").orEmpty().trim()
+require(oauthHost.isEmpty() || oauthHost.matches(Regex("[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\\.[a-z]{2,63}"))) {
+    "REPO_LEDGER_OAUTH_HOST must be a hostname without a scheme, port or path."
+}
+
 android {
     namespace = "dev.repositorytracker"
     compileSdk = 35
     defaultConfig {
         applicationId = "dev.repositorytracker"
         minSdk = 26
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2.0"
+        versionCode = 4
+        versionName = "1.3.0"
+        manifestPlaceholders["oauthHost"] = oauthHost.ifEmpty { "repo-ledger.invalid" }
+        manifestPlaceholders["oauthEnabled"] = oauthHost.isNotEmpty().toString()
+        buildConfigField("String", "OAUTH_HOST", "\"$oauthHost\"")
         buildConfigField("String", "GITHUB_READ_CLIENT_ID", githubClientId("GITHUB_READ_CLIENT_ID"))
         buildConfigField("String", "GITHUB_WRITE_CLIENT_ID", githubClientId("GITHUB_WRITE_CLIENT_ID"))
     }
@@ -104,6 +113,9 @@ dependencies {
     implementation("com.squareup.retrofit2:converter-kotlinx-serialization:2.11.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1")
     implementation("io.coil-kt:coil-compose:2.7.0")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test.uiautomator:uiautomator:2.3.0")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.14.1")
     testImplementation("androidx.test:core:1.6.1")

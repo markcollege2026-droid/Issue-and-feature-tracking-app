@@ -20,7 +20,7 @@ data class SyncState(val running: Boolean = false, val message: String? = null, 
 @OptIn(ExperimentalCoroutinesApi::class)
 @HiltViewModel
 class LedgerViewModel @Inject constructor(val store: TrackerStore, private val settings: Settings,
-    private val login: DeviceLogin, private val saved: SavedStateHandle) : ViewModel() {
+    private val login: DeviceLogin, private val browser: BrowserLogin, private val saved: SavedStateHandle) : ViewModel() {
     private val dao = store.dao
     val preferences = settings.data.stateIn(viewModelScope, SharingStarted.Eagerly, Preferences())
     val ready = MutableStateFlow(false)
@@ -38,6 +38,8 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
     val writeAuth = MutableStateFlow(false)
     val code = MutableStateFlow<DeviceCode?>(null)
     val authBusy = MutableStateFlow(false)
+    val browserReady get() = browser.configured
+    val browserWaiting = MutableStateFlow(false)
     val authError = MutableStateFlow<String?>(null)
     var lastAuthorizationWasForWriting: Boolean = false
         private set
@@ -63,7 +65,7 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
     }
     private suspend fun updateAuthorization(id: Long? = preferences.value.active) {
         readAuth.value = id != null && id != SAMPLE && store.authorized(id)
-        writeAuth.value = id != null && id != SAMPLE && store.authorized(id, true)
+        writeAuth.value = id != null && readAuth.value && store.authorized(id, true)
     }
     fun open(repo: Repo) {
         saved["repo"] = repo.id
@@ -103,14 +105,20 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
             }
         }
     }
-    fun authenticate(write: Boolean, client: String? = null) {
+    fun authenticate(write: Boolean, client: String? = null) = authorize(write) { login.start(write, client) { code.value = it } }
+
+    fun authenticateInBrowser(write: Boolean, launch: (String) -> Unit) = authorize(write) {
+        browser.start(write) { url -> browserWaiting.value = true; launch(url) }
+    }
+
+    private fun authorize(write: Boolean, connect: suspend () -> Unit) {
         if (authJob?.isActive == true) return
         lastAuthorizationWasForWriting = write
         authJob = viewModelScope.launch {
             authError.value = null
             authBusy.value = true
             try {
-                login.start(write, client) { code.value = it }
+                connect()
                 if (!write) back()
                 val active = settings.data.first().active
                 updateAuthorization(active)
@@ -118,13 +126,14 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
                 if (write) messages.tryEmit("Issue creation enabled. Nothing will be posted automatically.")
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { authError.value = userMessage(e) }
-            finally { code.value = null; authBusy.value = false }
+            finally { code.value = null; browserWaiting.value = false; authBusy.value = false }
         }
     }
     fun cancelAuth() { authJob?.cancel(); authError.value = null }
     fun signOut(writeOnly: Boolean = false) = action {
         val id = preferences.value.active ?: return@action
         cancelAuth()
+        authJob?.join()
         if (!writeOnly) { syncJob?.cancel(); queuedIssue = null; back(); sync.value = SyncState() }
         store.disconnect(id, writeOnly)
         updateAuthorization(if (writeOnly) id else null)

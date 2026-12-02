@@ -65,6 +65,8 @@ fun LedgerApp(vm: LedgerViewModel) {
     val writeAuth by vm.writeAuth.collectAsStateWithLifecycle()
     val device by vm.code.collectAsStateWithLifecycle()
     val busy by vm.authBusy.collectAsStateWithLifecycle()
+    val browserWaiting by vm.browserWaiting.collectAsStateWithLifecycle()
+    val context = LocalContext.current
     val error by vm.authError.collectAsStateWithLifecycle()
     val matching = data.user?.id == prefs.active && data.user != null
     val repo = data.repos.firstOrNull { it.id == selection }.takeIf { matching }
@@ -72,11 +74,13 @@ fun LedgerApp(vm: LedgerViewModel) {
     var connectionSetup by rememberSaveable { mutableStateOf<Boolean?>(null) }
     fun beginConnection(write: Boolean = false) {
         settingsOpen = false
-        if (prefs.githubClient(write).isBlank()) connectionSetup = write
+        if (vm.browserReady) vm.authenticateInBrowser(write) { url ->
+            try { CustomTabsIntent.Builder().setShowTitle(true).build().launchUrl(context, url.toUri()) }
+            catch (_: ActivityNotFoundException) { throw UserError("No browser is available. Install a browser and try again.") }
+        } else if (prefs.githubClient(write).isBlank()) connectionSetup = write
         else vm.authenticate(write)
     }
     val snack = remember { SnackbarHostState() }
-    val context = LocalContext.current
     LaunchedEffect(vm) { vm.messages.collect { snack.showSnackbar(it) } }
     BackHandler(repo != null && !settingsOpen) { vm.back() }
     Scaffold(containerColor = MaterialTheme.colorScheme.background, snackbarHost = { SnackbarHost(snack) }) { outer ->
@@ -103,7 +107,7 @@ fun LedgerApp(vm: LedgerViewModel) {
                 Text("GitHub issue creation", style = MaterialTheme.typography.titleMedium)
                 Text(if (writeAuth) "On. Publishing always requires confirmation." else "Off. Requires a separate GitHub App with issue-write access.")
                 if (writeAuth) OutlinedButton(onClick = { vm.signOut(true) }) { Text("Disable issue creation") }
-                else OutlinedButton(onClick = { beginConnection(true) }, enabled = online) { Text("Authorize issue creation") }
+                else OutlinedButton(onClick = { beginConnection(true) }, enabled = online && readAuth) { Text("Authorize issue creation") }
                 TextButton(onClick = { beginConnection() }, enabled = online) { Text("Reconnect or switch account") }
                 TextButton(onClick = { settingsOpen = false; connectionSetup = false }) { Text("Change GitHub App setup") }
             } else Button(onClick = { beginConnection() }, enabled = online) { Text("Connect GitHub") }
@@ -131,11 +135,12 @@ fun LedgerApp(vm: LedgerViewModel) {
             }) { Text("Copy code and open GitHub") } },
             dismissButton = { TextButton(onClick = vm::cancelAuth) { Text("Cancel") } })
     }
-    if (busy && device == null) AlertDialog(onDismissRequest = vm::cancelAuth, title = { Text("Connecting to GitHub") },
+    if (busy && device == null) AlertDialog(onDismissRequest = vm::cancelAuth,
+        title = { Text(if (browserWaiting) "Waiting for browser authorization" else "Connecting to GitHub") },
         text = { LinearProgressIndicator(Modifier.fillMaxWidth()) }, confirmButton = { TextButton(onClick = vm::cancelAuth) { Text("Cancel") } })
     error?.let { AlertDialog(onDismissRequest = vm::cancelAuth, title = { Text("GitHub connection") }, text = { Text(it) },
         confirmButton = { TextButton(onClick = vm::cancelAuth) { Text("OK") } }, dismissButton = {
-            TextButton(onClick = { vm.cancelAuth(); connectionSetup = vm.lastAuthorizationWasForWriting }) { Text("Edit setup") }
+            TextButton(onClick = { vm.cancelAuth(); connectionSetup = vm.lastAuthorizationWasForWriting }) { Text(if (vm.browserReady) "Use Device Flow" else "Edit setup") }
         }) }
 }
 

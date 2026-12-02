@@ -91,8 +91,10 @@ interface TrackerDao {
     @Query("SELECT * FROM categories WHERE userId = :user ORDER BY sortOrder, nameKey") fun categories(user: Long): Flow<List<Category>>
     @Query("SELECT * FROM categories WHERE userId = :user AND repoId = :repo AND nameKey = :name LIMIT 1") suspend fun category(user: Long, repo: Long, name: String): Category?
     @Upsert suspend fun saveCategory(value: Category)
-    @Query("UPDATE categories SET sortOrder = :position WHERE id = :id") suspend fun orderCategory(id: String, position: Long)
-    @Query("UPDATE features SET sortOrder = :position WHERE id = :id") suspend fun orderFeature(id: String, position: Long)
+    @Query("SELECT * FROM categories WHERE id = :id AND userId = :user AND repoId = :repo")
+    suspend fun ownedCategory(id: String, user: Long, repo: Long): Category?
+    @Query("UPDATE categories SET sortOrder = :position WHERE id = :id AND userId = :user AND repoId = :repo") suspend fun orderCategory(id: String, user: Long, repo: Long, position: Long)
+    @Query("UPDATE features SET sortOrder = :position WHERE id = :id AND userId = :user AND repoId = :repo") suspend fun orderFeature(id: String, user: Long, repo: Long, position: Long)
     @Query("SELECT * FROM features WHERE id = :id") suspend fun feature(id: String): Feature?
     @Delete suspend fun deleteCategory(value: Category)
     @Query("UPDATE features SET categoryId = :target, updatedAt = :at WHERE userId = :user AND repoId = :repo AND categoryId = :source")

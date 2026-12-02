@@ -171,13 +171,52 @@ class TokenVault @Inject constructor(@ApplicationContext context: Context) : Git
     }
 }
 
+/** Shared account verification and credential lifecycle for both sign-in methods. */
 @Singleton
-class DeviceLogin @Inject constructor(private val device: DeviceApi, private val api: GithubApi,
-    private val vault: GithubCredentials, private val db: TrackerDatabase, private val settings: Settings) {
-    suspend fun start(write: Boolean, enteredClient: String?, onCode: (DeviceCode) -> Unit) {
+class GithubAuthorization @Inject constructor(private val api: GithubApi, private val vault: GithubCredentials,
+    private val db: TrackerDatabase, private val settings: Settings, private val store: TrackerStore) {
+    suspend fun initialAccount(write: Boolean): Long? {
+        val active = settings.data.first().active
+        if (write && (active == null || active == SAMPLE || withContext(Dispatchers.IO) { vault.get(active, false) } == null)) {
+            throw UserError("Connect a GitHub account for reading before enabling issue creation.")
+        }
+        return active
+    }
+
+    suspend fun complete(write: Boolean, initialUser: Long?, client: String, token: String) {
+        if (!token.startsWith("ghu_")) throw UserError("Use a GitHub App, not an OAuth App or a personal access token.")
+        val user = retryRead { api.user(auth(token)).checked() }
+        store.accountTransition { saveAuthorization(write, initialUser, client, token, user) }
+    }
+
+    private suspend fun saveAuthorization(write: Boolean, initialUser: Long?, client: String, token: String, user: GithubUser) {
         val prefs = settings.data.first()
-        val initialUser = prefs.active
-        if (write && (initialUser == null || initialUser == SAMPLE)) throw UserError("Connect a GitHub account first.")
+        if (prefs.active != initialUser) throw UserError("The active account changed. Start authorization again.")
+        if (client == prefs.githubClient(!write)) throw UserError("Use separate GitHub Apps for read access and issue creation.")
+        if (write && (initialUser != user.id || withContext(Dispatchers.IO) { vault.get(user.id, false) } == null)) {
+            throw UserError("Authorize issue creation using the same connected GitHub account.")
+        }
+        if (!write) {
+            val dao = db.dao()
+            dao.saveUser(User(user.id, user.login, user.avatar, dao.user(user.id).first()?.createdAt ?: now()))
+        }
+        withContext(Dispatchers.IO) { vault.set(user.id, write, token) }
+        settings.connected(user.id, client, write)
+        if (!write && initialUser != null && initialUser != SAMPLE && initialUser != user.id) {
+            withContext(Dispatchers.IO) {
+                vault.clear(initialUser, true)
+                vault.clear(initialUser, false)
+            }
+        }
+    }
+}
+
+@Singleton
+class DeviceLogin @Inject constructor(private val device: DeviceApi, private val authorization: GithubAuthorization,
+    private val settings: Settings) {
+    suspend fun start(write: Boolean, enteredClient: String?, onCode: (DeviceCode) -> Unit) {
+        val initialUser = authorization.initialAccount(write)
+        val prefs = settings.data.first()
         val client = (enteredClient ?: prefs.githubClient(write)).trim()
         if (!isGithubAppClientId(client)) throw UserError("Enter the public Client ID of a GitHub App, not an App ID, token, or client secret.")
         if (client == prefs.githubClient(!write)) throw UserError("Use separate GitHub Apps for read access and issue creation.")
@@ -194,17 +233,7 @@ class DeviceLogin @Inject constructor(private val device: DeviceApi, private val
                 catch (e: GitFailure) { if (e.status in 500..599) continue else throw e }
             val token = result.token
             if (token != null && result.error == null) {
-                if (!token.startsWith("ghu_")) throw UserError("Use a GitHub App, not an OAuth App or a personal access token.")
-                val user = retryRead { api.user(auth(token)).checked() }
-                if (write && (user.id != initialUser || settings.data.first().active != initialUser)) {
-                    throw UserError("Authorize issue creation using the same GitHub account.")
-                }
-                if (!write) {
-                    val dao = db.dao()
-                    dao.saveUser(User(user.id, user.login, user.avatar, dao.user(user.id).first()?.createdAt ?: now()))
-                }
-                withContext(Dispatchers.IO) { vault.set(user.id, write, token) }
-                settings.connected(user.id, client, write)
+                authorization.complete(write, initialUser, client, token)
                 return
             }
             when (val error = result.error) {

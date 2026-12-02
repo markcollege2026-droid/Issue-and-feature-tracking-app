@@ -14,6 +14,8 @@ class TrackerStore @Inject constructor(private val db: TrackerDatabase, private 
     private val vault: GithubCredentials, private val settings: Settings) {
     val dao get() = db.dao()
     private val remote = Mutex()
+    // Order account changes with refresh and publication; a queued operation rechecks its account.
+    internal suspend fun <T> accountTransition(block: suspend () -> T): T = remote.withLock { block() }
     private var retryAt = 0L
 
     suspend fun authorized(user: Long, write: Boolean = false) = withContext(Dispatchers.IO) { vault.get(user, write) != null }
@@ -22,7 +24,7 @@ class TrackerStore @Inject constructor(private val db: TrackerDatabase, private 
             vault.clear(user, true)
             if (!writeOnly) vault.clear(user, false)
         }
-        if (!writeOnly) settings.account(null)
+        if (!writeOnly && settings.data.first().active == user) settings.account(null)
     }
     private suspend fun <T> authenticated(user: Long, write: Boolean = false, block: suspend (String) -> T): T {
         if (now() < retryAt) throw GitFailure(429, retryAt)
@@ -78,6 +80,7 @@ class TrackerStore @Inject constructor(private val db: TrackerDatabase, private 
         val destination = dao.repo(repo.userId, repo.id)?.takeIf { it.available }
         if (destination == null || repo.userId == SAMPLE || repo.userId != bug.userId || repo.id != bug.repoId ||
             settings.data.first().active != repo.userId) throw UserError("This repository is not connected.")
+        if (!authorized(repo.userId)) throw UserError("Reconnect the read account before publishing.")
         val current = dao.bug(bug.id)?.takeIf { it.userId == repo.userId && it.repoId == repo.id }
             ?: throw UserError("This bug no longer exists.")
         if (current.issueId != null || current.archived) throw UserError("Only unlinked, active bugs can be published.")
@@ -116,9 +119,9 @@ class TrackerStore @Inject constructor(private val db: TrackerDatabase, private 
     }
     suspend fun resetUnconfirmedPublish(bug: Bug) = remote.withLock {
         val current = dao.bug(bug.id)
-        if (current?.syncStatus == PUBLISH_UNCONFIRMED) dao.setPublishState(bug.id, "Local only")
+        if (current?.userId == bug.userId && current.repoId == bug.repoId && current.syncStatus == PUBLISH_UNCONFIRMED) dao.setPublishState(bug.id, "Local only")
     }
-    suspend fun archiveBug(bug: Bug, archived: Boolean) = dao.archiveBug(bug.id, archived, now())
+    suspend fun archiveBug(bug: Bug, archived: Boolean) = dao.archiveBug(bug.id, bug.userId, bug.repoId, archived, now())
     private suspend fun category(key: RepoKey, value: String, type: String = ADD): Category {
         val name = value.trim().take(80)
         val nameKey = "$type:${categoryKey(name)}"
@@ -130,26 +133,32 @@ class TrackerStore @Inject constructor(private val db: TrackerDatabase, private 
         category(key, name)
     }
     suspend fun rename(value: Category, name: String) = db.withTransaction {
+        val current = dao.ownedCategory(value.id, value.userId, value.repoId) ?: throw UserError("This category no longer exists.")
         val clean = name.trim().take(80)
         if (clean.isEmpty()) throw UserError("Enter a category name.")
         val key = "$ADD:${categoryKey(clean)}"
         if (dao.category(value.userId, value.repoId, key)?.id?.let { it != value.id } == true) throw UserError("That name already exists. Merge the categories instead.")
-        dao.saveCategory(value.copy(name = clean, nameKey = key))
+        dao.saveCategory(current.copy(name = clean, nameKey = key))
     }
     suspend fun merge(value: Category, destination: Category?) = db.withTransaction {
-        val target = destination ?: category(RepoKey(value.userId, value.repoId), "Uncategorized")
+        val current = dao.ownedCategory(value.id, value.userId, value.repoId) ?: throw UserError("This category no longer exists.")
+        val target = if (destination != null) dao.ownedCategory(destination.id, value.userId, value.repoId)
+            ?: throw UserError("Choose a category from this repository.")
+            else category(RepoKey(value.userId, value.repoId), "Uncategorized")
         if (target.id == value.id) throw UserError("Choose another category before deleting the default category.")
         require(target.userId == value.userId && target.repoId == value.repoId && target.type == value.type)
         dao.moveCategory(value.userId, value.repoId, value.id, target.id, now())
-        dao.deleteCategory(value)
+        dao.deleteCategory(current)
     }
     suspend fun reorderCategories(categories: List<Category>, id: String, delta: Int) = db.withTransaction {
-        swap(categories, id, delta) { it.id }.forEachIndexed { i, c -> dao.orderCategory(c.id, i.toLong()) }
+        swap(categories, id, delta) { it.id }.forEachIndexed { i, c -> dao.orderCategory(c.id, c.userId, c.repoId, i.toLong()) }
     }
     suspend fun reorderFeatures(features: List<Feature>, id: String, delta: Int) = db.withTransaction {
-        swap(features, id, delta) { it.id }.forEachIndexed { i, f -> dao.orderFeature(f.id, i.toLong()) }
+        swap(features, id, delta) { it.id }.forEachIndexed { i, f -> dao.orderFeature(f.id, f.userId, f.repoId, i.toLong()) }
     }
     suspend fun save(item: Feature, categoryName: String) = db.withTransaction {
+        val existing = dao.feature(item.id)
+        if (existing != null && !sameOwner(existing.userId, existing.repoId, item.userId, item.repoId)) throw UserError("The item belongs to a different workspace.")
         val name = if (item.type == REMOVE) "Removal backlog" else categoryName.ifBlank { "Uncategorized" }
         val errors = featureErrors(item, name)
         if (errors.isNotEmpty()) throw UserError("Check: ${errors.joinToString()}.")
@@ -157,19 +166,25 @@ class TrackerStore @Inject constructor(private val db: TrackerDatabase, private 
         persist(item.copy(title = item.title.trim(), githubUrl = item.githubUrl.trim(), categoryId = c.id, updatedAt = now()))
     }
     private suspend fun persist(item: Feature) {
+        if (item.linkedSimpleId != null && dao.feature(item.linkedSimpleId)?.let {
+                sameOwner(it.userId, it.repoId, item.userId, item.repoId)
+            } != true) throw UserError("The linked feature is not in this repository.")
         dao.saveFeatures(listOf(item))
         links(item.userId, item.repoId, item.id, listOfNotNull(
             item.githubUrl.takeIf(String::isNotBlank)?.let { it to "GitHub issue or pull request" },
             item.linkedSimpleId?.let { it to "Simple feature" }))
     }
     suspend fun bulk(items: List<Feature>, status: String? = null, difficulty: String? = null, category: Category? = null, archived: Boolean? = null) = db.withTransaction {
-        val changed = items.mapNotNull { dao.feature(it.id) }.map { it.copy(status = status ?: it.status, difficulty = difficulty ?: it.difficulty,
+        if (category != null && items.any { !sameOwner(it.userId, it.repoId, category.userId, category.repoId) || it.type != category.type }) {
+            throw UserError("Choose a category from this repository.")
+        }
+        val changed = items.mapNotNull { item -> dao.feature(item.id)?.takeIf { sameOwner(it.userId, it.repoId, item.userId, item.repoId) } }.map { it.copy(status = status ?: it.status, difficulty = difficulty ?: it.difficulty,
             categoryId = category?.id ?: it.categoryId, archived = archived ?: it.archived, updatedAt = now()) }
         if (difficulty != null && changed.any { featureErrors(it, "Assigned").isNotEmpty() }) throw UserError("Add the required planning details in the editor before assigning Hard difficulty.")
         dao.saveFeatures(changed)
     }
     suspend fun delete(items: List<Feature>) = db.withTransaction {
-        val current = items.mapNotNull { dao.feature(it.id) }
+        val current = items.mapNotNull { item -> dao.feature(item.id)?.takeIf { sameOwner(it.userId, it.repoId, item.userId, item.repoId) } }
         if (current.any { it.type == REMOVE && !it.archived }) throw UserError("Archive removal items before deleting them.")
         current.forEach {
             dao.clearLinks(it.id)
@@ -187,12 +202,16 @@ class TrackerStore @Inject constructor(private val db: TrackerDatabase, private 
     suspend fun saveBug(bug: Bug) = db.withTransaction {
         if (bug.title.isBlank()) throw UserError("Enter a title.")
         val current = dao.bug(bug.id)
+        if (current != null && !sameOwner(current.userId, current.repoId, bug.userId, bug.repoId)) throw UserError("The bug belongs to a different workspace.")
         // Preserve remote association and publishing state if they changed while the editor was open.
         val value = if (current != null) bug.copy(issueId = current.issueId, issueNumber = current.issueNumber,
             issueUrl = current.issueUrl, syncStatus = current.syncStatus, archived = current.archived) else bug
         saveBugInternal(value.copy(title = value.title.trim(), severity = BugSeverity.from(value.severity).label, updatedAt = now()))
     }
     private suspend fun saveBugInternal(bug: Bug) {
+        if (bug.linkedItemId != null && dao.feature(bug.linkedItemId)?.let {
+                sameOwner(it.userId, it.repoId, bug.userId, bug.repoId)
+            } != true) throw UserError("The linked item is not in this repository.")
         dao.saveBug(bug)
         links(bug.userId, bug.repoId, bug.id, listOfNotNull(bug.issueUrl?.let { it to "GitHub issue" },
             bug.linkedItemId?.let { it to "Tracked item" }))
@@ -247,3 +266,5 @@ internal fun publishMarker(id: String) = "<!-- repo-ledger-bug:$id -->"
 internal fun publishMarkerId(body: String): String? =
     Regex("""<!-- repo-ledger-bug:([a-f0-9-]{36}) -->\s*$""").find(body)?.groupValues?.get(1)
 internal fun publishWasRejected(status: Int) = status in setOf(400, 401, 403, 404, 410, 422, 429)
+
+private fun sameOwner(user: Long, repo: Long, otherUser: Long, otherRepo: Long) = user == otherUser && repo == otherRepo

@@ -34,6 +34,7 @@ class WorkspacePersistenceTest {
     private lateinit var settings: Settings
     private lateinit var store: TrackerStore
     private lateinit var login: DeviceLogin
+    private lateinit var authorization: GithubAuthorization
     @Volatile private var offline = false
     private val repo = Repo(10, 42, "team", "test", "Private test repository", "private", "Kotlin", "", 1, 0)
     private val other = repo.copy(userId = 11)
@@ -51,13 +52,17 @@ class WorkspacePersistenceTest {
         val client = Retrofit.Builder().baseUrl(server.url("/"))
             .client(OkHttpClient.Builder().retryOnConnectionFailure(false).addInterceptor { chain ->
                 if (offline) throw java.io.IOException("Offline fixture")
-                chain.proceed(chain.request())
+                // Preserve production pagination origin validation, but send fixture traffic to the local test server.
+                val request = chain.request()
+                val local = server.url(request.url.encodedPath).newBuilder().encodedQuery(request.url.encodedQuery).build()
+                chain.proceed(request.newBuilder().url(local).build())
             }.build())
             .addConverterFactory(Json { ignoreUnknownKeys = true }.asConverterFactory("application/json".toMediaType()))
             .build()
         val api = client.create(GithubApi::class.java)
         store = TrackerStore(db, api, credentials, settings)
-        login = DeviceLogin(client.create(DeviceApi::class.java), api, credentials, db, settings)
+        authorization = GithubAuthorization(api, credentials, db, settings, store)
+        login = DeviceLogin(client.create(DeviceApi::class.java), authorization, settings)
     }
     @Before fun setup() {
         context.deleteDatabase(name)
@@ -220,6 +225,70 @@ class WorkspacePersistenceTest {
         assertEquals(9, db.dao().bug(bug.id)?.issueNumber)
         try { store.publish(repo, bug); fail("A linked bug cannot be published again") } catch (_: UserError) { }
         assertEquals(1, server.requestCount)
+    }
+
+    @Test fun sameRepositoryIdIsIsolatedAcrossAccountsIncludingRelationships() = runBlocking {
+        db.dao().saveRepos(listOf(repo, other.copy(owner = "other-team")))
+        val a = store.createCategory(repo.key, "Timers")
+        val b = store.createCategory(other.key, "Timers")
+        val first = Feature(userId = repo.userId, repoId = repo.id, categoryId = a.id, title = "First")
+        val second = first.copy(id = uuid(), userId = other.userId, categoryId = b.id, title = "Second")
+        store.save(first, a.name); store.save(second, b.name)
+        for (r in listOf(repo, other)) {
+            store.save(Feature(userId = r.userId, repoId = r.id, type = REMOVE, categoryId = "", title = "Remove ${r.userId}"), "")
+            store.saveBug(Bug(userId = r.userId, repoId = r.id, title = "Bug ${r.userId}", notes = "Note ${r.userId}"))
+            store.mark(GithubIssue(44, 1, "Same issue", url = "https://github.com/team/test/issues/1", state = "open").local(r.key))
+        }
+        try { store.bulk(listOf(first), category = b); fail("Cross-account category accepted") } catch (_: UserError) { }
+        try { store.saveBug(Bug(userId = repo.userId, repoId = repo.id, title = "Invalid", linkedItemId = second.id)); fail("Cross-account link accepted") }
+        catch (_: UserError) { }
+        db.close(); open()
+        assertEquals("team", db.dao().repo(repo.userId, repo.id)!!.owner)
+        assertEquals("other-team", db.dao().repo(other.userId, repo.id)!!.owner)
+        assertEquals(setOf("First", "Remove 10"), db.dao().features(repo.userId).first().map { it.title }.toSet())
+        assertEquals(setOf("Second", "Remove 11"), db.dao().features(other.userId).first().map { it.title }.toSet())
+        assertEquals(setOf("Bug 10", "Same issue"), db.dao().bugs(repo.userId).first().map { it.title }.toSet())
+        assertEquals(setOf("Bug 11", "Same issue"), db.dao().bugs(other.userId).first().map { it.title }.toSet())
+        assertEquals(a.id, db.dao().feature(first.id)!!.categoryId)
+        assertEquals(b.id, db.dao().feature(second.id)!!.categoryId)
+    }
+
+    @Test fun mismatchedWriteIsRejectedAndSwitchAndLogoutClearOnlyCredentials() = runBlocking {
+        settings.account(repo.userId)
+        db.dao().saveRepos(listOf(repo))
+        server.enqueue(json("""{"id":11,"login":"other"}"""))
+        try { authorization.complete(true, repo.userId, "Iv23writefixture", "ghu_mismatch"); fail("Accepted mismatched account") } catch (_: UserError) { }
+        assertEquals("write-fixture", credentials.get(repo.userId, true))
+        assertNull(credentials.get(other.userId, true))
+        server.enqueue(json("""{"id":10,"login":"first"}"""))
+        authorization.complete(true, repo.userId, "Iv23writefixture", "ghu_write")
+        assertEquals("ghu_write", credentials.get(repo.userId, true))
+        assertEquals("read-fixture", credentials.get(repo.userId, false))
+        server.enqueue(json("""{"id":11,"login":"other"}"""))
+        authorization.complete(false, repo.userId, "Iv23readfixture", "ghu_other")
+        assertEquals(other.userId, settings.data.first().active)
+        assertNull(credentials.get(repo.userId, false)); assertNull(credentials.get(repo.userId, true))
+        assertNotNull(db.dao().repo(repo.userId, repo.id))
+        store.disconnect(other.userId, false)
+        assertNull(settings.data.first().active); assertNull(credentials.get(other.userId, false))
+        assertNotNull(db.dao().user(other.userId).first())
+    }
+
+    @Test fun laterPageFailureDoesNotCommitPartialSnapshotOrTimestamp() = runBlocking {
+        db.dao().saveRepos(listOf(repo))
+        server.enqueue(json("[${issue()}]")); store.syncIssues(repo)
+        val before = db.dao().repo(repo.userId, repo.id)!!.lastSyncedAt
+        val link = "<https://api.github.com/repos/team/test/issues?page=2>; rel=\"next\""
+        server.enqueue(json("[]").setHeader("Link", link))
+        server.enqueue(json("{}", 404))
+        try { store.syncIssues(repo); fail("Expected a failed second page") } catch (e: GitFailure) { assertEquals(404, e.status) }
+        assertEquals(9, db.dao().issues(repo.userId, repo.id).first().single().number)
+        assertEquals(before, db.dao().repo(repo.userId, repo.id)!!.lastSyncedAt)
+        server.enqueue(json("[]").setHeader("Link", link)); server.enqueue(json("[${issue()}]"))
+        store.syncIssues(repo)
+        assertEquals(9, db.dao().issues(repo.userId, repo.id).first().single().number)
+        server.enqueue(json("[]")); store.syncRepos(repo.userId)
+        assertFalse(db.dao().repo(repo.userId, repo.id)!!.available)
     }
 
     @Test fun editorDraftSurvivesAndroidParcelRoundTrip() {

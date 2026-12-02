@@ -9,6 +9,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
+      REPO_LEDGER_OAUTH_HOST: ${{ vars.REPO_LEDGER_OAUTH_HOST }}
       GITHUB_READ_CLIENT_ID: ${{ vars.GITHUB_READ_CLIENT_ID }}
       GITHUB_WRITE_CLIENT_ID: ${{ vars.GITHUB_WRITE_CLIENT_ID }}
     steps:
@@ -91,7 +92,7 @@ jobs:
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: github-tracker-release-apk-1.2.0-3
+          name: github-tracker-release-apk-1.3.0-4
           path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
