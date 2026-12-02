@@ -171,6 +171,52 @@ class WorkspacePersistenceTest {
         assertEquals("Bearer read-fixture", server.takeRequest().getHeader("Authorization"))
     }
 
+    @Test fun revokedIssueOnlyRepositoryRemainsBrowsableAndLocallyEditable() = runBlocking {
+        val empty = repo.copy(id = repo.id + 1, name = "No cached data")
+        db.dao().saveRepos(listOf(repo, empty, other))
+        db.dao().hideRepos(other.userId)
+        server.enqueue(json("[${issue("Cached details")}]")); store.syncIssues(repo)
+        val original = db.dao().issues(repo.userId, repo.id).first().single()
+        val before = db.dao().repo(repo.userId, repo.id)!!
+        assertTrue(db.dao().features(repo.userId).first().isEmpty())
+        assertTrue(db.dao().bugs(repo.userId).first().isEmpty())
+        assertTrue(db.dao().categories(repo.userId).first().isEmpty())
+
+        // A successful repository listing that omits a formerly accessible repository revokes access.
+        server.enqueue(json("[]")); store.syncRepos(repo.userId)
+        db.close(); open()
+        val retained = db.dao().browsableRepos(repo.userId).first().single()
+        assertEquals(before.copy(available = false), retained)
+        assertNotNull(db.dao().repo(empty.userId, empty.id))
+        // The same GitHub repository ID's cache must not make it visible in a different account.
+        assertEquals(repo.id, other.id)
+        assertTrue(db.dao().browsableRepos(other.userId).first().isEmpty())
+        assertEquals(listOf(original), db.dao().issues(retained.userId, retained.id).first())
+
+        val requestsBeforeEdit = server.requestCount
+        store.mark(original)
+        val bug = db.dao().bugs(repo.userId).first().single()
+        store.saveBug(bug.copy(notes = "Edited locally after revocation"))
+        assertEquals("Edited locally after revocation", db.dao().bug(bug.id)?.notes)
+        assertEquals(requestsBeforeEdit, server.requestCount)
+        assertEquals(listOf(original), db.dao().issues(repo.userId, repo.id).first())
+    }
+
+    @Test fun unavailableRepositoriesWithOnlyPlanningDataRemainBrowsable() = runBlocking {
+        val categoryOnly = repo.copy(id = repo.id + 1)
+        val bugOnly = repo.copy(id = repo.id + 2)
+        val featureOnly = repo.copy(id = repo.id + 3)
+        val removalOnly = repo.copy(id = repo.id + 4)
+        val repos = listOf(categoryOnly, bugOnly, featureOnly, removalOnly)
+        db.dao().saveRepos(repos)
+        store.createCategory(categoryOnly.key, "Keep category")
+        store.saveBug(Bug(userId = repo.userId, repoId = bugOnly.id, title = "Keep bug", archived = true))
+        store.save(Feature(userId = repo.userId, repoId = featureOnly.id, title = "Keep feature", categoryId = ""), "Features")
+        store.save(Feature(userId = repo.userId, repoId = removalOnly.id, title = "Keep removal", categoryId = "", type = REMOVE), "")
+        db.dao().hideRepos(repo.userId)
+        assertEquals(repos.map { it.id }.toSet(), db.dao().browsableRepos(repo.userId).first().map { it.id }.toSet())
+    }
+
     @Test fun disconnectedRequestDoesNotReplaceCachedIssues() = runBlocking {
         db.dao().saveRepos(listOf(repo))
         server.enqueue(json("[${issue()}]")); store.syncIssues(repo)

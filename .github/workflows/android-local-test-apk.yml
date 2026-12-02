@@ -112,36 +112,20 @@ jobs:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
           accept-android-sdk-licenses: true
           log-accepted-android-sdk-licenses: false
+      - name: Test unit-test report diagnostics
+        run: python3 -m unittest discover -s .github/scripts -v
       - name: Unit tests and lint
         shell: bash
         run: |
           out="$RUNNER_TEMP/quality-checks.log"
+          reports=app/build/test-results/testReleaseUnitTest
           if ./gradlew --no-daemon --continue :app:testReleaseUnitTest :app:lintRelease 2>&1 | tee "$out"; then
-            python3 - <<'PY'
-          from pathlib import Path
-          from xml.etree import ElementTree as ET
-          suites = [ET.parse(p).getroot() for p in Path('app/build/test-results/testReleaseUnitTest').glob('TEST-*.xml')]
-          assert suites, 'No unit test reports were generated'
-          counts = {key: sum(int(x.get(key, 0)) for x in suites) for key in ('tests', 'failures', 'errors', 'skipped')}
-          print('::notice::Release unit test results: ' + ', '.join(f'{k}={v}' for k, v in counts.items()))
-          PY
+            python3 .github/scripts/report-unit-tests.py "$reports"
           else
             grep -E '^e: |^> Task .* FAILED| > .* FAILED|^ERROR' "$out" | head -15 | while IFS= read -r line; do
               echo "::error::${line//%/%25}"
             done || true
-            python3 - <<'PY'
-          from pathlib import Path
-          from xml.etree import ElementTree as ET
-          for path in Path('app/build/test-results/testReleaseUnitTest').glob('TEST-*.xml'):
-              for case in ET.parse(path).getroot().iter('testcase'):
-                  failure = case.find('failure')
-                  if failure is None:
-                      failure = case.find('error')
-                  if failure is not None:
-                      reason = (failure.get('message') or failure.text or 'No failure details').strip().splitlines()[:5]
-                  message = f"{case.get('name')}: " + ' | '.join(reason)
-                      print('::error::' + message.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A'))
-          PY
+            python3 .github/scripts/report-unit-tests.py "$reports" || true
             exit 1
           fi
       - name: Assemble with the persistent public test key

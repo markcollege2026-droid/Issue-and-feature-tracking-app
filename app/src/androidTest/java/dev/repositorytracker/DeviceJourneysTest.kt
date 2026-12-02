@@ -4,40 +4,44 @@ import android.content.Context
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import androidx.test.uiautomator.By
-import androidx.test.uiautomator.UiDevice
-import androidx.test.uiautomator.Until
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import org.junit.Assert.*
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class DeviceJourneysTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
-    private val device = UiDevice.getInstance(instrumentation)
-    private fun find(text: String) = requireNotNull(device.wait(Until.findObject(By.textContains(text)), 12_000)) { "Missing UI label: $text" }
-    private fun button(description: String) = requireNotNull(device.wait(Until.findObject(By.desc(description)), 10_000)) { "Missing button: $description" }
-    private fun repository(): androidx.test.uiautomator.UiObject2 {
-        repeat(5) {
-            device.wait(Until.findObject(By.textContains("Timer App")), 1_500)?.let { return it }
-            val x = device.displayWidth / 2
-            device.swipe(x, device.displayHeight * 4 / 5, x, device.displayHeight / 3, 25)
+    @get:Rule val compose = createEmptyComposeRule()
+
+    @Test fun sampleWorkspaceRestoresBugsSectionAndOpensAndClosesEditor() {
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            waitForTag("open-sample-workspace")
+            compose.onNodeWithTag("open-sample-workspace").performClick()
+            waitForTag("repository-grid")
+            compose.onNodeWithTag("repository-grid").performScrollToKey(-101L)
+            compose.onNodeWithTag("repository--101").assertIsDisplayed().performClick()
+            compose.onNodeWithTag("repository-tab-bugs").assertIsDisplayed().performClick().assertIsSelected()
+
+            activity.recreate()
+            waitForTag("repository-tab-bugs")
+            compose.onNodeWithTag("repository-tab-bugs").assertIsSelected()
+            compose.onNodeWithTag("repository-create-item").assertIsDisplayed().performClick()
+            waitForTag("bug-editor")
+            compose.onNodeWithTag("bug-editor").assertIsDisplayed()
+            compose.onNodeWithContentDescription("Close editor").assertIsDisplayed().performClick()
+            compose.onNodeWithTag("bug-editor").assertDoesNotExist()
+            compose.onNodeWithTag("repository-tab-bugs").assertIsSelected()
+
+            compose.onNodeWithContentDescription("Back to repositories").performClick()
+            compose.onNodeWithTag("repository-grid").assertIsDisplayed()
         }
-        return find("Timer App")
     }
 
-    @Test fun sampleWorkspaceOpensRepositoryAndPreservesNavigationOnRecreate() {
-        ActivityScenario.launch(MainActivity::class.java).use { activity ->
-            find("Open sample workspace").click()
-            find("All repositories")
-            repository().click()
-            button("Back to repositories")
-            find("Timer App")
-            activity.recreate()
-            find("Timer App")
-            button("Back to repositories").click()
-            find("All repositories")
-        }
+    private fun waitForTag(tag: String) = compose.waitUntil(timeoutMillis = 12_000) {
+        compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
     }
 
     @Test fun androidKeystoreStoresCiphertextAndRejectsTamperingWithoutReadingOtherSlots() {

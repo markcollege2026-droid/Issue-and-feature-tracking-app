@@ -36,6 +36,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.heading
@@ -202,7 +203,7 @@ private fun Welcome(online: Boolean, busy: Boolean, connect: () -> Unit, sample:
         Button(onClick = connect, enabled = online && !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
             Icon(Icons.Outlined.Link, null); Spacer(Modifier.width(8.dp)); Text("Connect GitHub")
         }
-        OutlinedButton(onClick = sample, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)) { Text("Open sample workspace") }
+        OutlinedButton(onClick = sample, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp).testTag("open-sample-workspace")) { Text("Open sample workspace") }
         if (!online) Text("GitHub sign-in requires an internet connection.", style = MaterialTheme.typography.bodySmall)
     }
 }
@@ -277,8 +278,7 @@ private fun Home(data: Workspace, sync: SyncState, online: Boolean, authorized: 
             repo.id to Counts(repo.openIssueCount, items.count { it.type == ADD }, items.count { it.type == REMOVE }, bugs[repo.id] ?: 0)
         }
     }
-    val localRepoIds = (data.features.map { it.repoId } + data.bugs.map { it.repoId } + data.categories.map { it.repoId }).toSet()
-    val repos = data.repos.filter { it.available || it.id in localRepoIds }
+    val repos = data.repos
     val selected = repos.filter { (search.isBlank() || "${it.owner}/${it.name}".contains(search.trim(), true)) &&
         (owner == "All owners" || owner == it.owner) && (language == "All languages" || language == (it.language ?: "Unspecified")) &&
         (visibility == "Any visibility" || visibility.equals(it.visibility, true)) && (!tracked || counts.getValue(it.id).tracked > 0) }
@@ -295,7 +295,7 @@ private fun Home(data: Workspace, sync: SyncState, online: Boolean, authorized: 
             }
         }
         PullToRefreshBox(isRefreshing = sync.running, onRefresh = refresh, modifier = Modifier.fillMaxSize()) {
-            LazyVerticalGrid(columns = GridCells.Adaptive(315.dp), modifier = Modifier.fillMaxSize(),
+            LazyVerticalGrid(columns = GridCells.Adaptive(315.dp), modifier = Modifier.fillMaxSize().testTag("repository-grid"),
                 contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 28.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
@@ -353,7 +353,7 @@ private fun Home(data: Workspace, sync: SyncState, online: Boolean, authorized: 
 
 @Composable
 private fun RepoCard(repo: Repo, count: Counts, open: () -> Unit) {
-    OutlinedCard(onClick = open, colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surface), shape = RoundedCornerShape(20.dp)) {
+    OutlinedCard(onClick = open, modifier = Modifier.testTag("repository-${repo.id}"), colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surface), shape = RoundedCornerShape(20.dp)) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Box(Modifier.size(42.dp).clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.primaryContainer), contentAlignment = Alignment.Center) {
@@ -369,7 +369,7 @@ private fun RepoCard(repo: Repo, count: Counts, open: () -> Unit) {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Badge(repo.language ?: "No language", true)
                 Badge(repo.visibility.replaceFirstChar { it.uppercase() })
-                if (!repo.available) Badge("Access unavailable")
+                if (!repo.available) Badge("GitHub access unavailable")
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {

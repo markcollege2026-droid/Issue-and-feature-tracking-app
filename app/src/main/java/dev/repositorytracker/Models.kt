@@ -84,6 +84,18 @@ interface TrackerDao {
     @Upsert suspend fun saveRepos(value: List<Repo>)
     @Query("UPDATE repos SET available = 0 WHERE userId = :user") suspend fun hideRepos(user: Long)
     @Query("SELECT * FROM repos WHERE userId = :user ORDER BY name COLLATE NOCASE") fun repos(user: Long): Flow<List<Repo>>
+    // Retained data keeps a repository browsable even when it disappears from GitHub's list.
+    @Query("""
+        SELECT r.* FROM repos AS r
+        WHERE r.userId = :user AND (
+            r.available = 1
+            OR EXISTS (SELECT 1 FROM remote_issues i WHERE i.userId = r.userId AND i.repoId = r.id)
+            OR EXISTS (SELECT 1 FROM heavy_bugs b WHERE b.userId = r.userId AND b.repoId = r.id)
+            OR EXISTS (SELECT 1 FROM features f WHERE f.userId = r.userId AND f.repoId = r.id)
+            OR EXISTS (SELECT 1 FROM categories c WHERE c.userId = r.userId AND c.repoId = r.id)
+        ) ORDER BY r.name COLLATE NOCASE
+    """)
+    fun browsableRepos(user: Long): Flow<List<Repo>>
     @Query("SELECT * FROM repos WHERE userId = :user AND available = 1 AND watchIssues = 1") suspend fun watchedRepos(user: Long): List<Repo>
     @Query("SELECT * FROM repos WHERE userId = :user AND id = :repo") suspend fun repo(user: Long, repo: Long): Repo?
     @Query("UPDATE repos SET watchIssues = 1 WHERE userId = :user AND id = :repo") suspend fun watchIssues(user: Long, repo: Long)

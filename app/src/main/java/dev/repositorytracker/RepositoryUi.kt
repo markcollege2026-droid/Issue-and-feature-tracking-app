@@ -16,6 +16,7 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -54,6 +55,7 @@ fun RepositoryScreen(vm: LedgerViewModel, repo: Repo, workspace: Workspace, pref
             NavigationBar(windowInsets = WindowInsets(0, 0, 0, 0)) {
                 Section.entries.forEach { page ->
                     NavigationBarItem(selected = section == page, onClick = { tab = page.name },
+                        modifier = Modifier.testTag("repository-tab-${page.name.lowercase()}"),
                         icon = { Icon(when (page) { Section.BUGS -> Icons.Outlined.BugReport; Section.ADDITIONS -> Icons.Outlined.AddTask; Section.REMOVALS -> Icons.Outlined.RemoveCircleOutline }, null) },
                         label = { Text(page.label, maxLines = 1, overflow = TextOverflow.Ellipsis) })
                 }
@@ -61,6 +63,7 @@ fun RepositoryScreen(vm: LedgerViewModel, repo: Repo, workspace: Workspace, pref
         },
         floatingActionButton = {
             ExtendedFloatingActionButton(
+                modifier = Modifier.testTag("repository-create-item"),
                 text = { Text(when (section) { Section.BUGS -> "New bug"; Section.ADDITIONS -> "New feature"; Section.REMOVALS -> "New removal" }) },
                 icon = { Icon(Icons.Outlined.Add, null) }, onClick = {
                     when (section) { Section.BUGS -> newBug(); Section.ADDITIONS -> newPlan(ADD); Section.REMOVALS -> newPlan(REMOVE) }
@@ -83,11 +86,15 @@ fun RepositoryScreen(vm: LedgerViewModel, repo: Repo, workspace: Workspace, pref
                             plans.count { it.type == ADD && !it.archived }.toString() to "Features",
                             plans.count { it.type == REMOVE && !it.archived }.toString() to "Removals"))
                         SyncNotice(sync, online, sample, readAuth, reconnect)
+                        if (!repo.available) {
+                            Text("GitHub access unavailable. You can still view cached issues and edit local records.",
+                                style = MaterialTheme.typography.bodyMedium)
+                        }
                         if (!sample) FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.Center) {
                             OutlinedButton(onClick = { vm.refresh(repo) }, enabled = online && readAuth && repo.available && !sync.running) {
                                 Icon(Icons.Outlined.Sync, null, Modifier.size(17.dp)); Spacer(Modifier.width(7.dp)); Text("Sync from GitHub")
                             }
-                            Text(if (!repo.available) "Access unavailable" else if (sync.running) "Syncing…" else if (repo.lastSyncedAt > 0) "Synced ${date(repo.lastSyncedAt)}" else "Not synced yet",
+                            Text(if (!repo.available && repo.lastSyncedAt > 0) "Last cached ${date(repo.lastSyncedAt)}" else if (sync.running && repo.available) "Syncing…" else if (repo.lastSyncedAt > 0) "Synced ${date(repo.lastSyncedAt)}" else "Not synced yet",
                                 style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(top = 15.dp))
                         }
                     }

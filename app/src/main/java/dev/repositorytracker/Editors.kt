@@ -13,6 +13,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 
 @Composable
@@ -91,7 +92,7 @@ fun BugEditor(vm: LedgerViewModel, initial: Bug, plans: List<Feature>, close: ()
             saving = true
             vm.action(after = close, onError = { saveError = it }) { saveBug(value) }.invokeOnCompletion { saving = false }
         }
-    }) {
+    }, tag = "bug-editor") {
         if (value.issueId == null) Field(value.title, { value = value.copy(title = it) }, "Title", attempted && value.title.isBlank(), true, limit = 200)
         else Text("GitHub #${value.issueNumber}: ${value.title}", style = MaterialTheme.typography.titleMedium)
         val severity = BugSeverity.from(value.severity)
@@ -108,7 +109,7 @@ fun BugEditor(vm: LedgerViewModel, initial: Bug, plans: List<Feature>, close: ()
 }
 
 @Composable
-private fun EditorSheet(title: String, dirty: Boolean, saving: Boolean, close: () -> Unit, error: String?, save: () -> Unit,
+private fun EditorSheet(title: String, dirty: Boolean, saving: Boolean, close: () -> Unit, error: String?, save: () -> Unit, tag: String? = null,
     content: @Composable ColumnScope.() -> Unit) {
     var discard by rememberSaveable { mutableStateOf(false) }
     val latestDirty by rememberUpdatedState(dirty)
@@ -121,7 +122,7 @@ private fun EditorSheet(title: String, dirty: Boolean, saving: Boolean, close: (
     })
     fun requestClose() { if (!saving) { if (dirty) discard = true else close() } }
     ModalBottomSheet(onDismissRequest = ::requestClose, sheetState = sheet, sheetMaxWidth = 640.dp) {
-        Column(Modifier.fillMaxWidth().fillMaxHeight(.9f).imePadding().padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column((if (tag != null) Modifier.testTag(tag) else Modifier).fillMaxWidth().fillMaxHeight(.9f).imePadding().padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) { Heading(title) }
                 IconButton(onClick = ::requestClose, enabled = !saving) { Icon(Icons.Outlined.Close, "Close editor") }
