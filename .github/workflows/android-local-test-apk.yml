@@ -50,7 +50,7 @@ jobs:
           target: google_apis
           profile: pixel_2
           disable-animations: true
-          script: ./gradlew --no-daemon :app:connectedDebugAndroidTest
+          script: bash .github/scripts/android-instrumentation.sh
       - name: Report instrumentation outcomes
         if: ${{ !cancelled() }}
         shell: bash
@@ -80,6 +80,7 @@ jobs:
           path: |
             app/build/reports/androidTests/connected/
             app/build/outputs/androidTest-results/connected/
+            ${{ runner.temp }}/connected-android-test.log
           if-no-files-found: ignore
   local-test-apk:
     name: Test APK (${{ matrix.build }})
