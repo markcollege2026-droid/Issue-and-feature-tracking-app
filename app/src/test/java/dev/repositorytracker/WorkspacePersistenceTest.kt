@@ -47,6 +47,10 @@ class WorkspacePersistenceTest {
     private val other = repo.copy(userId = 11)
     private val credentials = object : GithubCredentials {
         private val tokens = mutableMapOf((repo.userId to false) to Credential("read-fixture"), (repo.userId to true) to Credential("write-fixture"))
+        private var pending: String? = null
+        override fun readPendingDevice() = pending
+        override fun savePendingDevice(value: String) { pending = value }
+        override fun clearPendingDevice() { pending = null }
         override fun save(user: Long, write: Boolean, credential: Credential) { tokens[user to write] = credential }
         override fun load(user: Long, write: Boolean) = tokens[user to write]
         override fun clear(user: Long, write: Boolean) { tokens.remove(user to write) }
@@ -74,7 +78,7 @@ class WorkspacePersistenceTest {
         val api = client.create(GithubApi::class.java)
         store = TrackerStore(db, api, credentials, settings, CredentialRefresh(client.create(DeviceApi::class.java)))
         authorization = GithubAuthorization(api, credentials, db, settings, store)
-        login = DeviceLogin(client.create(DeviceApi::class.java), authorization, settings)
+        login = DeviceLogin(client.create(DeviceApi::class.java), authorization, settings, credentials)
     }
     @Before fun setup() {
         context.deleteDatabase(name)
@@ -267,6 +271,34 @@ class WorkspacePersistenceTest {
         try { store.syncRepos(repo.userId); fail("Expected revoked authorization") } catch (e: GitFailure) { assertEquals(401, e.status) }
         assertFalse(store.authorized(repo.userId))
         assertEquals(42L, db.dao().repos(repo.userId).first().single().id)
+    }
+
+    @Test fun restartedDeviceFlowCompletesAnAlreadyExchangedTokenWithoutRepolling() = runBlocking {
+        val partial = PendingDevice(false, null, "Iv23readfixture", "", "", now() + 100_000, 5, now(),
+            Credential("ghu_exchanged", AuthMethod.DEVICE, "Iv23readfixture", "ghr_exchanged"))
+        credentials.savePendingDevice(Json.encodeToString(PendingDevice.serializer(), partial))
+        db.close(); open()
+        server.enqueue(json("""{"id":10,"login":"team"}"""))
+        login.finish(checkNotNull(login.restored())) { fail("An exchanged token must not prompt for another code") }
+        assertEquals("/user", server.takeRequest().path)
+        assertEquals(1, server.requestCount)
+        assertEquals(repo.userId, settings.data.first().active)
+        assertEquals("ghr_exchanged", credentials.load(repo.userId, false)?.refresh)
+        assertNull(login.restored())
+    }
+
+    @Test fun replacementPairSurvivesFailedVerificationAndRestart() = runBlocking {
+        credentials.save(repo.userId, false, Credential("ghu_expired", AuthMethod.DEVICE, "Iv23readfixture", "ghr_old", now() - 1))
+        server.enqueue(json("""{"access_token":"ghu_rotated","refresh_token":"ghr_rotated","expires_in":28800}"""))
+        repeat(3) { server.enqueue(json("{}", 503)) }
+        try { store.syncRepos(repo.userId); fail("Expected identity verification failure") } catch (e: GitFailure) { assertEquals(503, e.status) }
+        assertEquals("ghr_rotated", credentials.load(repo.userId, false)?.refresh)
+        assertFalse(credentials.load(repo.userId, false)!!.verified)
+        db.close(); open()
+        server.enqueue(json("""{"id":10,"login":"team"}""")); server.enqueue(json("[]"))
+        store.syncRepos(repo.userId)
+        assertTrue(credentials.load(repo.userId, false)!!.verified)
+        assertEquals(6, server.requestCount)
     }
 
     @Test fun simultaneousSyncRotatesDevicePairOnceAndVerifiesBeforeUse() = runBlocking {

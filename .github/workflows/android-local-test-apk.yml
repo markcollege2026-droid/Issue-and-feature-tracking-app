@@ -138,8 +138,8 @@ jobs:
             apk="app/build/outputs/apk/$variant/app-$variant.apk"
             test -s "$apk"
             test "$(apkanalyzer manifest application-id "$apk")" = dev.repositorytracker
-            test "$(apkanalyzer manifest version-code "$apk")" = 4
-            test "$(apkanalyzer manifest version-name "$apk")" = 1.3.0
+            test "$(apkanalyzer manifest version-code "$apk")" = 5
+            test "$(apkanalyzer manifest version-name "$apk")" = 1.4.0
             test "$(apkanalyzer manifest min-sdk "$apk")" = 26
             test "$(apkanalyzer manifest target-sdk "$apk")" = 35
             out="$("$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$apk")"
@@ -158,6 +158,7 @@ jobs:
           apkanalyzer manifest print "$apk" > "$RUNNER_TEMP/packaged-manifest.xml"
           "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump xmltree --file AndroidManifest.xml "$apk" > "$RUNNER_TEMP/packaged-manifest.tree"
           python3 - "$RUNNER_TEMP" <<'PY'
+          import os
           import re
           import sys
           import xml.etree.ElementTree as ET
@@ -179,6 +180,21 @@ jobs:
                   sys.exit(f"{label} manifest must contain exactly one application-level {marker}=true declaration.")
               print(f"{label} manifest: verified {marker}=true under <application>.")
 
+          # Verify packaged callback wiring; this is not Android domain association verification.
+          host = os.environ.get("REPO_LEDGER_OAUTH_HOST", "").strip()
+          app = ET.parse(manifests["Packaged APK"]).getroot().find("application")
+          attr = lambda name: f"{{{android}}}{name}"
+          receivers = [a for a in app.findall("activity") if a.get(attr("name")) in
+                       (".OAuthReturnActivity", "dev.repositorytracker.OAuthReturnActivity")]
+          assert len(receivers) == 1, "Missing packaged OAuth callback activity"
+          receiver = receivers[0]
+          assert receiver.get(attr("enabled")) == str(bool(host)).lower(), "Unexpected callback enablement"
+          filters = receiver.findall("intent-filter")
+          assert len(filters) == 1 and filters[0].get(attr("autoVerify")) == "true", "Unexpected callback filter"
+          assert any(data.get(attr("scheme")) == "https" and data.get(attr("path")) == "/oauth/return"
+                     and data.get(attr("host")) == (host or "repo-ledger.invalid") for data in filters[0].findall("data")), "Unexpected callback origin/path"
+          print("Packaged OAuth callback: " + ("configured HTTPS host; association not tested" if host else "disabled (no host configured)"))
+
           # AAPT2 prints a compiled Boolean as unquoted true; a string is quoted.
           tree = (temp / "packaged-manifest.tree").read_text()
           metadata = re.findall(r"(?m)^ *E: meta-data\b[^\n]*\n((?: +A: [^\n]*\n)+)", tree)
@@ -191,7 +207,7 @@ jobs:
       - name: Upload signed release and debug APKs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: github-tracker-test-apks-1.3.0-4-${{ matrix.build }}
+          name: github-tracker-test-apks-1.4.0-5-${{ matrix.build }}
           path: |
             app/build/outputs/apk/release/app-release.apk
             app/build/outputs/apk/debug/app-debug.apk

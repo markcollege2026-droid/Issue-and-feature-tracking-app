@@ -51,7 +51,13 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
     private var syncJob: Job? = null
     private var queuedIssue: Repo? = null
     init {
-        viewModelScope.launch { settings.data.first(); ready.value = true; resumeBrowser() }
+        viewModelScope.launch {
+            settings.data.first()
+            val deviceAttempt = login.restored()
+            if (deviceAttempt != null) authorize(deviceAttempt.write) { login.finish(deviceAttempt) { code.value = it } }
+            else resumeBrowser()
+            ready.value = true
+        }
         viewModelScope.launch {
             var previousAccount: Long? = null
             combine(preferences.map { it.active }.distinctUntilChanged(), online) { id, connected -> id to connected }.collect { (id, connected) ->
@@ -109,9 +115,13 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
             }
         }
     }
-    fun authenticate(write: Boolean, client: String? = null) = authorize(write) { login.start(write, client) { code.value = it } }
+    fun authenticate(write: Boolean, client: String? = null) = authorize(write) {
+        if (browser.configured) browser.cancel()
+        login.start(write, client) { code.value = it }
+    }
 
     fun authenticateInBrowser(write: Boolean, launch: (String) -> Unit) = authorize(write) {
+        login.cancel()
         browser.start(write) { url -> browserWaiting.value = true; launch(url) }
     }
 
@@ -140,7 +150,7 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
     fun confirmPat() {
         val candidate = patApproval ?: return
         discardPat()
-        authorize(false) { authorization.acceptPat(candidate) }
+        authorize(false) { login.cancel(); if (browser.configured) browser.cancel(); authorization.acceptPat(candidate) }
     }
     fun discardPat() { patApproval = null; patAccount.value = null }
     fun enablePatPublishing() = action(after = { viewModelScope.launch { updateAuthorization() } }) {
@@ -149,9 +159,11 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
     }
 
     private fun authorize(write: Boolean, connect: suspend () -> Unit) {
-        if (authJob?.isActive == true) return
+        val previousJob = authJob
+        if (previousJob?.isActive == true && authBusy.value) return
         lastAuthorizationWasForWriting = write
         authJob = viewModelScope.launch {
+            previousJob?.join()
             authError.value = null
             authBusy.value = true
             try {
@@ -173,7 +185,8 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
         previous?.cancel()
         discardPat()
         authError.value = null
-        if (browser.configured) viewModelScope.launch { previous?.join(); browser.cancel() }
+        // This cleanup is part of the authorization job, so starting again cannot race with it.
+        authJob = viewModelScope.launch { previous?.join(); login.cancel(); if (browser.configured) browser.cancel() }
     }
     fun signOut(writeOnly: Boolean = false) = action {
         val id = preferences.value.active ?: return@action

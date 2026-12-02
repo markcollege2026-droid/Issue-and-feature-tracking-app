@@ -191,7 +191,7 @@ private fun PatSetup(close: () -> Unit, validate: (String, Boolean) -> Unit) {
             SwitchRow("Enable issue creation", "GitHub will enforce this token's permissions on each repository.", publish) { publish = it }
         }
     }, confirmButton = { Button(onClick = { validate(token, publish); token = "" }, enabled = token.isNotBlank()) { Text("Verify token") } },
-        dismissButton = { TextButton(onClick = close) { Text("Cancel") } })
+        dismissButton = { TextButton(onClick = close, modifier = Modifier.testTag("pat-cancel")) { Text("Cancel") } })
 }
 
 @Composable

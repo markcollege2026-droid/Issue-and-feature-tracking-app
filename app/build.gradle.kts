@@ -33,8 +33,8 @@ android {
         minSdk = 26
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.3.0"
+        versionCode = 5
+        versionName = "1.4.0"
         manifestPlaceholders["oauthHost"] = oauthHost.ifEmpty { "repo-ledger.invalid" }
         manifestPlaceholders["oauthEnabled"] = oauthHost.isNotEmpty().toString()
         buildConfigField("String", "OAUTH_HOST", "\"$oauthHost\"")

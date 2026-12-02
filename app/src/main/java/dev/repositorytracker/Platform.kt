@@ -5,7 +5,6 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
-import android.os.SystemClock
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -33,6 +32,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.Serializable
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import retrofit2.Retrofit
@@ -132,6 +132,9 @@ internal interface GithubCredentials {
     fun get(user: Long, write: Boolean) = load(user, write)?.access
     fun clear(user: Long, write: Boolean)
     fun clearIfMatching(user: Long, write: Boolean, token: String)
+    fun readPendingDevice(): String? = null
+    fun savePendingDevice(value: String) = Unit
+    fun clearPendingDevice() = Unit
 }
 
 /** Only authenticated ciphertext and its random IV reach disk; the AES key cannot be exported. */
@@ -176,6 +179,9 @@ internal class TokenVault @Inject constructor(@ApplicationContext context: Conte
     }
     @Synchronized internal fun erase(name: String) { check(files.edit().remove(name).commit()) }
     @Synchronized override fun clear(user: Long, write: Boolean) = erase(name(user, write))
+    override fun readPendingDevice() = read("pending-device-v1")
+    override fun savePendingDevice(value: String) = write("pending-device-v1", value)
+    override fun clearPendingDevice() = erase("pending-device-v1")
     @Synchronized override fun clearIfMatching(user: Long, write: Boolean, token: String) {
         if (get(user, write) == token) clear(user, write)
     }
@@ -220,7 +226,11 @@ class GithubAuthorization @Inject internal constructor(private val api: GithubAp
 
     private suspend fun saveAuthorization(write: Boolean, initialUser: Long?, credential: Credential, user: GithubUser) {
         val prefs = settings.data.first()
-        if (prefs.active != initialUser) throw UserError("The active account changed. Start authorization again.")
+        if (prefs.active != initialUser) {
+            // A process may stop after the durable account commit but before erasing its pending session.
+            if (prefs.active == user.id && withContext(Dispatchers.IO) { vault.get(user.id, write) } == credential.access) return
+            throw UserError("The active account changed. Start authorization again.")
+        }
         if (credential.method != AuthMethod.PAT && credential.client == prefs.githubClient(!write))
             throw UserError("Use separate GitHub Apps for read access and issue creation.")
         val previous = if (initialUser != null) withContext(Dispatchers.IO) { vault.load(initialUser, false) } else null
@@ -250,9 +260,25 @@ class GithubAuthorization @Inject internal constructor(private val api: GithubAp
 
 internal class PatApproval(val initial: Long?, val user: GithubUser, val credential: Credential)
 
+@Serializable internal class PendingDevice(val write: Boolean, val owner: Long?, val client: String,
+    val device: String, val code: String, val expires: Long, val interval: Long, val nextPoll: Long,
+    val exchanged: Credential? = null) {
+    fun next(interval: Long, exchanged: Credential? = null) = PendingDevice(write, owner, client,
+        if (exchanged == null) device else "", if (exchanged == null) code else "", expires, interval, now() + interval * 1000, exchanged)
+}
+
 @Singleton
-class DeviceLogin @Inject constructor(private val device: DeviceApi, private val authorization: GithubAuthorization,
-    private val settings: Settings) {
+class DeviceLogin @Inject internal constructor(private val device: DeviceApi, private val authorization: GithubAuthorization,
+    private val settings: Settings, private val vault: GithubCredentials) {
+    internal suspend fun restored(): PendingDevice? = withContext(Dispatchers.IO) {
+        val raw = vault.readPendingDevice() ?: return@withContext null
+        val result = runCatching { Json.decodeFromString<PendingDevice>(raw) }.getOrNull()
+        if (result == null || result.expires <= now()) { vault.clearPendingDevice(); null } else result
+    }
+    internal suspend fun cancel() = withContext(Dispatchers.IO) { vault.clearPendingDevice() }
+    private suspend fun remember(attempt: PendingDevice) = withContext(Dispatchers.IO) {
+        vault.savePendingDevice(Json.encodeToString(PendingDevice.serializer(), attempt))
+    }
     suspend fun start(write: Boolean, enteredClient: String?, onCode: (DeviceCode) -> Unit) {
         val initialUser = authorization.initialAccount(write)
         val prefs = settings.data.first()
@@ -260,34 +286,48 @@ class DeviceLogin @Inject constructor(private val device: DeviceApi, private val
         if (!isGithubAppClientId(client)) throw UserError("Enter the public Client ID of a GitHub App, not an App ID, token, or client secret.")
         if (client == prefs.githubClient(!write)) throw UserError("Use separate GitHub Apps for read access and issue creation.")
         val challenge = device.code(client).challengeResult()
-        onCode(challenge.prompt())
-        val deviceCode = checkNotNull(challenge.device)
-        val deadline = SystemClock.elapsedRealtime() + challenge.expires * 1000
-        var interval = challenge.interval.coerceIn(5, 3600)
-        while (SystemClock.elapsedRealtime() < deadline) {
-            delay(minOf(interval * 1000, (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0)))
-            if (SystemClock.elapsedRealtime() >= deadline) break
-            val result = try { device.token(client, deviceCode).tokenResult() }
-                catch (_: java.io.IOException) { continue }
-                catch (e: GitFailure) { if (e.status in 500..599) continue else throw e }
-            val token = result.token
-            if (token != null && result.error == null) {
-                val credentials = issued(result, AuthMethod.DEVICE, client)
-                // Once GitHub has consumed the device code, retry verification, not the exchange.
-                while (SystemClock.elapsedRealtime() < deadline) {
-                    try { authorization.complete(write, initialUser, credentials); return }
-                    catch (_: java.io.IOException) { delay(5_000) }
-                    catch (e: GitFailure) { if (e.status !in 500..599) throw e; delay(5_000) }
+        val prompt = challenge.prompt()
+        val interval = challenge.interval.coerceIn(5, 3600)
+        val pending = PendingDevice(write, initialUser, client, checkNotNull(challenge.device), prompt.code,
+            now() + challenge.expires * 1000, interval, now() + interval * 1000)
+        remember(pending)
+        finish(pending, onCode)
+    }
+
+    internal suspend fun finish(attempt: PendingDevice, onCode: (DeviceCode) -> Unit) {
+        var pending = attempt
+        if (pending.exchanged == null) onCode(DeviceCode(pending.code, GITHUB_DEVICE_PAGE))
+        try {
+            while (now() < pending.expires) {
+                val credential = pending.exchanged
+                if (credential != null) {
+                    try {
+                        authorization.complete(pending.write, pending.owner, credential)
+                        cancel()
+                        return
+                    } catch (_: java.io.IOException) { delay(5_000); continue }
+                    catch (e: GitFailure) { if (e.status !in 500..599 && e.status != 429) throw e; delay(5_000); continue }
                 }
-                break
+                delay((minOf(pending.nextPoll, pending.expires) - now()).coerceAtLeast(0))
+                if (now() >= pending.expires) break
+                // A browser round-trip and normal Activity recreation don't own this polling job.
+                pending = withContext(kotlinx.coroutines.NonCancellable) {
+                    val result = try { device.token(pending.client, pending.device).tokenResult() }
+                        catch (_: java.io.IOException) { null }
+                        catch (e: GitFailure) { if (e.status in 500..599 || e.status == 429) null else throw e }
+                    val next = when {
+                        result == null || result.error == "authorization_pending" -> pending.next(pending.interval)
+                        result.error == "slow_down" -> pending.next(devicePollInterval(pending.interval, result.interval))
+                        result.token != null && result.error == null -> pending.next(pending.interval, issued(result, AuthMethod.DEVICE, pending.client))
+                        else -> throw deviceError(result.error.orEmpty())
+                    }
+                    remember(next)
+                    next
+                }
             }
-            when (val error = result.error) {
-                "authorization_pending" -> Unit
-                "slow_down" -> interval = devicePollInterval(interval, result.interval)
-                else -> throw deviceError(error.orEmpty())
-            }
-        }
-        throw deviceError("expired_token")
+            throw deviceError("expired_token")
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { cancel(); throw e }
     }
 }
 
