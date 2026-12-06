@@ -18,9 +18,11 @@ import java.security.MessageDigest
  * the unit a future Firebase transport would upload and download (see docs/device-sync.md).
  */
 const val SYNC_FORMAT = "repo-ledger-sync"
-const val SYNC_SCHEMA_VERSION = 1
+const val SYNC_SCHEMA_VERSION = 2
 const val SYNC_MAX_PACKAGE_BYTES = 16 * 1024 * 1024
 const val SYNC_MAX_RECORDS = 100_000
+const val SYNC_MAX_ANCESTORS_PER_RECORD = 128
+const val SYNC_MAX_ANCESTOR_ENTRIES = 20_000
 const val SYNC_MAX_TEXT = 500_000
 
 /** Rejection of a sync package that must not be applied. The message is safe to show to the user. */
@@ -60,7 +62,8 @@ data class SyncEnvelope(
     val gitHubUserId: Long, val gitHubRepositoryId: Long, val revision: Long, val baseRevision: Long,
     val baseHash: String? = null, val contentHash: String, val modifiedAt: Long,
     val originDeviceId: String, val deleted: Boolean = false, val payload: JsonObject? = null,
-    val previousHash: String? = null, val previousRevision: Long = 0
+    val previousHash: String? = null, val previousRevision: Long = 0,
+    val ancestorHashes: List<String> = emptyList()
 )
 
 @Serializable
@@ -125,6 +128,25 @@ fun syncContentHash(canonicalPayloadJson: String): String =
     MessageDigest.getInstance("SHA-256").digest(canonicalPayloadJson.toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it) }
 
+/** Compact persistence form for a bounded set of known ancestor content hashes. */
+fun encodeAncestorHashes(hashes: List<String>): String = syncJson.encodeToString(hashes)
+fun decodeAncestorHashes(json: String): List<String> =
+    runCatching { syncJson.decodeFromString<List<String>>(json) }.getOrDefault(emptyList())
+
+/** Add nearer ancestors first, deduplicating and bounding retained local history. */
+private fun isValidSyncHash(hash: String): Boolean = hash.length == 64 && hash.all { it in '0'..'9' || it in 'a'..'f' }
+
+fun retainAncestorHashes(currentHash: String?, vararg groups: Iterable<String>): List<String> {
+    val result = mutableListOf<String>()
+    for (group in groups) for (hash in group) {
+        if (isValidSyncHash(hash) && hash != currentHash && hash !in result) {
+            result += hash
+            if (result.size == SYNC_MAX_ANCESTORS_PER_RECORD) return result
+        }
+    }
+    return result
+}
+
 /** Stable natural identity used to deduplicate conflicts across repeated imports. */
 fun syncConflictKey(recordType: String, recordId: String, localHash: String, remoteHash: String,
     localDeleted: Boolean, remoteDeleted: Boolean): String =
@@ -178,6 +200,11 @@ object SyncPackageCodec {
         if (pkg.gitHubUserId <= 0) throw SyncRejectException("This sync package has no valid GitHub account identity.")
         if (pkg.records.size + pkg.tombstones.size > SYNC_MAX_RECORDS) {
             throw SyncRejectException("This sync package contains too many records to import safely.")
+        }
+        val envelopes = pkg.records + pkg.tombstones
+        val ancestryEntries = envelopes.sumOf { it.ancestorHashes.size }
+        if (ancestryEntries > SYNC_MAX_ANCESTOR_ENTRIES) {
+            throw SyncRejectException("This sync package contains too much record history to import safely.")
         }
         val repoIds = mutableSetOf<Long>()
         for (repo in pkg.repositories) {
@@ -238,11 +265,14 @@ object SyncPackageCodec {
                 }
             }
         }
+        if (syncJson.encodeToString(pkg).toByteArray(Charsets.UTF_8).size > SYNC_MAX_PACKAGE_BYTES) {
+            throw SyncRejectException("This sync package is too large to export or import safely.")
+        }
     }
 
     private fun validateEnvelope(envelope: SyncEnvelope, pkg: SyncPackage, repoIds: Set<Long>, deleted: Boolean) {
-        if (envelope.schemaVersion > SYNC_SCHEMA_VERSION || envelope.schemaVersion < 1) {
-            throw SyncRejectException("This sync package contains an unsupported record format.")
+        if (envelope.schemaVersion != pkg.schemaVersion || envelope.schemaVersion > SYNC_SCHEMA_VERSION || envelope.schemaVersion < 1) {
+            throw SyncRejectException("This sync package mixes unsupported record formats.")
         }
         if (envelope.recordType !in syncRecordTypes) throw SyncRejectException("This sync package contains an unknown record type.")
         if (envelope.recordId.isBlank() || envelope.recordId.length > 80) throw SyncRejectException("This sync package contains a record without a valid identifier.")
@@ -259,10 +289,26 @@ object SyncPackageCodec {
         if ((envelope.previousHash == null) != (envelope.previousRevision == 0L)) {
             throw SyncRejectException("This sync package contains inconsistent record ancestry.")
         }
-        if (envelope.previousHash != null && envelope.previousHash.length != 64) {
+        if (envelope.previousHash != null && !isValidSyncHash(envelope.previousHash)) {
             throw SyncRejectException("This sync package contains a malformed previous-version hash.")
         }
-        if (envelope.baseHash != null && envelope.baseHash.length != 64) {
+        if (pkg.schemaVersion == 1 && envelope.ancestorHashes.isNotEmpty()) {
+            throw SyncRejectException("This older sync package unexpectedly contains newer ancestry metadata.")
+        }
+        if (envelope.ancestorHashes.size > SYNC_MAX_ANCESTORS_PER_RECORD ||
+            envelope.ancestorHashes.any { !isValidSyncHash(it) || it == envelope.contentHash } ||
+            envelope.ancestorHashes.toSet().size != envelope.ancestorHashes.size) {
+            throw SyncRejectException("This sync package contains malformed or contradictory record history.")
+        }
+        if (pkg.schemaVersion >= 2 && envelope.previousHash != null &&
+            envelope.previousHash != envelope.contentHash && envelope.previousHash !in envelope.ancestorHashes) {
+            throw SyncRejectException("This sync package omits its immediate predecessor from record history.")
+        }
+        if (pkg.schemaVersion >= 2 && envelope.baseHash != null &&
+            envelope.baseHash != envelope.contentHash && envelope.baseHash !in envelope.ancestorHashes) {
+            throw SyncRejectException("This sync package omits its recorded common base from record history.")
+        }
+        if (envelope.baseHash != null && !isValidSyncHash(envelope.baseHash)) {
             throw SyncRejectException("This sync package contains a malformed base-version hash.")
         }
         if (envelope.modifiedAt < 0) throw SyncRejectException("This sync package contains a record with an invalid timestamp.")

@@ -16,14 +16,15 @@ data class LocalRecordState(
     val recordType: String, val recordId: String, val userId: Long, val repoId: Long,
     val payloadJson: String, val contentHash: String, val revision: Long, val baseRevision: Long,
     val baseHash: String?, val modifiedAt: Long, val originDeviceId: String,
-    val previousHash: String? = null, val previousRevision: Long = 0
+    val previousHash: String? = null, val previousRevision: Long = 0,
+    val ancestorHashes: List<String> = emptyList()
 )
 
 data class LocalTombstoneState(
     val recordType: String, val recordId: String, val userId: Long, val repoId: Long,
     val payloadJson: String, val contentHash: String, val revision: Long, val baseRevision: Long,
     val baseHash: String?, val modifiedAt: Long, val originDeviceId: String,
-    val previousHash: String? = null
+    val previousHash: String? = null, val ancestorHashes: List<String> = emptyList()
 )
 
 data class LocalSyncState(
@@ -49,7 +50,8 @@ data class PlannedConflict(
     val remotePayloadJson: String?, val remoteRevision: Long, val remoteModifiedAt: Long,
     val remoteOriginDeviceId: String, val remoteDeleted: Boolean,
     val remoteBaseRevision: Long = 0, val remoteBaseHash: String? = null,
-    val remotePreviousHash: String? = null, val remotePreviousRevision: Long = 0
+    val remotePreviousHash: String? = null, val remotePreviousRevision: Long = 0,
+    val remoteAncestorHashes: List<String> = emptyList()
 )
 
 data class SkippedRecord(
@@ -175,7 +177,7 @@ object SyncMergePlanner {
                 localPayload, localRevision, localModifiedAt, localOrigin, localDeleted,
                 remote.payloadJson, remote.envelope.revision, remote.envelope.modifiedAt, remote.envelope.originDeviceId, false,
                 remote.envelope.baseRevision, remote.envelope.baseHash,
-                remote.envelope.previousHash, remote.envelope.previousRevision)
+                remote.envelope.previousHash, remote.envelope.previousRevision, remote.envelope.ancestorHashes)
         }
 
         fun addDeleteConflict(remote: PlannedTombstone, canonicalId: String, localRecord: LocalRecordState) {
@@ -189,7 +191,23 @@ object SyncMergePlanner {
                 localRecord.payloadJson, localRecord.revision, localRecord.modifiedAt, localRecord.originDeviceId, false,
                 remote.payloadJson, remote.envelope.revision, remote.envelope.modifiedAt, remote.envelope.originDeviceId, true,
                 remote.envelope.baseRevision, remote.envelope.baseHash,
-                remote.envelope.previousHash, remote.envelope.previousRevision)
+                remote.envelope.previousHash, remote.envelope.previousRevision, remote.envelope.ancestorHashes)
+        }
+
+        fun addTombstoneConflict(remote: PlannedTombstone, localTombstone: LocalTombstoneState) {
+            val key = syncConflictKey(remote.envelope.recordType, remote.canonicalId,
+                localTombstone.contentHash, remote.contentHash, true, true)
+            if (key in local.existingConflictKeys || !plannedConflictKeys.add(key)) {
+                skipped += SkippedRecord(remote.envelope.recordType, remote.canonicalId, remote.envelope,
+                    remote.contentHash, "duplicate-conflict")
+                return
+            }
+            conflicts += PlannedConflict(key, remote.envelope.recordType, remote.canonicalId,
+                remote.envelope.gitHubRepositoryId, localTombstone.payloadJson, localTombstone.revision,
+                localTombstone.modifiedAt, localTombstone.originDeviceId, true, remote.payloadJson,
+                remote.envelope.revision, remote.envelope.modifiedAt, remote.envelope.originDeviceId, true,
+                remote.envelope.baseRevision, remote.envelope.baseHash, remote.envelope.previousHash,
+                remote.envelope.previousRevision, remote.envelope.ancestorHashes)
         }
 
         for (remote in normalizedRecords) {
@@ -202,6 +220,10 @@ object SyncMergePlanner {
                     when {
                         remote.contentHash == localRecord.contentHash ->
                             skipped += SkippedRecord(type, remote.canonicalId, envelope, remote.contentHash, "identical")
+                        envelope.schemaVersion >= 2 && localRecord.contentHash in envelope.ancestorHashes ->
+                            updates += remote
+                        remote.contentHash in localRecord.ancestorHashes ->
+                            skipped += SkippedRecord(type, remote.canonicalId, envelope, remote.contentHash, "known-ancestor")
                         envelope.baseHash != null && envelope.baseHash == localRecord.contentHash ->
                             updates += remote
                         envelope.previousHash != null && envelope.previousHash == localRecord.contentHash ->
@@ -210,9 +232,8 @@ object SyncMergePlanner {
                             skipped += SkippedRecord(type, remote.canonicalId, envelope, remote.contentHash, "keep-local")
                         localRecord.previousHash != null && localRecord.previousHash == remote.contentHash ->
                             skipped += SkippedRecord(type, remote.canonicalId, envelope, remote.contentHash, "keep-local")
-                        localRecord.contentHash == localRecord.baseHash -> updates += remote
-                        remote.contentHash == envelope.baseHash ->
-                            skipped += SkippedRecord(type, remote.canonicalId, envelope, remote.contentHash, "keep-local")
+                        localRecord.contentHash == localRecord.baseHash && envelope.baseHash != null &&
+                            envelope.baseHash == localRecord.baseHash -> updates += remote
                         else -> addConflict(remote, remote.canonicalId, localRecord.payloadJson,
                             localRecord.revision, localRecord.modifiedAt, localRecord.originDeviceId, false, localRecord.contentHash)
                     }
@@ -220,7 +241,8 @@ object SyncMergePlanner {
                 localTombstone != null -> {
                     if (remote.contentHash == localTombstone.baseHash ||
                         remote.contentHash == localTombstone.contentHash ||
-                        remote.contentHash == localTombstone.previousHash) {
+                        remote.contentHash == localTombstone.previousHash ||
+                        remote.contentHash in localTombstone.ancestorHashes) {
                         skipped += SkippedRecord(type, remote.canonicalId, remote.envelope, remote.contentHash, "already-deleted")
                     } else {
                         addConflict(remote, remote.canonicalId, localTombstone.payloadJson,
@@ -242,21 +264,26 @@ object SyncMergePlanner {
                     val envelope = remote.envelope
                     when {
                         remote.contentHash == localRecord.contentHash -> deletions += planned
+                        envelope.schemaVersion >= 2 && localRecord.contentHash in envelope.ancestorHashes -> deletions += planned
                         envelope.baseHash != null && envelope.baseHash == localRecord.contentHash -> deletions += planned
                         envelope.previousHash != null && envelope.previousHash == localRecord.contentHash -> deletions += planned
-                        localRecord.contentHash == localRecord.baseHash -> deletions += planned
+                        localRecord.contentHash == localRecord.baseHash && envelope.baseHash != null &&
+                            envelope.baseHash == localRecord.baseHash -> deletions += planned
                         else -> addDeleteConflict(planned, remote.canonicalId, localRecord)
                     }
                 }
                 localTombstone != null -> {
-                    val sameDeletion = remote.contentHash == localTombstone.baseHash &&
-                        remote.envelope.baseHash == localTombstone.baseHash
-                    if (sameDeletion || (remote.contentHash == localTombstone.contentHash &&
-                        remote.envelope.revision == localTombstone.revision)) {
-                        skipped += SkippedRecord(type, remote.canonicalId, remote.envelope, remote.contentHash, "already-deleted")
-                    } else {
-                        // Both devices deleted the record; keep the newer tombstone without a conflict.
-                        tombstoneStores += planned
+                    val remoteIsAncestor = remote.contentHash == localTombstone.contentHash ||
+                        remote.contentHash == localTombstone.baseHash ||
+                        remote.contentHash in localTombstone.ancestorHashes
+                    val localIsAncestor = localTombstone.contentHash in remote.envelope.ancestorHashes
+                    when {
+                        remoteIsAncestor -> skipped += SkippedRecord(type, remote.canonicalId, remote.envelope,
+                            remote.contentHash, "already-deleted")
+                        localIsAncestor -> tombstoneStores += planned
+                        remote.envelope.schemaVersion < 2 && localTombstone.contentHash == remote.contentHash ->
+                            skipped += SkippedRecord(type, remote.canonicalId, remote.envelope, remote.contentHash, "already-deleted")
+                        else -> addTombstoneConflict(planned, localTombstone)
                     }
                 }
                 else -> tombstoneStores += planned

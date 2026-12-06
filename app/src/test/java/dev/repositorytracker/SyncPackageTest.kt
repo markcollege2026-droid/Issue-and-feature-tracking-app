@@ -79,6 +79,33 @@ class SyncPackageTest {
         assertTrue(plan.updates.isEmpty() && plan.additions.isEmpty())
     }
 
+    @Test fun retainedAncestryIsValidatedAndLegacyVersionOneRemainsExplicit() {
+        val v0 = syncContentHash(categoryJson)
+        val v1 = syncContentHash(categoryPayloadJson(category.copy(name = "V1", nameKey = "Add:v1")))
+        val v2Payload = category.copy(name = "V2", nameKey = "Add:v2")
+        val json = categoryPayloadJson(v2Payload)
+        val v2 = envelope(SYNC_CATEGORY, category.id, json, revision = 3, baseRevision = 1,
+            baseHash = v0, previousHash = v1, previousRevision = 2).copy(
+            schemaVersion = 2, ancestorHashes = listOf(v1, v0))
+        val v2Package = pkg(listOf(v2), schemaVersion = 2)
+        assertEquals(listOf(v1, v0), SyncPackageCodec.decode(SyncPackageCodec.encode(v2Package))
+            .records.single().ancestorHashes)
+
+        // A v1 package may omit retained history, but may not smuggle v2 lineage fields under
+        // the old schema number: old previousHash/baseHash keep their existing immediate meaning.
+        val old = envelope(SYNC_CATEGORY, category.id, categoryJson)
+        val oldPkg = pkg(listOf(old), schemaVersion = 1)
+        assertEquals(1, SyncPackageCodec.decode(SyncPackageCodec.encode(oldPkg)).schemaVersion)
+        val forgedV1 = old.copy(ancestorHashes = listOf(v0))
+        rejects(SyncPackageCodec.encode(pkg(listOf(forgedV1), schemaVersion = 1)))
+        rejects(SyncPackageCodec.encode(pkg(listOf(v2.copy(ancestorHashes = listOf(v1, v1, v0))), schemaVersion = 2)))
+        rejects(SyncPackageCodec.encode(pkg(listOf(v2.copy(ancestorHashes = listOf("bad", v1, v0))), schemaVersion = 2)))
+        rejects(SyncPackageCodec.encode(pkg(listOf(v2.copy(ancestorHashes = listOf(v0))), schemaVersion = 2)))
+        val tooLong = (0..SYNC_MAX_ANCESTORS_PER_RECORD).map { it.toString(16).padStart(64, '0') }
+        rejects(SyncPackageCodec.encode(pkg(listOf(v2.copy(previousHash = tooLong.first(), baseHash = tooLong.last(),
+            ancestorHashes = tooLong)), schemaVersion = 2)))
+    }
+
     @Test fun inconsistentAncestryIsRejected() {
         val env = envelope(SYNC_CATEGORY, category.id, categoryJson)
         // A previous hash without a previous revision (or vice versa) is malformed ancestry.
@@ -106,6 +133,42 @@ class SyncPackageTest {
         val plan = SyncMergePlanner.plan(pkg(listOf(remote)), local)
         assertEquals(1, plan.updates.size)
         assertTrue(plan.conflicts.isEmpty())
+    }
+
+    @Test fun plannerUsesCompleteHistoryForOldAncestorsAndRealDescendants() {
+        val v0 = syncContentHash(categoryJson)
+        val v1Payload = category.copy(name = "V1", nameKey = "Add:v1")
+        val v1Json = categoryPayloadJson(v1Payload)
+        val v1 = syncContentHash(v1Json)
+        val v2Payload = category.copy(name = "V2", nameKey = "Add:v2")
+        val v2Json = categoryPayloadJson(v2Payload)
+        val v2 = syncContentHash(v2Json)
+        val local = LocalSyncState(10, records = mapOf(
+            (SYNC_CATEGORY to category.id) to LocalRecordState(SYNC_CATEGORY, category.id, 10, 42,
+                v2Json, v2, revision = 3, baseRevision = 1, baseHash = v0,
+                modifiedAt = 1_000, originDeviceId = "device-b", previousHash = v1, previousRevision = 2,
+                ancestorHashes = listOf(v1, v0))))
+
+        val old = envelope(SYNC_CATEGORY, category.id, categoryJson)
+        val oldPlan = SyncMergePlanner.plan(pkg(listOf(old)), local)
+        assertEquals("known-ancestor", oldPlan.skipped.single().reason)
+        assertTrue(oldPlan.conflicts.isEmpty())
+
+        val v3Payload = category.copy(name = "V3", nameKey = "Add:v3")
+        val v3Json = categoryPayloadJson(v3Payload)
+        val descendant = envelope(SYNC_CATEGORY, category.id, v3Json, revision = 4,
+            baseRevision = 3, baseHash = v2, previousHash = v2, previousRevision = 3).copy(
+            schemaVersion = 2, ancestorHashes = listOf(v2, v1, v0))
+        val descendantPlan = SyncMergePlanner.plan(pkg(listOf(descendant), schemaVersion = 2), local)
+        assertEquals(1, descendantPlan.updates.size)
+        assertTrue(descendantPlan.conflicts.isEmpty())
+
+        val unknownPayload = category.copy(name = "unrelated", nameKey = "Add:unrelated")
+        val unknownJson = categoryPayloadJson(unknownPayload)
+        val unknown = envelope(SYNC_CATEGORY, category.id, unknownJson, revision = 2)
+        val unknownPlan = SyncMergePlanner.plan(pkg(listOf(unknown)), local)
+        assertEquals(1, unknownPlan.conflicts.size)
+        assertTrue(unknownPlan.updates.isEmpty())
     }
 
     @Test fun plannerRejectsDifferentAccount() {

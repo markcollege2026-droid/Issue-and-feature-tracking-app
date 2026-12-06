@@ -87,7 +87,10 @@ class SyncRecorder(private val db: TrackerDatabase) {
             revision = (meta?.revision ?: 0) + 1, baseRevision = meta?.baseRevision ?: 0,
             baseHash = meta?.baseHash, contentHash = syncContentHash(json),
             modifiedAt = modifiedAt, originDeviceId = deviceId(),
-            previousHash = meta?.contentHash, previousRevision = meta?.revision ?: 0))
+            previousHash = meta?.contentHash, previousRevision = meta?.revision ?: 0,
+            ancestorHashesJson = encodeAncestorHashes(retainAncestorHashes(
+                syncContentHash(json), listOfNotNull(meta?.contentHash), decodeAncestorHashes(meta?.ancestorHashesJson ?: "[]"),
+                listOfNotNull(meta?.baseHash, meta?.previousHash))))
         if (syncDao.tombstone(type, id) != null) syncDao.deleteTombstone(type, id)
     }
 
@@ -108,11 +111,16 @@ class SyncRecorder(private val db: TrackerDatabase) {
             meta.contentHash == hash -> meta.previousRevision
             else -> meta.revision
         }
+        val ancestors = retainAncestorHashes(hash,
+            if (meta?.contentHash == hash) emptyList() else listOfNotNull(meta?.contentHash),
+            decodeAncestorHashes(meta?.ancestorHashesJson ?: "[]"),
+            listOfNotNull(previousHash, meta?.baseHash))
         syncDao.saveTombstone(SyncTombstone(type, id, userId, repoId,
             revision = (meta?.revision ?: 0) + 1, baseRevision = meta?.baseRevision ?: 0,
             baseHash = meta?.baseHash,
             modifiedAt = now(), originDeviceId = deviceId(), payloadJson = json,
-            previousHash = previousHash, previousRevision = previousRevision))
+            previousHash = previousHash, previousRevision = previousRevision,
+            ancestorHashesJson = encodeAncestorHashes(ancestors)))
         syncDao.deleteMeta(type, id)
     }
 
@@ -169,7 +177,10 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
                 return SyncEnvelope(SYNC_SCHEMA_VERSION, type, id, userId, repoId, meta.revision,
                     meta.baseRevision, meta.baseHash, meta.contentHash, meta.modifiedAt,
                     meta.originDeviceId, deleted = false, payload = payloadJsonOf(type, json),
-                    previousHash = meta.previousHash, previousRevision = meta.previousRevision)
+                    previousHash = meta.previousHash, previousRevision = meta.previousRevision,
+                    ancestorHashes = retainAncestorHashes(meta.contentHash,
+                        decodeAncestorHashes(meta.ancestorHashesJson),
+                        listOfNotNull(meta.previousHash, meta.baseHash)))
             }
             val records = mutableListOf<SyncEnvelope>()
             categories.forEach { records += envelope(SYNC_CATEGORY, it.id, it.repoId, canonicalPayloadJson(SYNC_CATEGORY, it)) }
@@ -179,7 +190,10 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
                 SyncEnvelope(SYNC_SCHEMA_VERSION, tomb.recordType, tomb.recordId, userId, tomb.repoId,
                     tomb.revision, tomb.baseRevision, tomb.baseHash, syncContentHash(tomb.payloadJson),
                     tomb.modifiedAt, tomb.originDeviceId, deleted = true, payload = payloadJsonOf(tomb.recordType, tomb.payloadJson),
-                    previousHash = tomb.previousHash, previousRevision = tomb.previousRevision)
+                    previousHash = tomb.previousHash, previousRevision = tomb.previousRevision,
+                    ancestorHashes = retainAncestorHashes(syncContentHash(tomb.payloadJson),
+                        decodeAncestorHashes(tomb.ancestorHashesJson),
+                        listOfNotNull(tomb.previousHash, tomb.baseHash)))
             }
             val reposById = dao.repos(userId).first().filter { it.id > 0 }.associateBy { it.id }
             val referencedRepoIds = (records.map { it.gitHubRepositoryId } + tombstones.map { it.gitHubRepositoryId }).toSet()
@@ -282,52 +296,83 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
             val deviceId = recorder.deviceId()
             val type = conflict.recordType
             val id = conflict.recordId
+            val metaBefore = syncDao.meta(type, id)
+            val tombBefore = syncDao.tombstone(type, id)
+            val localHash = currentHashLocked(type, id) ?: metaBefore?.contentHash
+                ?: tombBefore?.payloadJson?.let(::syncContentHash)
+            val localAncestors = decodeAncestorHashes(metaBefore?.ancestorHashesJson
+                ?: tombBefore?.ancestorHashesJson ?: "[]")
             val remoteHash = conflict.remotePayloadJson?.let { syncContentHash(it) }
+            val remoteAncestors = decodeAncestorHashes(conflict.remoteAncestorHashesJson)
             if (keepLocal) {
                 when {
                     conflict.localDeleted -> {
                         val tomb = syncDao.tombstone(type, id)
-                        if (tomb != null) syncDao.saveTombstone(tomb.copy(
-                            revision = maxOf(tomb.revision, conflict.remoteRevision) + 1,
-                            baseRevision = conflict.remoteRevision, baseHash = remoteHash,
-                            modifiedAt = at, originDeviceId = deviceId))
+                        if (tomb != null) {
+                            val lineage = retainAncestorHashes(syncContentHash(tomb.payloadJson),
+                                decodeAncestorHashes(tomb.ancestorHashesJson), listOfNotNull(remoteHash), remoteAncestors,
+                                listOfNotNull(tomb.previousHash, tomb.baseHash))
+                            syncDao.saveTombstone(tomb.copy(
+                                revision = maxOf(tomb.revision, conflict.remoteRevision) + 1,
+                                baseRevision = conflict.remoteRevision, baseHash = remoteHash,
+                                modifiedAt = at, originDeviceId = deviceId,
+                                previousHash = remoteHash ?: tomb.previousHash,
+                                previousRevision = conflict.remoteRevision,
+                                ancestorHashesJson = encodeAncestorHashes(lineage)))
+                        }
                     }
                     else -> {
                         val meta = syncDao.meta(type, id)
                         val hash = currentHashLocked(type, id) ?: meta?.contentHash
-                        if (meta != null && hash != null) syncDao.saveMeta(meta.copy(
-                            revision = maxOf(meta.revision, conflict.remoteRevision) + 1,
-                            baseRevision = conflict.remoteRevision, baseHash = remoteHash,
-                            contentHash = hash, modifiedAt = at, originDeviceId = deviceId))
+                        if (meta != null && hash != null) {
+                            val lineage = retainAncestorHashes(hash, decodeAncestorHashes(meta.ancestorHashesJson),
+                                listOfNotNull(remoteHash), remoteAncestors,
+                                listOfNotNull(meta.previousHash, meta.baseHash))
+                            syncDao.saveMeta(meta.copy(
+                                revision = maxOf(meta.revision, conflict.remoteRevision) + 1,
+                                baseRevision = conflict.remoteRevision, baseHash = remoteHash,
+                                contentHash = hash, modifiedAt = at, originDeviceId = deviceId,
+                                previousHash = remoteHash ?: meta.previousHash,
+                                previousRevision = conflict.remoteRevision,
+                                ancestorHashesJson = encodeAncestorHashes(lineage)))
+                        }
                     }
                 }
             } else if (conflict.remoteDeleted) {
                 deleteRecordLocked(type, id, conflict.userId, conflict.repoId, at, moveCategoryDependents = true)
-                val meta = syncDao.meta(type, id)
-                // Preserve the remote tombstone's genuine common ancestor (falling back to the
-                // deleted version for conflicts recorded before ancestry was stored), so the
-                // deletion propagates with the correct base instead of claiming the deleted
-                // version itself was common.
+                // Preserve both known branches in the deletion lineage. The remote tombstone's
+                // last live payload remains the tombstone content; the local competing version
+                // is retained as a known ancestor of this explicit conflict resolution.
                 val hasRemoteBase = conflict.remoteBaseHash != null
+                val remotePayload = conflict.remotePayloadJson.orEmpty()
+                val deletedPayloadHash = syncContentHash(remotePayload)
+                val lineage = retainAncestorHashes(deletedPayloadHash, remoteAncestors,
+                    listOfNotNull(localHash), localAncestors, listOfNotNull(conflict.remotePreviousHash, conflict.remoteBaseHash))
                 syncDao.saveTombstone(SyncTombstone(type, id, conflict.userId, conflict.repoId,
-                    revision = maxOf(meta?.revision ?: 0, conflict.remoteRevision) + 1,
+                    revision = maxOf(metaBefore?.revision ?: tombBefore?.revision ?: 0, conflict.remoteRevision) + 1,
                     baseRevision = if (hasRemoteBase) conflict.remoteBaseRevision else conflict.remoteRevision,
                     baseHash = if (hasRemoteBase) conflict.remoteBaseHash else remoteHash, modifiedAt = at,
-                    originDeviceId = deviceId, payloadJson = conflict.remotePayloadJson.orEmpty(),
-                    previousHash = conflict.remotePreviousHash,
-                    previousRevision = conflict.remotePreviousRevision))
+                    originDeviceId = deviceId, payloadJson = remotePayload,
+                    previousHash = conflict.remotePreviousHash ?: localHash,
+                    previousRevision = conflict.remotePreviousRevision.takeIf { it > 0 } ?: metaBefore?.revision ?: 0,
+                    ancestorHashesJson = encodeAncestorHashes(lineage)))
                 syncDao.deleteMeta(type, id)
             } else {
                 val payloadJson = conflict.remotePayloadJson ?: throw UserError("This conflict has no imported version to accept.")
-                val meta = syncDao.meta(type, id)
-                val newRevision = maxOf(meta?.revision ?: 0, conflict.remoteRevision) + 1
+                val currentHash = remoteHash ?: syncContentHash(payloadJson)
+                val localRevision = metaBefore?.revision ?: tombBefore?.revision ?: 0
+                val lineage = retainAncestorHashes(currentHash, remoteAncestors,
+                    listOfNotNull(localHash), localAncestors,
+                    listOfNotNull(conflict.remotePreviousHash, conflict.remoteBaseHash))
+                val newRevision = maxOf(localRevision, conflict.remoteRevision) + 1
                 upsertPayloadLocked(type, payloadJson)
                 syncDao.deleteTombstone(type, id)
                 syncDao.saveMeta(SyncRecordMeta(type, id, conflict.userId, conflict.repoId,
                     revision = newRevision, baseRevision = conflict.remoteRevision,
-                    baseHash = remoteHash, contentHash = remoteHash.orEmpty(), modifiedAt = at,
-                    originDeviceId = deviceId, previousHash = conflict.remotePreviousHash,
-                    previousRevision = conflict.remotePreviousRevision))
+                    baseHash = remoteHash, contentHash = currentHash, modifiedAt = at,
+                    originDeviceId = deviceId, previousHash = localHash ?: conflict.remotePreviousHash,
+                    previousRevision = metaBefore?.revision ?: conflict.remotePreviousRevision,
+                    ancestorHashesJson = encodeAncestorHashes(lineage)))
             }
             syncDao.saveConflictResolved(conflict.copy(status = SyncConflict.RESOLVED,
                 resolution = if (keepLocal) SyncConflict.KEPT_LOCAL else SyncConflict.ACCEPTED_REMOTE, resolvedAt = at))
@@ -346,7 +391,10 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
                     syncDao.saveMeta(meta.copy(userId = userId, repoId = repoId,
                         revision = meta.revision + 1, contentHash = hash, modifiedAt = modifiedAt,
                         originDeviceId = deviceId,
-                        previousHash = meta.contentHash, previousRevision = meta.revision))
+                        previousHash = meta.contentHash, previousRevision = meta.revision,
+                        ancestorHashesJson = encodeAncestorHashes(retainAncestorHashes(hash,
+                            listOf(meta.contentHash), decodeAncestorHashes(meta.ancestorHashesJson),
+                            listOfNotNull(meta.previousHash, meta.baseHash)))))
             }
         }
         dao.categories(userId).first().forEach { repair(SYNC_CATEGORY, it.id, it.repoId, canonicalPayloadJson(SYNC_CATEGORY, it), it.createdAt) }
@@ -373,7 +421,11 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
                 baseRevision = meta.baseRevision, baseHash = meta.baseHash,
                 modifiedAt = meta.modifiedAt, originDeviceId = meta.originDeviceId,
                 previousHash = if (stale) meta.contentHash else meta.previousHash,
-                previousRevision = if (stale) meta.revision else meta.previousRevision)
+                previousRevision = if (stale) meta.revision else meta.previousRevision,
+                ancestorHashes = retainAncestorHashes(hash,
+                    if (stale) listOf(meta.contentHash) else emptyList(),
+                    decodeAncestorHashes(meta.ancestorHashesJson),
+                    listOfNotNull(meta.previousHash, meta.baseHash)))
         }
         val records = mutableMapOf<Pair<String, String>, LocalRecordState>()
         dao.categories(userId).first().forEach { records[SYNC_CATEGORY to it.id] = state(SYNC_CATEGORY, it.id, it.repoId, canonicalPayloadJson(SYNC_CATEGORY, it)) }
@@ -383,12 +435,18 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
             (tomb.recordType to tomb.recordId) to LocalTombstoneState(tomb.recordType, tomb.recordId,
                 userId, tomb.repoId, tomb.payloadJson, syncContentHash(tomb.payloadJson), tomb.revision,
                 tomb.baseRevision, tomb.baseHash, tomb.modifiedAt, tomb.originDeviceId,
-                previousHash = tomb.previousHash)
+                previousHash = tomb.previousHash,
+                ancestorHashes = retainAncestorHashes(syncContentHash(tomb.payloadJson),
+                    decodeAncestorHashes(tomb.ancestorHashesJson), listOfNotNull(tomb.previousHash, tomb.baseHash)))
         }
         return LocalSyncState(userId, records, tombstones,
             syncDao.conflictList(userId).map { it.conflictKey }.toSet(),
             syncDao.imports(userId).map { it.packageId }.toSet())
     }
+
+    private fun lineageFromEnvelope(envelope: SyncEnvelope): List<String> = retainAncestorHashes(
+        envelope.contentHash, envelope.ancestorHashes,
+        listOfNotNull(envelope.previousHash, envelope.baseHash))
 
     private suspend fun applyPlanLocked(pkg: SyncPackage, plan: MergePlan, targetUserId: Long, at: Long): ImportSummary {
         if (plan.duplicatePackage || syncDao.importById(pkg.packageId) != null) {
@@ -417,7 +475,8 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
                 item.envelope.revision, item.contentHash, item.contentHash,
                 item.envelope.modifiedAt, item.envelope.originDeviceId,
                 previousHash = item.envelope.previousHash,
-                previousRevision = item.envelope.previousRevision))
+                previousRevision = item.envelope.previousRevision,
+                ancestorHashesJson = encodeAncestorHashes(lineageFromEnvelope(item.envelope))))
             syncDao.deleteTombstone(item.envelope.recordType, item.canonicalId)
         }
         val tombstones = (plan.deletions + plan.tombstoneStores)
@@ -435,7 +494,8 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
                 status = SyncConflict.OPEN, resolution = null, createdAt = at, resolvedAt = null,
                 remoteBaseRevision = conflict.remoteBaseRevision, remoteBaseHash = conflict.remoteBaseHash,
                 remotePreviousHash = conflict.remotePreviousHash,
-                remotePreviousRevision = conflict.remotePreviousRevision))
+                remotePreviousRevision = conflict.remotePreviousRevision,
+                remoteAncestorHashesJson = encodeAncestorHashes(conflict.remoteAncestorHashes)))
         }
         for (skip in plan.skipped.filter { it.reason == "identical" }) {
             val envelope = skip.envelope ?: continue
@@ -471,7 +531,8 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
                 planned.envelope.baseRevision, planned.envelope.baseHash, planned.envelope.modifiedAt,
                 planned.envelope.originDeviceId, planned.payloadJson,
                 previousHash = planned.envelope.previousHash,
-                previousRevision = planned.envelope.previousRevision))
+                previousRevision = planned.envelope.previousRevision,
+                ancestorHashesJson = encodeAncestorHashes(lineageFromEnvelope(planned.envelope))))
         }
         syncDao.deleteMeta(type, id)
     }

@@ -34,7 +34,8 @@ data class SyncRecordMeta(
     val recordType: String, val recordId: String, val userId: Long, val repoId: Long,
     val revision: Long, val baseRevision: Long, val baseHash: String?,
     val contentHash: String, val modifiedAt: Long, val originDeviceId: String,
-    val previousHash: String? = null, @ColumnInfo(defaultValue = "0") val previousRevision: Long = 0
+    val previousHash: String? = null, @ColumnInfo(defaultValue = "0") val previousRevision: Long = 0,
+    @ColumnInfo(defaultValue = "[]") val ancestorHashesJson: String = "[]"
 )
 
 /**
@@ -42,8 +43,8 @@ data class SyncRecordMeta(
  * acknowledged them; this version never discards them automatically.
  * [baseRevision]/[baseHash] are the last genuinely common version at deletion time (not the
  * deleter's latest local edit), [previousHash] is the predecessor of [payloadJson], and
- * [payloadJson] is the canonical payload as deleted, kept so a delete-versus-edit conflict
- * preserves both sides.
+ * [ancestorHashesJson] retains bounded history for delayed deletion/live packages. [payloadJson]
+ * is the canonical payload as deleted, kept so a delete-versus-edit conflict preserves both sides.
  */
 @Entity(tableName = "sync_tombstones", primaryKeys = ["recordType", "recordId"],
     indices = [Index(value = ["userId", "repoId"])])
@@ -52,7 +53,8 @@ data class SyncTombstone(
     val revision: Long, val baseRevision: Long, val baseHash: String?,
     val modifiedAt: Long, val originDeviceId: String, val payloadJson: String,
     val previousHash: String? = null,
-    @ColumnInfo(defaultValue = "0") val previousRevision: Long = 0
+    @ColumnInfo(defaultValue = "0") val previousRevision: Long = 0,
+    @ColumnInfo(defaultValue = "[]") val ancestorHashesJson: String = "[]"
 )
 
 /**
@@ -72,7 +74,8 @@ data class SyncConflict(
     val status: String, val resolution: String?, val createdAt: Long, val resolvedAt: Long?,
     @ColumnInfo(defaultValue = "0") val remoteBaseRevision: Long = 0, val remoteBaseHash: String? = null,
     val remotePreviousHash: String? = null,
-    @ColumnInfo(defaultValue = "0") val remotePreviousRevision: Long = 0
+    @ColumnInfo(defaultValue = "0") val remotePreviousRevision: Long = 0,
+    @ColumnInfo(defaultValue = "[]") val remoteAncestorHashesJson: String = "[]"
 ) {
     companion object {
         const val OPEN = "open"
@@ -212,5 +215,15 @@ val MIGRATION_3_4 = object : Migration(3, 4) {
         if ("remotePreviousRevision" !in columns("sync_conflicts")) {
             db.execSQL("ALTER TABLE `sync_conflicts` ADD COLUMN `remotePreviousRevision` INTEGER NOT NULL DEFAULT 0")
         }
+    }
+}
+
+
+/** Version 4 to 5 retains bounded known content ancestry for records, deletions and conflicts. */
+val MIGRATION_4_5 = object : Migration(4, 5) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `sync_meta` ADD COLUMN `ancestorHashesJson` TEXT NOT NULL DEFAULT '[]'")
+        db.execSQL("ALTER TABLE `sync_tombstones` ADD COLUMN `ancestorHashesJson` TEXT NOT NULL DEFAULT '[]'")
+        db.execSQL("ALTER TABLE `sync_conflicts` ADD COLUMN `remoteAncestorHashesJson` TEXT NOT NULL DEFAULT '[]'")
     }
 }
