@@ -76,6 +76,7 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
                     previousAccount = id
                 }
                 updateAuthorization(id)
+                refreshDeviceSync(id)
                 if (id != null && id != SAMPLE && connected && readAuth.value) refresh(all = true)
             }
         }
