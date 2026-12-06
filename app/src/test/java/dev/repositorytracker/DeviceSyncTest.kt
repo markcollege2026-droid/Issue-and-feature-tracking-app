@@ -516,6 +516,7 @@ class DeviceSyncTest {
         assertTrue(db.syncDao().metas(USER).isEmpty())
         db.close()
         context.deleteDatabase(name)
+        Unit
     }
 
     companion object {
