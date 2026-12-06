@@ -22,6 +22,11 @@
                 <data android:scheme="https" android:host="${oauthHost}" android:path="/oauth/return" />
             </intent-filter>
         </activity>
+        <provider android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false" android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths" />
+        </provider>
         <provider android:name="androidx.startup.InitializationProvider" android:authorities="${applicationId}.androidx-startup"
             android:exported="false" tools:node="merge">
             <meta-data android:name="androidx.work.WorkManagerInitializer" tools:node="remove" />

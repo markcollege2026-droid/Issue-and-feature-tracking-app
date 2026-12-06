@@ -139,9 +139,11 @@ interface TrackerDao {
     @Insert suspend fun saveLinks(value: List<Link>)
 }
 
-@Database(entities = [User::class, Repo::class, Category::class, Feature::class, RemoteIssue::class, Bug::class, Link::class], version = 2)
+@Database(entities = [User::class, Repo::class, Category::class, Feature::class, RemoteIssue::class, Bug::class, Link::class,
+    SyncRecordMeta::class, SyncTombstone::class, SyncConflict::class, SyncImport::class, SyncDeviceRow::class, SyncStateRow::class], version = 5)
 abstract class TrackerDatabase : RoomDatabase() {
     abstract fun dao(): TrackerDao
+    abstract fun syncDao(): SyncDao
 }
 
 /** Version 1 already stores severity. Keep recognized values and repair only invalid labels. */

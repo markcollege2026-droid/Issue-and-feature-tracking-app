@@ -1,0 +1,901 @@
+package dev.repositorytracker
+
+import android.app.Application
+import android.content.Context
+import androidx.room.Room
+import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteOpenHelper
+import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
+import androidx.test.core.app.ApplicationProvider
+import androidx.work.Configuration
+import androidx.work.testing.WorkManagerTestInitHelper
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import retrofit2.Response
+
+/**
+ * Two-device device-sync tests. Each device is an independent Room database with its own
+ * TrackerStore and DeviceSyncService, exercising A-to-B and B-to-A exchanges through the real
+ * mutation paths. These are automated JVM/Robolectric tests; they do not claim physical
+ * two-device verification (see docs/device-testing.md).
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(application = Application::class, sdk = [34])
+class DeviceSyncTest {
+    private val context get() = ApplicationProvider.getApplicationContext<Context>()
+    private val devices = mutableListOf<Device>()
+    private lateinit var settings: Settings
+
+    private class FakeVault(var credential: Credential?) : GithubCredentials {
+        private val tokens = mutableMapOf<Pair<Long, Boolean>, Credential>()
+        private var pending: String? = null
+        init { credential?.let { tokens[10L to false] = it } }
+        override fun readPendingDevice() = pending
+        override fun savePendingDevice(value: String) { pending = value }
+        override fun clearPendingDevice() { pending = null }
+        override fun save(user: Long, write: Boolean, credential: Credential) { tokens[user to write] = credential }
+        override fun load(user: Long, write: Boolean) = tokens[user to write]
+        override fun clear(user: Long, write: Boolean) { tokens.remove(user to write) }
+        override fun clearIfMatching(user: Long, write: Boolean, token: String) {
+            if (get(user, write) == token) clear(user, write)
+        }
+    }
+
+    private val stubApi = object : GithubApi {
+        override suspend fun user(auth: String) = Response.success(GithubUser(USER, "team"))
+        override suspend fun repos(auth: String) = Response.success(emptyList<GithubRepo>())
+        override suspend fun issues(auth: String, owner: String, repo: String) = Response.success(emptyList<GithubIssue>())
+        override suspend fun repoPage(url: String, auth: String) = Response.success(emptyList<GithubRepo>())
+        override suspend fun issuePage(url: String, auth: String) = Response.success(emptyList<GithubIssue>())
+        override suspend fun createIssue(auth: String, owner: String, repo: String, body: NewIssue) =
+            Response.success(GithubIssue(1, 1, body.title, url = "https://github.com/team/test/issues/1", state = "open"))
+    }
+    private val stubDeviceApi = object : DeviceApi {
+        override suspend fun refresh(client: String, refresh: String, grant: String) = Response.success(DeviceToken())
+        override suspend fun code(client: String) = Response.success(DeviceChallenge())
+        override suspend fun token(client: String, device: String, grant: String) = Response.success(DeviceToken())
+    }
+
+    private inner class Device(val label: String, val db: TrackerDatabase, val vault: FakeVault) {
+        val store = TrackerStore(db, stubApi, vault, settings, CredentialRefresh(stubDeviceApi))
+        val sync = DeviceSyncService(db)
+        val dao get() = db.dao()
+        suspend fun categoryById(id: String): Category? = db.syncDao().categoryById(id)
+        suspend fun addCategory(name: String = "Timers", repoId: Long = REPO): Category =
+            store.createCategory(RepoKey(USER, repoId), name)
+        suspend fun addFeature(category: Category, title: String, notes: String = "",
+            linkedSimpleId: String? = null): Feature {
+            val feature = Feature(userId = USER, repoId = category.repoId, categoryId = category.id,
+                title = title, notes = notes, linkedSimpleId = linkedSimpleId)
+            store.save(feature, category.name)
+            return dao.feature(feature.id)!!
+        }
+        suspend fun addBug(title: String, notes: String = "", linkedItemId: String? = null,
+            issueId: Long? = null, issueNumber: Int? = null, repoId: Long = REPO): Bug {
+            val bug = Bug(userId = USER, repoId = repoId, title = title, notes = notes,
+                linkedItemId = linkedItemId, issueId = issueId, issueNumber = issueNumber,
+                issueUrl = issueNumber?.let { "https://github.com/team/test/issues/$it" })
+            store.saveBug(bug)
+            return dao.bug(bug.id)!!
+        }
+        suspend fun featureTitles(): Set<String> = dao.features(USER).first().map { it.title }.toSet()
+        suspend fun exportTo(other: Device): ImportSummary {
+            val pkg = sync.exportPackage(USER)
+            return other.sync.importPackage(pkg, USER)
+        }
+        suspend fun syncedFeature(title: String = "Timer presets"): Pair<Feature, Category> {
+            val category = addCategory()
+            val feature = addFeature(category, title, notes = "original")
+            return feature to category
+        }
+    }
+
+    @Before fun setup() {
+        WorkManagerTestInitHelper.initializeTestWorkManager(context, Configuration.Builder().build())
+        settings = Settings(context)
+        runBlocking { settings.automatic(false); settings.account(null) }
+        newDevice("a", "device-a", Credential("github_pat_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", AuthMethod.PAT))
+        newDevice("b", "device-b", Credential("ghu_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", AuthMethod.DEVICE, "Iv23fixture"))
+    }
+
+    @After fun teardown() {
+        devices.forEach { device ->
+            device.db.close()
+            context.deleteDatabase("sync-test-${device.label}.db")
+        }
+        devices.clear()
+    }
+
+    private fun repo(id: Long = REPO, owner: String = "team", name: String = "test") =
+        Repo(USER, id, owner, name, "desc", "private", "Kotlin", "https://github.com/team/test", 0, 0)
+
+    private fun newDevice(label: String, deviceId: String, credential: Credential): Device {
+        val name = "sync-test-$label.db"
+        context.deleteDatabase(name)
+        val db = Room.databaseBuilder(context, TrackerDatabase::class.java, name)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).build()
+        val device = Device(label, db, FakeVault(credential))
+        devices += device
+        runBlocking {
+            device.sync.setDeviceIdForTests(deviceId)
+            device.dao.saveUser(User(USER, "team", null))
+            device.dao.saveRepos(listOf(repo(), repo(REPO2, name = "second")))
+        }
+        return device
+    }
+
+    private fun device(label: String) = devices.first { it.label == label }
+
+    /** Full observable state of a device used to prove that preview changes nothing at all. */
+    private suspend fun Device.snapshot(): String {
+        val sdao = db.syncDao()
+        return listOf(
+            dao.categories(USER).first().toString(),
+            dao.features(USER).first().toString(),
+            dao.bugs(USER).first().toString(),
+            sdao.links(USER).toString(),
+            sdao.metas(USER).toString(),
+            sdao.tombstones(USER).toString(),
+            sdao.conflictList(USER).toString(),
+            sdao.imports(USER).toString(),
+            sdao.state().toString(),
+            sdao.device().toString()
+        ).joinToString("\n")
+    }
+    private val a get() = device("a")
+    private val b get() = device("b")
+
+    @Test fun exportImportRoundTripPreservesRecordsAndRelationships() = runBlocking {
+        val category = a.addCategory()
+        val simple = a.addFeature(category, "Simple link")
+        val feature = a.addFeature(category, "Linked feature", linkedSimpleId = simple.id)
+        val bug = a.addBug("Crash", linkedItemId = feature.id)
+        val summary = a.exportTo(b)
+        assertEquals(4, summary.additions)
+        assertEquals(simple.id, b.dao.feature(simple.id)?.id)
+        assertEquals(simple.id, b.dao.feature(feature.id)?.linkedSimpleId)
+        assertEquals(feature.id, b.dao.bug(bug.id)?.linkedItemId)
+        assertEquals(category.id, b.dao.feature(feature.id)?.categoryId)
+        assertEquals("Timers", b.categoryById(category.id)?.name)
+    }
+
+    @Test fun repeatedImportIsIdempotent() = runBlocking {
+        val (feature, _) = a.syncedFeature()
+        val pkg = a.sync.exportPackage(USER)
+        val first = b.sync.importPackage(pkg, USER)
+        assertFalse(first.duplicatePackage)
+        val before = b.dao.features(USER).first()
+        val second = b.sync.importPackage(pkg, USER)
+        assertTrue(second.duplicatePackage)
+        assertEquals(before, b.dao.features(USER).first())
+        b.exportTo(a)
+        assertEquals(listOf(feature.id), a.dao.features(USER).first().map { it.id })
+        assertTrue(a.sync.openConflicts(USER).isEmpty())
+    }
+
+    @Test fun independentlyCreatedFeaturesOnBothDevicesArePreserved() = runBlocking {
+        val categoryA = a.addCategory()
+        a.addFeature(categoryA, "From A")
+        val categoryB = b.addCategory()
+        b.addFeature(categoryB, "From B")
+        a.exportTo(b)
+        assertEquals(setOf("From A", "From B"), b.featureTitles())
+        assertEquals(1, b.dao.categories(USER).first().count { it.name == "Timers" })
+        b.exportTo(a)
+        assertEquals(setOf("From A", "From B"), a.featureTitles())
+    }
+
+    @Test fun oneSidedUpdatesPropagateInBothDirections() = runBlocking {
+        val (feature, category) = a.syncedFeature()
+        a.exportTo(b)
+        val edited = b.dao.feature(feature.id)!!
+        a.store.save(edited.copy(notes = "Edited on A"), category.name)
+        a.exportTo(b)
+        assertEquals("Edited on A", b.dao.feature(feature.id)?.notes)
+        val backOnB = b.dao.feature(feature.id)!!
+        b.store.save(backOnB.copy(notes = "Edited on B"), category.name)
+        b.exportTo(a)
+        assertEquals("Edited on B", a.dao.feature(feature.id)?.notes)
+    }
+
+    @Test fun concurrentEditsCreateConflictAndPreserveBothVersions() = runBlocking {
+        val (feature, category) = a.syncedFeature()
+        a.exportTo(b)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "A version"), category.name)
+        b.store.save(b.dao.feature(feature.id)!!.copy(notes = "B version"), category.name)
+        val summary = a.exportTo(b)
+        assertEquals(1, summary.conflictsCreated)
+        assertEquals("B version", b.dao.feature(feature.id)?.notes)
+        val conflict = b.sync.openConflicts(USER).single()
+        assertEquals(feature.id, conflict.recordId)
+        assertTrue(conflict.localPayloadJson!!.contains("B version"))
+        assertTrue(conflict.remotePayloadJson!!.contains("A version"))
+    }
+
+    @Test fun tombstoneDeletionPropagates() = runBlocking {
+        val (feature, _) = a.syncedFeature()
+        a.addBug("Unrelated bug")
+        a.exportTo(b)
+        a.store.delete(listOf(a.dao.feature(feature.id)!!))
+        val summary = a.exportTo(b)
+        assertEquals(1, summary.deletions)
+        assertNull(b.dao.feature(feature.id))
+        assertEquals(listOf("Unrelated bug"), b.dao.bugs(USER).first().map { it.title })
+        assertNotNull(b.db.syncDao().tombstone(SYNC_FEATURE, feature.id))
+    }
+
+    @Test fun deleteVersusEditCreatesConflictsInBothDirections() = runBlocking {
+        val (feature, category) = a.syncedFeature("First")
+        a.exportTo(b)
+        a.store.delete(listOf(a.dao.feature(feature.id)!!))
+        b.store.save(b.dao.feature(feature.id)!!.copy(notes = "B edit"), category.name)
+        a.exportTo(b)
+        assertEquals("B edit", b.dao.feature(feature.id)?.notes)
+        val deleteVsEdit = b.sync.openConflicts(USER).single()
+        assertTrue(deleteVsEdit.remoteDeleted)
+
+        val second = a.addFeature(category, "Second")
+        a.exportTo(b)
+        b.store.save(b.dao.feature(second.id)!!.copy(notes = "B second edit"), category.name)
+        b.exportTo(a)
+        assertEquals("B second edit", a.dao.feature(second.id)?.notes)
+
+        val third = a.addFeature(category, "Third")
+        a.exportTo(b)
+        a.store.delete(listOf(a.dao.feature(third.id)!!))
+        b.store.save(b.dao.feature(third.id)!!.copy(notes = "B third edit"), category.name)
+        b.exportTo(a)
+        assertNull(a.dao.feature(third.id))
+        val editVsDelete = a.sync.openConflicts(USER).single { it.recordId == third.id }
+        assertTrue(editVsDelete.localDeleted)
+        assertTrue(editVsDelete.remotePayloadJson!!.contains("B third edit"))
+    }
+
+    @Test fun categoryRenamePreservesDependents() = runBlocking {
+        val (feature, category) = a.syncedFeature()
+        a.exportTo(b)
+        a.store.rename(category, "Schedules")
+        a.exportTo(b)
+        val renamed = b.categoryById(category.id)!!
+        assertEquals("Schedules", renamed.name)
+        assertEquals(category.id, b.dao.feature(feature.id)?.categoryId)
+    }
+
+    @Test fun categoryMergePropagatesAndLocalDependentsBlockDeletion() = runBlocking {
+        val timers = a.addCategory("Timers")
+        val legacy = a.addCategory("Legacy")
+        val feature = a.addFeature(legacy, "Migrated feature")
+        a.exportTo(b)
+        a.store.merge(legacy, timers)
+        a.exportTo(b)
+        assertNull(b.categoryById(legacy.id))
+        assertEquals(timers.id, b.dao.feature(feature.id)?.categoryId)
+
+        // A local-only feature in a category the other device merged away blocks the deletion.
+        val onlyB = b.addFeature(b.categoryById(timers.id)!!, "Only on B")
+        assertEquals(timers.id, onlyB.categoryId)
+        val localCategory = a.addCategory("Local")
+        a.exportTo(b)
+        val bLocalCategory = b.dao.categories(USER).first().single { it.name == "Local" }
+        b.addFeature(bLocalCategory, "Stays in Local")
+        a.store.merge(localCategory, timers)
+        a.exportTo(b)
+        assertNotNull(b.categoryById(bLocalCategory.id))
+        assertTrue(b.sync.openConflicts(USER).any { it.recordId == bLocalCategory.id && it.remoteDeleted })
+    }
+
+    @Test fun sameGitHubIssueTrackedIndependentlyIsReconciled() = runBlocking {
+        a.addBug("Crash", notes = "A notes", issueId = 777, issueNumber = 9)
+        b.addBug("Crash", notes = "B notes", issueId = 777, issueNumber = 9)
+        val summary = a.exportTo(b)
+        assertEquals(1, b.dao.bugs(USER).first().count { it.issueId == 777L })
+        assertEquals("B notes", b.dao.bugs(USER).first().single().notes)
+        assertEquals(1, summary.conflictsCreated)
+    }
+
+    @Test fun identicalIndependentlyTrackedIssueIsSkippedWithoutConflict() = runBlocking {
+        val base = Bug(userId = USER, repoId = REPO, issueId = 888, issueNumber = 3,
+            issueUrl = "https://github.com/team/test/issues/3", title = "Same", notes = "Same notes",
+            createdAt = 1_000, updatedAt = 1_000)
+        a.dao.saveBug(base.copy(id = uuid()))
+        b.dao.saveBug(base.copy(id = uuid()))
+        val summary = a.exportTo(b)
+        assertEquals(0, summary.conflictsCreated)
+        assertEquals(1, b.dao.bugs(USER).first().count { it.issueId == 888L })
+    }
+
+    @Test fun accountMismatchIsRejectedEvenWhenRepositoryNamesMatch() = runBlocking {
+        a.addCategory()
+        val pkg = a.sync.exportPackage(USER)
+        b.dao.saveUser(User(11, "other", null))
+        b.dao.saveRepos(listOf(Repo(11, REPO, "team", "test", null, "private", null, "", 0, 0)))
+        val before = b.dao.categories(USER).first()
+        assertThrows(SyncRejectException::class.java) { runBlocking { b.sync.importPackage(pkg, 11) } }
+        assertThrows(SyncRejectException::class.java) { runBlocking { b.sync.preview(pkg, 11) } }
+        assertEquals(before, b.dao.categories(USER).first())
+        assertTrue(b.dao.features(11).first().isEmpty())
+    }
+
+    @Test fun repositoryIdentityUsesImmutableIdAcrossRenames() = runBlocking {
+        val (feature, _) = a.syncedFeature()
+        a.exportTo(b)
+        a.dao.saveRepos(listOf(repo(owner = "new-team", name = "renamed")))
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "after rename"), "Timers")
+        a.exportTo(b)
+        val repos = b.dao.repos(USER).first().filter { it.id == REPO }
+        assertEquals(1, repos.size)
+        assertEquals("renamed", repos.single().name)
+        assertEquals("new-team", repos.single().owner)
+        assertEquals("after rename", b.dao.feature(feature.id)?.notes)
+    }
+
+    @Test fun authenticationMethodsShareSyncIdentityAndSwitchingIsSafe() = runBlocking {
+        assertEquals(AuthMethod.PAT, a.store.method(USER))
+        assertEquals(AuthMethod.DEVICE, b.store.method(USER))
+        val (feature, category) = a.syncedFeature()
+        val pkg = a.sync.exportPackage(USER)
+        assertEquals(USER, pkg.gitHubUserId)
+        b.sync.importPackage(pkg, USER)
+        assertEquals("original", b.dao.feature(feature.id)?.notes)
+        val aCountBefore = a.dao.features(USER).first().size
+        // Re-sign-in with the other supported method on both devices; identity is the GitHub user ID.
+        a.vault.save(USER, false, Credential("ghu_switchedaaaaaaaaaaaaaaaaaaaaaaaaaaaa", AuthMethod.DEVICE, "Iv23fixture"))
+        b.vault.save(USER, false, Credential("github_pat_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", AuthMethod.PAT))
+        assertEquals(AuthMethod.DEVICE, a.store.method(USER))
+        assertEquals(AuthMethod.PAT, b.store.method(USER))
+        assertEquals(aCountBefore, a.dao.features(USER).first().size)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "after switch"), category.name)
+        a.exportTo(b)
+        assertEquals("after switch", b.dao.feature(feature.id)?.notes)
+        assertEquals(1, b.dao.features(USER).first().size)
+    }
+
+    @Test fun exportedPackageContainsNoCredentials() = runBlocking {
+        a.vault.save(USER, false, Credential("github_pat_SECRETACCESSTOKEN000000000000", AuthMethod.PAT, refresh = "ghr_SECRETREFRESH0000000000"))
+        a.vault.save(USER, true, Credential("ghu_SECRETWRITE000000000000000000"))
+        a.syncedFeature()
+        val exported = a.sync.createExport(USER)
+        listOf("SECRETACCESSTOKEN", "SECRETREFRESH", "SECRETWRITE", "github_pat_", "ghu_", "ghr_", "access_token", "refresh_token").forEach { secret ->
+            assertFalse("package leaked: $secret", exported.json.contains(secret))
+        }
+        assertFalse(exported.json.contains("Personal access token"))
+    }
+
+    @Test fun corruptFutureAndMalformedPackagesAreRejectedWithoutChanges() = runBlocking {
+        val (feature, _) = a.syncedFeature()
+        a.exportTo(b)
+        val snapshot = b.dao.features(USER).first()
+        assertThrows(SyncRejectException::class.java) { runBlocking { b.sync.importJson("{not json", USER) } }
+        val pkg = a.sync.exportPackage(USER)
+        assertThrows(SyncRejectException::class.java) {
+            runBlocking { b.sync.importJson(SyncPackageCodec.encode(pkg.copy(schemaVersion = 99)), USER) }
+        }
+        assertThrows(SyncRejectException::class.java) {
+            runBlocking { b.sync.importJson(SyncPackageCodec.encode(pkg.copy(records = pkg.records + pkg.records.first())), USER) }
+        }
+        val tampered = pkg.copy(records = pkg.records.map { it.copy(contentHash = "00") })
+        assertThrows(SyncRejectException::class.java) {
+            runBlocking { b.sync.importJson(SyncPackageCodec.encode(tampered), USER) }
+        }
+        assertEquals(snapshot, b.dao.features(USER).first())
+        assertEquals(feature.id, b.dao.features(USER).first().single().id)
+        assertNull(b.db.syncDao().importById(pkg.packageId))
+    }
+
+    @Test fun missingDependencyIsReportedAndNoBrokenRelationshipIsCreated() = runBlocking {
+        val category = CategoryPayload(uuid(), USER, REPO, "Timers", "Add:timers", ADD, 1, 1_000)
+        val feature = FeaturePayload(uuid(), USER, REPO, "Orphan", ADD, "missing-category", "", "Simple",
+            "Idea", "Medium", "", "", "", "", "", "", "", "", "", null, "Medium", "", "", false,
+            1, 1_000, 1_000, "Local only")
+        fun envelope(type: String, id: String, json: String) = SyncEnvelope(1, type, id, USER, REPO, 1, 0,
+            null, syncContentHash(json), 1_000, "device-x", payload = payloadJsonOf(type, json))
+        val pkg = SyncPackage(SYNC_FORMAT, uuid(), 1, 1_000, "device-x", USER,
+            listOf(SyncRepoRef(REPO, "team", "test")),
+            listOf(envelope(SYNC_CATEGORY, category.id, categoryPayloadJson(category)),
+                envelope(SYNC_FEATURE, feature.id, featurePayloadJson(feature))))
+        val plan = b.sync.preview(pkg, USER)
+        assertEquals(1, plan.problems.size)
+        assertEquals(SYNC_FEATURE, plan.problems.single().recordType)
+        b.sync.importPackage(pkg, USER)
+        assertNotNull(b.categoryById(category.id))
+        assertTrue(b.dao.features(USER).first().none { it.title == "Orphan" })
+    }
+
+    @Test fun transactionFailureRollsBackAllChanges() = runBlocking {
+        b.addBug("Existing", issueId = 555, issueNumber = 5)
+        val category = CategoryPayload(uuid(), USER, REPO, "NewCat", "Add:newcat", ADD, 1, 1_000)
+        val categoryJson = categoryPayloadJson(category)
+        fun planned(type: String, id: String, json: String) = PlannedRecord(
+            SyncEnvelope(1, type, id, USER, REPO, 1, 0, null, syncContentHash(json), 1_000, "device-x",
+                payload = payloadJsonOf(type, json)), id, json, syncContentHash(json))
+        val pkg = SyncPackage(SYNC_FORMAT, uuid(), 1, 1_000, "device-x", USER, listOf(SyncRepoRef(REPO, "team", "test")))
+        // The category applies first; the malformed feature then fails inside the same transaction.
+        val plan = MergePlan(pkg.packageId, "device-x", USER, 1, 1_000, pkg.repositories,
+            additions = listOf(planned(SYNC_CATEGORY, category.id, categoryJson), planned(SYNC_FEATURE, uuid(), "{}")))
+        assertThrows(Exception::class.java) { runBlocking { b.sync.applyPlan(pkg, plan, USER) } }
+        assertNull(b.categoryById(category.id))
+        assertNull(b.db.syncDao().importById(pkg.packageId))
+        assertEquals(1, b.dao.bugs(USER).first().size)
+    }
+
+    @Test fun tombstonesSurviveRepeatedExchanges() = runBlocking {
+        val (feature, _) = a.syncedFeature()
+        a.exportTo(b)
+        a.store.delete(listOf(a.dao.feature(feature.id)!!))
+        a.exportTo(b)
+        assertNotNull(b.db.syncDao().tombstone(SYNC_FEATURE, feature.id))
+        b.exportTo(a)
+        assertNotNull(a.db.syncDao().tombstone(SYNC_FEATURE, feature.id))
+        a.exportTo(b)
+        assertNotNull(b.db.syncDao().tombstone(SYNC_FEATURE, feature.id))
+        assertNull(a.dao.feature(feature.id))
+        assertNull(b.dao.feature(feature.id))
+    }
+
+    @Test fun conflictResolutionAppliesChoicePreservesLoserAndPropagates() = runBlocking {
+        val category = a.addCategory()
+        val first = a.addFeature(category, "First", notes = "original")
+        val second = a.addFeature(category, "Second", notes = "original")
+        a.exportTo(b)
+        a.store.save(a.dao.feature(first.id)!!.copy(notes = "A first"), category.name)
+        a.store.save(a.dao.feature(second.id)!!.copy(notes = "A second"), category.name)
+        b.store.save(b.dao.feature(first.id)!!.copy(notes = "B first"), category.name)
+        b.store.save(b.dao.feature(second.id)!!.copy(notes = "B second"), category.name)
+        val pkg = a.sync.exportPackage(USER)
+        b.sync.importPackage(pkg, USER)
+        val conflicts = b.sync.openConflicts(USER)
+        assertEquals(2, conflicts.size)
+        val firstConflict = conflicts.single { it.recordId == first.id }
+        val secondConflict = conflicts.single { it.recordId == second.id }
+        b.sync.resolveConflict(firstConflict.id, keepLocal = true)
+        assertEquals("B first", b.dao.feature(first.id)?.notes)
+        val resolvedFirst = b.db.syncDao().conflict(firstConflict.id)!!
+        assertEquals(SyncConflict.KEPT_LOCAL, resolvedFirst.resolution)
+        assertTrue(resolvedFirst.remotePayloadJson!!.contains("A first"))
+        b.sync.resolveConflict(secondConflict.id, keepLocal = false)
+        assertEquals("A second", b.dao.feature(second.id)?.notes)
+        val resolvedSecond = b.db.syncDao().conflict(secondConflict.id)!!
+        assertEquals(SyncConflict.ACCEPTED_REMOTE, resolvedSecond.resolution)
+        assertTrue(resolvedSecond.localPayloadJson!!.contains("B second"))
+        // Re-importing the same package is a no-op and recreates no conflicts.
+        val again = b.sync.importPackage(pkg, USER)
+        assertTrue(again.duplicatePackage)
+        assertTrue(b.sync.openConflicts(USER).isEmpty())
+        // Resolutions propagate back to A without new conflicts.
+        b.exportTo(a)
+        assertEquals("B first", a.dao.feature(first.id)?.notes)
+        assertEquals("A second", a.dao.feature(second.id)?.notes)
+        assertTrue(a.sync.openConflicts(USER).isEmpty())
+    }
+
+    @Test fun categoryReorderPropagates() = runBlocking {
+        val first = a.addCategory("Alpha")
+        val second = a.addCategory("Beta")
+        a.exportTo(b)
+        a.store.reorderCategories(listOf(first, second), second.id, -1)
+        a.exportTo(b)
+        assertEquals(listOf("Beta", "Alpha"), b.dao.categories(USER).first().filter { it.repoId == REPO }.map { it.name })
+    }
+
+    @Test fun previewReportsCountsAndDuplicatePackages() = runBlocking {
+        a.syncedFeature()
+        a.addBug("Preview bug")
+        val pkg = a.sync.exportPackage(USER)
+        val plan = b.sync.preview(pkg, USER)
+        assertFalse(plan.duplicatePackage)
+        assertEquals(3, plan.additions.size)
+        b.sync.importPackage(pkg, USER)
+        assertTrue(b.sync.preview(pkg, USER).duplicatePackage)
+    }
+
+    @Test fun sampleWorkspaceDataIsNeverExported() = runBlocking {
+        a.store.sample()
+        runBlocking { settings.account(null) }
+        assertTrue(a.dao.features(SAMPLE).first().isNotEmpty())
+        assertThrows(UserError::class.java) { runBlocking { a.sync.exportPackage(SAMPLE) } }
+        val pkg = a.sync.exportPackage(USER)
+        assertTrue(pkg.records.all { it.gitHubUserId == USER && it.gitHubRepositoryId > 0 })
+        assertTrue(pkg.repositories.all { it.repoId > 0 })
+    }
+
+    @Test fun versionTwoToFiveMigrationPreservesWorkspaceData() = runBlocking {
+        val name = "sync-migration.db"
+        context.deleteDatabase(name)
+        var db = Room.databaseBuilder(context, TrackerDatabase::class.java, name)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).build()
+        val category = Category(userId = USER, repoId = REPO, name = "Timers", nameKey = "Add:timers")
+        val feature = Feature(userId = USER, repoId = REPO, categoryId = category.id, title = "Keep me", notes = "sentinel")
+        val bug = Bug(userId = USER, repoId = REPO, title = "Keep bug", severity = "High")
+        db.dao().saveCategory(category)
+        db.dao().saveFeatures(listOf(feature))
+        db.dao().saveBug(bug)
+        val sqlite = db.openHelper.writableDatabase
+        listOf("sync_meta", "sync_tombstones", "sync_conflicts", "sync_imports", "sync_device", "sync_state")
+            .forEach { sqlite.execSQL("DROP TABLE IF EXISTS `$it`") }
+        sqlite.version = 2
+        db.close()
+        db = Room.databaseBuilder(context, TrackerDatabase::class.java, name)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).build()
+        assertEquals(feature, db.dao().feature(feature.id))
+        assertEquals(bug, db.dao().bug(bug.id))
+        assertEquals(category, db.syncDao().categoryById(category.id))
+        assertTrue(db.syncDao().metas(USER).isEmpty())
+        // v3->4 ancestry and v4->5 retained-lineage columns are usable after chained migration.
+        val hash = syncContentHash(categoryPayloadJson(category.toPayload()))
+        val olderHash = syncContentHash("older-category-payload")
+        db.syncDao().saveMeta(SyncRecordMeta(SYNC_CATEGORY, category.id, USER, REPO, 2, 1, hash, hash, 1_000, "device-a",
+            previousHash = olderHash, previousRevision = 1,
+            ancestorHashesJson = encodeAncestorHashes(listOf(olderHash))))
+        val migratedMeta = db.syncDao().meta(SYNC_CATEGORY, category.id)!!
+        assertEquals(olderHash, migratedMeta.previousHash)
+        assertEquals(listOf(olderHash), decodeAncestorHashes(migratedMeta.ancestorHashesJson))
+        db.close()
+        context.deleteDatabase(name)
+        Unit
+    }
+
+    @Test fun migrationFourToFiveAddsRetainedHistoryColumnsAndPreservesExistingRows() {
+        val name = "sync-v4-migration.db"
+        context.deleteDatabase(name)
+        val helper = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(context).name(name)
+                .callback(object : SupportSQLiteOpenHelper.Callback(4) {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        db.execSQL("CREATE TABLE sync_meta (recordType TEXT NOT NULL)")
+                        db.execSQL("CREATE TABLE sync_tombstones (recordType TEXT NOT NULL)")
+                        db.execSQL("CREATE TABLE sync_conflicts (recordType TEXT NOT NULL)")
+                        db.execSQL("INSERT INTO sync_meta VALUES ('feature')")
+                        db.execSQL("INSERT INTO sync_tombstones VALUES ('bug')")
+                        db.execSQL("INSERT INTO sync_conflicts VALUES ('category')")
+                    }
+                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                }).build()
+        )
+        val sqlite = helper.writableDatabase
+        MIGRATION_4_5.migrate(sqlite)
+        sqlite.query("SELECT recordType, ancestorHashesJson FROM sync_meta").use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals("feature", cursor.getString(0))
+            assertEquals("[]", cursor.getString(1))
+        }
+        sqlite.query("SELECT recordType, ancestorHashesJson FROM sync_tombstones").use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals("bug", cursor.getString(0))
+            assertEquals("[]", cursor.getString(1))
+        }
+        sqlite.query("SELECT recordType, remoteAncestorHashesJson FROM sync_conflicts").use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals("category", cursor.getString(0))
+            assertEquals("[]", cursor.getString(1))
+        }
+        helper.close()
+        context.deleteDatabase(name)
+    }
+
+    @Test fun undeliveredExportDoesNotMakeIndependentEditsOverwriteEachOther() = runBlocking {
+        val (feature, category) = a.syncedFeature()
+        a.exportTo(b)
+        // A edits and exports, but the package is never delivered to B. Export alone must not
+        // make A's edit look like a shared version: B's later independent edit has to conflict
+        // with it instead of silently overwriting it (in either direction).
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "A unsynchronized"), category.name)
+        val undelivered = a.sync.exportPackage(USER)
+        val envelope = undelivered.records.single { it.recordId == feature.id }
+        assertNull(envelope.baseHash)
+        b.store.save(b.dao.feature(feature.id)!!.copy(notes = "B independent"), category.name)
+        val summary = b.exportTo(a)
+        assertEquals(0, summary.updates)
+        assertEquals(1, summary.conflictsCreated)
+        assertEquals("A unsynchronized", a.dao.feature(feature.id)?.notes)
+        assertTrue(a.sync.openConflicts(USER).single().remotePayloadJson!!.contains("B independent"))
+
+        val second = a.addFeature(category, "Second")
+        a.exportTo(b)
+        b.store.save(b.dao.feature(second.id)!!.copy(notes = "B unsynchronized"), category.name)
+        b.sync.exportPackage(USER) // undelivered
+        a.store.save(a.dao.feature(second.id)!!.copy(notes = "A independent"), category.name)
+        val mirror = a.exportTo(b)
+        assertEquals(0, mirror.updates)
+        assertEquals(1, mirror.conflictsCreated)
+        assertEquals("B unsynchronized", b.dao.feature(second.id)?.notes)
+    }
+
+    @Test fun deletionAfterUnsynchronizedEditKeepsGenuineCommonBase() = runBlocking {
+        val (feature, category) = a.syncedFeature()
+        a.exportTo(b)
+        val syncedHash = syncContentHash(canonicalPayloadJson(SYNC_FEATURE, a.dao.feature(feature.id)!!))
+        // A edits without syncing, then deletes. The tombstone must not claim the unsynchronized
+        // edit as the common base: its base stays unset and its previous hash is the last
+        // synchronized version.
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "A unsynchronized edit"), category.name)
+        val editedHash = syncContentHash(canonicalPayloadJson(SYNC_FEATURE, a.dao.feature(feature.id)!!))
+        a.store.delete(listOf(a.dao.feature(feature.id)!!))
+        val pkg = a.sync.exportPackage(USER)
+        val tombstone = pkg.tombstones.single { it.recordId == feature.id }
+        assertEquals(editedHash, tombstone.contentHash)
+        assertFalse(editedHash == tombstone.baseHash)
+        assertEquals(syncedHash, tombstone.previousHash)
+        // B never edited the record, so the deletion applies cleanly.
+        val summary = b.sync.importPackage(pkg, USER)
+        assertEquals(1, summary.deletions)
+        assertNull(b.dao.feature(feature.id))
+
+        // Same shape, but B edited independently: delete-versus-edit must conflict, not delete.
+        val second = a.addFeature(category, "Second")
+        a.exportTo(b)
+        a.store.save(a.dao.feature(second.id)!!.copy(notes = "A edit"), category.name)
+        a.store.delete(listOf(a.dao.feature(second.id)!!))
+        b.store.save(b.dao.feature(second.id)!!.copy(notes = "B edit"), category.name)
+        val conflicted = a.exportTo(b)
+        assertEquals(0, conflicted.deletions)
+        assertEquals(1, conflicted.conflictsCreated)
+        assertEquals("B edit", b.dao.feature(second.id)?.notes)
+    }
+
+    @Test fun previewDoesNotMutateWorkspaceOrSyncMetadata() = runBlocking {
+        val (feature, _) = a.syncedFeature()
+        a.exportTo(b)
+        // A record with no sync metadata (inserted bypassing the recorder) previously triggered
+        // a metadata-repair write during preview. Preview must now be purely read-only.
+        val orphan = Feature(userId = USER, repoId = REPO, categoryId = feature.categoryId, title = "No meta yet")
+        b.dao.saveFeatures(listOf(orphan))
+        val pkg = a.sync.exportPackage(USER)
+        val before = b.snapshot()
+        b.sync.preview(pkg, USER)
+        assertEquals(before, b.snapshot())
+        // Failed previews must not mutate anything either.
+        assertThrows(SyncRejectException::class.java) { runBlocking { b.sync.previewJson("{not json", USER) } }
+        assertEquals(before, b.snapshot())
+        assertThrows(SyncRejectException::class.java) { runBlocking { b.sync.preview(pkg.copy(gitHubUserId = 11), USER) } }
+        assertEquals(before, b.snapshot())
+    }
+
+    @Test fun confirmationReplansAgainstCurrentStateInsteadOfTrustingStalePreview() = runBlocking {
+        val (feature, category) = a.syncedFeature()
+        a.exportTo(b)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "A update"), category.name)
+        val pkg = a.sync.exportPackage(USER)
+        val plan = b.sync.preview(pkg, USER)
+        assertEquals(1, plan.updates.size)
+        // B edits the same record after previewing but before confirming. Confirmation must
+        // re-plan against current state and surface a conflict, not apply the stale update.
+        b.store.save(b.dao.feature(feature.id)!!.copy(notes = "B intervening edit"), category.name)
+        val summary = b.sync.importPackage(pkg, USER)
+        assertEquals(0, summary.updates)
+        assertEquals(1, summary.conflictsCreated)
+        assertEquals("B intervening edit", b.dao.feature(feature.id)?.notes)
+    }
+
+    @Test fun boundedHistoryPrunesOldBaseButUnknownVersionsAndTombstonesStayConservative() = runBlocking {
+        val (feature, category) = a.syncedFeature()
+        val v0 = a.sync.exportPackage(USER)
+        val v0Hash = syncContentHash(canonicalPayloadJson(SYNC_FEATURE, feature))
+        b.sync.importPackage(v0, USER)
+        // A successful identical import establishes V0 as an actual common base on A.
+        a.sync.importPackage(b.sync.exportPackage(USER), USER)
+        assertEquals(v0Hash, a.db.syncDao().meta(SYNC_FEATURE, feature.id)?.baseHash)
+
+        var v1: SyncPackage? = null
+        repeat(SYNC_MAX_ANCESTORS_PER_RECORD + 1) { index ->
+            val current = a.dao.feature(feature.id)!!
+            a.store.save(current.copy(notes = "A version ${index + 1}"), category.name)
+            if (index == 0) v1 = a.sync.exportPackage(USER)
+        }
+        val v129 = a.sync.exportPackage(USER)
+        val v129Envelope = v129.records.single { it.recordId == feature.id }
+        assertEquals(SYNC_MAX_ANCESTORS_PER_RECORD, v129Envelope.ancestorHashes.size)
+        assertEquals(v0Hash, v129Envelope.baseHash)
+        assertTrue(v0Hash !in v129Envelope.ancestorHashes)
+        // exportPackage calls the real codec validation; reaching here proves the full package,
+        // including the pruned-but-valid base, passes the production validator.
+
+        // B changed independently from V0. A's full history cannot prove which side descends
+        // from the old base, so import must preserve B's data in a conflict, never overwrite it.
+        b.store.save(b.dao.feature(feature.id)!!.copy(notes = "B independent"), category.name)
+        val bResult = b.sync.importPackage(v129, USER)
+        assertEquals(0, bResult.updates)
+        assertEquals(1, bResult.conflictsCreated)
+        assertEquals("B independent", b.dao.feature(feature.id)?.notes)
+
+        // C imports V129, then the oldest retained ancestor V1: it is recognized and skipped.
+        val c = newDevice("c", "device-c", Credential("ghu_cccccccccccccccccccccccccccccccccccc", AuthMethod.DEVICE, "Iv23fixture"))
+        c.sync.importPackage(v129, USER)
+        val retainedResult = c.sync.importPackage(v1!!.copy(packageId = uuid()), USER)
+        assertEquals(0, retainedResult.updates)
+        assertEquals(0, retainedResult.conflictsCreated)
+        assertEquals("A version ${SYNC_MAX_ANCESTORS_PER_RECORD + 1}", c.dao.feature(feature.id)?.notes)
+
+        // V0 is now outside C's retained window. It is not guessed to be an ancestor: it raises
+        // a conflict and cannot replace V129 with the old payload.
+        val prunedResult = c.sync.importPackage(v0.copy(packageId = uuid()), USER)
+        assertEquals(0, prunedResult.updates)
+        assertEquals(0, prunedResult.additions)
+        assertEquals(1, prunedResult.conflictsCreated)
+        assertEquals("A version ${SYNC_MAX_ANCESTORS_PER_RECORD + 1}", c.dao.feature(feature.id)?.notes)
+
+        // Immediate predecessor is still enough to fast-forward after the pruning boundary.
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "A version 130"), category.name)
+        val v130 = a.sync.exportPackage(USER)
+        assertEquals(1, c.sync.importPackage(v130, USER).updates)
+        assertEquals("A version 130", c.dao.feature(feature.id)?.notes)
+
+        // The deletion carries the same bounded lineage and the old base remains separately
+        // present. An independent edit is not in that ancestry and therefore conflicts.
+        a.store.delete(listOf(a.dao.feature(feature.id)!!))
+        val deletion = a.sync.exportPackage(USER)
+        val tomb = deletion.tombstones.single { it.recordId == feature.id }
+        assertEquals(v0Hash, tomb.baseHash)
+        assertEquals(SYNC_MAX_ANCESTORS_PER_RECORD, tomb.ancestorHashes.size)
+        assertTrue(v0Hash !in tomb.ancestorHashes)
+        val d = newDevice("d", "device-d", Credential("ghu_dddddddddddddddddddddddddddddddddddd", AuthMethod.DEVICE, "Iv23fixture"))
+        d.sync.importPackage(v0, USER)
+        d.store.save(d.dao.feature(feature.id)!!.copy(notes = "D independent"), category.name)
+        val deleteConflict = d.sync.importPackage(deletion, USER)
+        assertEquals(0, deleteConflict.deletions)
+        assertEquals(1, deleteConflict.conflictsCreated)
+        assertEquals("D independent", d.dao.feature(feature.id)?.notes)
+    }
+
+    @Test fun delayedAncestorPackagesOlderThanImmediatePredecessorDoNotOverwriteOrConflict() = runBlocking {
+        val (feature, category) = a.syncedFeature()
+        val v0 = a.sync.exportPackage(USER)
+        b.sync.importPackage(v0, USER)
+
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "v1"), category.name)
+        val v1 = a.sync.exportPackage(USER) // delayed in transit
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "v2"), category.name)
+        val v2 = a.sync.exportPackage(USER)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "v3"), category.name)
+        val v3 = a.sync.exportPackage(USER)
+
+        val c = newDevice("c", "device-c", Credential("ghu_cccccccccccccccccccccccccccccccccccc", AuthMethod.DEVICE, "Iv23fixture"))
+        c.sync.importPackage(v2, USER)
+        val delayedV0AtV2 = c.sync.importPackage(v0.copy(packageId = uuid()), USER)
+        assertEquals(0, delayedV0AtV2.conflictsCreated)
+        assertEquals("v2", c.dao.feature(feature.id)?.notes)
+
+        b.sync.importPackage(v3, USER)
+        assertEquals("v3", b.dao.feature(feature.id)?.notes)
+        for (old in listOf(v0, v1)) {
+            val summary = b.sync.importPackage(old, USER)
+            assertEquals("delayed ancestor must not update", 0, summary.updates)
+            assertEquals("delayed ancestor must not create a false conflict", 0, summary.conflictsCreated)
+            assertEquals("v3", b.dao.feature(feature.id)?.notes)
+        }
+        // A fresh package with a new package ID exercises merge idempotence, not only package-ID
+        // duplicate detection.
+        val oldAgain = v0.copy(packageId = uuid())
+        val repeated = b.sync.importPackage(oldAgain, USER)
+        assertEquals(0, repeated.conflictsCreated)
+        assertEquals("v3", b.dao.feature(feature.id)?.notes)
+    }
+
+    @Test fun delayedTombstoneRecognizesOldAncestorsAndDoesNotResurrect() = runBlocking {
+        val (feature, category) = a.syncedFeature()
+        val v0 = a.sync.exportPackage(USER)
+        b.sync.importPackage(v0, USER)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "v1"), category.name)
+        val v1 = a.sync.exportPackage(USER)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "v2"), category.name)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "v3"), category.name)
+        a.store.delete(listOf(a.dao.feature(feature.id)!!))
+        val deleted = a.sync.exportPackage(USER)
+        assertEquals(1, b.sync.importPackage(deleted, USER).deletions)
+        assertNull(b.dao.feature(feature.id))
+        for (old in listOf(v0, v1)) {
+            val result = b.sync.importPackage(old.copy(packageId = uuid()), USER)
+            assertEquals(0, result.additions)
+            assertEquals(0, result.conflictsCreated)
+            assertNull("delayed ancestor must not resurrect a tombstoned record", b.dao.feature(feature.id))
+        }
+        // A separate device with an independent edit is not a known ancestor and must conflict.
+        val c = newDevice("c", "device-c", Credential("ghu_cccccccccccccccccccccccccccccccccccc", AuthMethod.DEVICE, "Iv23fixture"))
+        c.sync.importPackage(v0, USER)
+        c.store.save(c.dao.feature(feature.id)!!.copy(notes = "independent"), category.name)
+        val conflict = c.sync.importPackage(deleted, USER)
+        assertEquals(0, conflict.deletions)
+        assertEquals(1, conflict.conflictsCreated)
+        assertEquals("independent", c.dao.feature(feature.id)?.notes)
+    }
+
+    @Test fun delayedTombstoneDeletesAProvenLiveAncestorAfterNewerPackageArrives() = runBlocking {
+        val (feature, category) = a.syncedFeature()
+        val v0 = a.sync.exportPackage(USER)
+        b.sync.importPackage(v0, USER)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "v1"), category.name)
+        a.sync.exportPackage(USER)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "v2"), category.name)
+        val v2 = a.sync.exportPackage(USER)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "v3"), category.name)
+        a.store.delete(listOf(a.dao.feature(feature.id)!!))
+        val delayedDelete = a.sync.exportPackage(USER)
+
+        assertEquals(1, b.sync.importPackage(v2, USER).updates)
+        assertEquals("v2", b.dao.feature(feature.id)?.notes)
+        val deleted = b.sync.importPackage(delayedDelete, USER)
+        assertEquals(1, deleted.deletions)
+        assertEquals(0, deleted.conflictsCreated)
+        assertNull(b.dao.feature(feature.id))
+    }
+
+    @Test fun descendantsExchangeAcrossThreeDevicesAndLegacyPackagesRemainSafe() = runBlocking {
+        val (feature, category) = a.syncedFeature()
+        val v0 = a.sync.exportPackage(USER)
+        b.sync.importPackage(v0, USER)
+        val c = newDevice("c", "device-c", Credential("ghu_cccccccccccccccccccccccccccccccccccc", AuthMethod.DEVICE, "Iv23fixture"))
+        c.sync.importPackage(v0, USER)
+
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "A1"), category.name)
+        val a1 = a.sync.exportPackage(USER)
+        b.sync.importPackage(a1, USER)
+        b.store.save(b.dao.feature(feature.id)!!.copy(notes = "B2"), category.name)
+        val b2 = b.sync.exportPackage(USER)
+        assertEquals(1, a.sync.importPackage(b2, USER).updates)
+        assertEquals(1, c.sync.importPackage(b2, USER).updates)
+        assertEquals("B2", a.dao.feature(feature.id)?.notes)
+        assertEquals("B2", c.dao.feature(feature.id)?.notes)
+
+        // Convert a captured package to the supported schema-1 shape: it carries no retained
+        // ancestry list, while the existing v1 immediate predecessor/base fields keep their old
+        // semantics. The receiver's stored v0 lineage recognizes it as stale.
+        val legacyRecord = v0.records.single { it.recordId == feature.id }.copy(
+            schemaVersion = 1, ancestorHashes = emptyList())
+        val legacy = v0.copy(packageId = uuid(), schemaVersion = 1, records = listOf(legacyRecord))
+        val result = a.sync.importPackage(legacy, USER)
+        assertEquals(0, result.conflictsCreated)
+        assertEquals("B2", a.dao.feature(feature.id)?.notes)
+        assertEquals(0, a.sync.importPackage(b2.copy(packageId = uuid()), USER).conflictsCreated)
+        assertEquals("B2", a.dao.feature(feature.id)?.notes)
+    }
+
+    @Test fun delayedOlderPackageDoesNotOverwriteNewerVersion() = runBlocking {
+        val (feature, category) = a.syncedFeature()
+        a.exportTo(b)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "v1"), category.name)
+        val older = a.sync.exportPackage(USER) // delayed in transit
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "v2"), category.name)
+        val newer = a.sync.exportPackage(USER)
+        b.sync.importPackage(newer, USER)
+        assertEquals("v2", b.dao.feature(feature.id)?.notes)
+        val summary = b.sync.importPackage(older, USER)
+        assertEquals(0, summary.updates)
+        assertEquals(0, summary.conflictsCreated)
+        assertEquals("v2", b.dao.feature(feature.id)?.notes)
+    }
+
+    @Test fun derivedLinksAreRebuiltOnImportInBothDirections() = runBlocking {
+        val category = a.addCategory()
+        val simple = a.addFeature(category, "Simple")
+        val feature = a.addFeature(category, "Linked", linkedSimpleId = simple.id)
+        a.store.save(a.dao.feature(feature.id)!!.copy(githubUrl = "https://github.com/team/test/issues/7"), category.name)
+        a.addBug("Crash", linkedItemId = feature.id, issueId = 4242, issueNumber = 7)
+        a.exportTo(b)
+        suspend fun linkSet(device: Device): Set<Triple<String, String, String>> =
+            device.db.syncDao().links(USER).map { Triple(it.sourceId, it.target, it.relationship) }.toSet()
+        assertTrue(linkSet(b).isNotEmpty())
+        assertEquals(linkSet(a), linkSet(b))
+        // Reverse direction: B changes a link-bearing field and A derives the same rows.
+        b.store.save(b.dao.feature(simple.id)!!.copy(githubUrl = "https://github.com/team/test/issues/8"), category.name)
+        b.exportTo(a)
+        assertEquals(linkSet(a), linkSet(b))
+        assertTrue(linkSet(a).any { it.second == "https://github.com/team/test/issues/8" })
+    }
+
+    companion object {
+        const val USER = 10L
+        const val REPO = 42L
+        const val REPO2 = 43L
+    }
+}

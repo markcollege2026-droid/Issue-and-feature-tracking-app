@@ -133,6 +133,7 @@ fun LedgerApp(vm: LedgerViewModel) {
                 Button(onClick = { beginConnection() }, enabled = online) { Text("Connect GitHub App") }
                 TextButton(onClick = { settingsOpen = false; patSetup = true }, enabled = online) { Text("Connect using personal access token") }
             }
+            DeviceSyncSection(vm, user)
             TextButton(onClick = { settingsOpen = false; vm.signOut() }) { Text(if (user.id == SAMPLE) "Leave sample workspace" else if (authMethod == AuthMethod.PAT) "Remove token from this device" else "Sign out") }
             if (authMethod == AuthMethod.PAT) Text("Removing the token here does not revoke it on GitHub. To revoke it, visit GitHub token settings.", style = MaterialTheme.typography.bodySmall)
         }

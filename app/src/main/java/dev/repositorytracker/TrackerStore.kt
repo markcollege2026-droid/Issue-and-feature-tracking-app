@@ -13,6 +13,8 @@ import javax.inject.Singleton
 class TrackerStore @Inject internal constructor(private val db: TrackerDatabase, private val api: GithubApi,
     private val vault: GithubCredentials, private val settings: Settings, private val rotation: CredentialRefresh) {
     val dao get() = db.dao()
+    // Records every locally maintained mutation for device sync; sample data is ignored there.
+    internal val syncRecorder = SyncRecorder(db)
     private val remote = Mutex()
     // Order account changes with refresh and publication; a queued operation rechecks its account.
     internal suspend fun <T> accountTransition(block: suspend () -> T): T = remote.withLock { block() }
@@ -157,6 +159,7 @@ class TrackerStore @Inject internal constructor(private val db: TrackerDatabase,
             }
             // Persist the guard before sending the POST, including across cancellation or process death.
             dao.setPublishState(current.id, PUBLISH_UNCONFIRMED)
+            dao.bug(current.id)?.let { syncRecorder.touchBug(it) }
             val issue = try {
                 api.createIssue(bearer, destination.owner, destination.name, NewIssue(current.title, body)).checked().local(repo.key)
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -164,6 +167,7 @@ class TrackerStore @Inject internal constructor(private val db: TrackerDatabase,
             } catch (e: GitFailure) {
                 if (!publishWasRejected(e.status)) throw UserError(publishUnconfirmedMessage)
                 dao.setPublishState(current.id, "Local only")
+                dao.bug(current.id)?.let { syncRecorder.touchBug(it) }
                 throw e
             } catch (_: Exception) {
                 throw UserError(publishUnconfirmedMessage)
@@ -178,17 +182,27 @@ class TrackerStore @Inject internal constructor(private val db: TrackerDatabase,
         dao.attachIssue(bug.id, issue.id, issue.number, issue.url)
         dao.saveLinks(listOf(Link(userId = bug.userId, repoId = bug.repoId, sourceId = bug.id,
             target = issue.url, relationship = "GitHub issue")))
+        dao.bug(bug.id)?.let { syncRecorder.touchBug(it) }
     }
     suspend fun resetUnconfirmedPublish(bug: Bug) = remote.withLock {
         val current = dao.bug(bug.id)
-        if (current?.userId == bug.userId && current.repoId == bug.repoId && current.syncStatus == PUBLISH_UNCONFIRMED) dao.setPublishState(bug.id, "Local only")
+        if (current?.userId == bug.userId && current.repoId == bug.repoId && current.syncStatus == PUBLISH_UNCONFIRMED) {
+            dao.setPublishState(bug.id, "Local only")
+            dao.bug(bug.id)?.let { syncRecorder.touchBug(it) }
+        }
     }
-    suspend fun archiveBug(bug: Bug, archived: Boolean) = dao.archiveBug(bug.id, bug.userId, bug.repoId, archived, now())
+    suspend fun archiveBug(bug: Bug, archived: Boolean) = db.withTransaction {
+        dao.archiveBug(bug.id, bug.userId, bug.repoId, archived, now())
+        dao.bug(bug.id)?.let { syncRecorder.touchBug(it) }
+    }
     private suspend fun category(key: RepoKey, value: String, type: String = ADD): Category {
         val name = value.trim().take(80)
         val nameKey = "$type:${categoryKey(name)}"
         return dao.category(key.userId, key.repoId, nameKey) ?: Category(userId = key.userId, repoId = key.repoId,
-            name = name, nameKey = nameKey, type = type).also { dao.saveCategory(it) }
+            name = name, nameKey = nameKey, type = type).also {
+            dao.saveCategory(it)
+            syncRecorder.touchCategory(it)
+        }
     }
     suspend fun createCategory(key: RepoKey, name: String) = db.withTransaction {
         if (name.isBlank()) throw UserError("Enter a category name.")
@@ -200,7 +214,9 @@ class TrackerStore @Inject internal constructor(private val db: TrackerDatabase,
         if (clean.isEmpty()) throw UserError("Enter a category name.")
         val key = "$ADD:${categoryKey(clean)}"
         if (dao.category(value.userId, value.repoId, key)?.id?.let { it != value.id } == true) throw UserError("That name already exists. Merge the categories instead.")
-        dao.saveCategory(current.copy(name = clean, nameKey = key))
+        val renamed = current.copy(name = clean, nameKey = key)
+        dao.saveCategory(renamed)
+        syncRecorder.touchCategory(renamed)
     }
     suspend fun merge(value: Category, destination: Category?) = db.withTransaction {
         val current = dao.ownedCategory(value.id, value.userId, value.repoId) ?: throw UserError("This category no longer exists.")
@@ -209,14 +225,23 @@ class TrackerStore @Inject internal constructor(private val db: TrackerDatabase,
             else category(RepoKey(value.userId, value.repoId), "Uncategorized")
         if (target.id == value.id) throw UserError("Choose another category before deleting the default category.")
         require(target.userId == value.userId && target.repoId == value.repoId && target.type == value.type)
+        val moved = db.syncDao().featuresInCategory(current.id)
         dao.moveCategory(value.userId, value.repoId, value.id, target.id, now())
+        moved.forEach { syncRecorder.touchFeatureById(it.id) }
+        syncRecorder.tombstoneCategory(current)
         dao.deleteCategory(current)
     }
     suspend fun reorderCategories(categories: List<Category>, id: String, delta: Int) = db.withTransaction {
-        swap(categories, id, delta) { it.id }.forEachIndexed { i, c -> dao.orderCategory(c.id, c.userId, c.repoId, i.toLong()) }
+        swap(categories, id, delta) { it.id }.forEachIndexed { i, c ->
+            dao.orderCategory(c.id, c.userId, c.repoId, i.toLong())
+            syncRecorder.touchCategoryById(c.id)
+        }
     }
     suspend fun reorderFeatures(features: List<Feature>, id: String, delta: Int) = db.withTransaction {
-        swap(features, id, delta) { it.id }.forEachIndexed { i, f -> dao.orderFeature(f.id, f.userId, f.repoId, i.toLong()) }
+        swap(features, id, delta) { it.id }.forEachIndexed { i, f ->
+            dao.orderFeature(f.id, f.userId, f.repoId, i.toLong())
+            syncRecorder.touchFeatureById(f.id)
+        }
     }
     suspend fun save(item: Feature, categoryName: String) = db.withTransaction {
         val existing = dao.feature(item.id)
@@ -232,6 +257,7 @@ class TrackerStore @Inject internal constructor(private val db: TrackerDatabase,
                 sameOwner(it.userId, it.repoId, item.userId, item.repoId)
             } != true) throw UserError("The linked feature is not in this repository.")
         dao.saveFeatures(listOf(item))
+        syncRecorder.touchFeature(item)
         links(item.userId, item.repoId, item.id, listOfNotNull(
             item.githubUrl.takeIf(String::isNotBlank)?.let { it to "GitHub issue or pull request" },
             item.linkedSimpleId?.let { it to "Simple feature" }))
@@ -244,17 +270,23 @@ class TrackerStore @Inject internal constructor(private val db: TrackerDatabase,
             categoryId = category?.id ?: it.categoryId, archived = archived ?: it.archived, updatedAt = now()) }
         if (difficulty != null && changed.any { featureErrors(it, "Assigned").isNotEmpty() }) throw UserError("Add the required planning details in the editor before assigning Hard difficulty.")
         dao.saveFeatures(changed)
+        changed.forEach { syncRecorder.touchFeature(it) }
     }
     suspend fun delete(items: List<Feature>) = db.withTransaction {
         val current = items.mapNotNull { item -> dao.feature(item.id)?.takeIf { sameOwner(it.userId, it.repoId, item.userId, item.repoId) } }
         if (current.any { it.type == REMOVE && !it.archived }) throw UserError("Archive removal items before deleting them.")
+        val linkingFeatures = current.flatMap { db.syncDao().featuresLinkingTo(it.id) }.filter { linked -> current.none { it.id == linked.id } }
+        val linkingBugs = current.flatMap { db.syncDao().bugsLinkingTo(it.id) }
         current.forEach {
             dao.clearLinks(it.id)
             dao.clearTargetLinks(it.userId, it.repoId, it.id)
             dao.unlinkFeature(it.userId, it.repoId, it.id)
             dao.unlinkBug(it.userId, it.repoId, it.id)
+            syncRecorder.tombstoneFeature(it)
         }
         dao.deleteFeatures(current)
+        linkingFeatures.forEach { syncRecorder.touchFeatureById(it.id) }
+        linkingBugs.forEach { syncRecorder.touchBugById(it.id) }
     }
     suspend fun mark(issue: RemoteIssue) = db.withTransaction {
         if (dao.findBug(issue.userId, issue.repoId, issue.id) == null) saveBugInternal(Bug(userId = issue.userId, repoId = issue.repoId,
@@ -275,6 +307,7 @@ class TrackerStore @Inject internal constructor(private val db: TrackerDatabase,
                 sameOwner(it.userId, it.repoId, bug.userId, bug.repoId)
             } != true) throw UserError("The linked item is not in this repository.")
         dao.saveBug(bug)
+        syncRecorder.touchBug(bug)
         links(bug.userId, bug.repoId, bug.id, listOfNotNull(bug.issueUrl?.let { it to "GitHub issue" },
             bug.linkedItemId?.let { it to "Tracked item" }))
     }
