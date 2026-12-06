@@ -155,7 +155,7 @@ object SyncPackageCodec {
         if (bytes.size > SYNC_MAX_PACKAGE_BYTES) {
             throw SyncRejectException("This sync package is too large to import safely.")
         }
-        return decode(bytes.decodeToString(Charsets.UTF_8))
+        return decode(String(bytes, Charsets.UTF_8))
     }
 
     private fun rejectCredentialMaterial(text: String) {

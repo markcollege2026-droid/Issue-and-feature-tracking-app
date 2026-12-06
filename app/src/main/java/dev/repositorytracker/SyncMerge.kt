@@ -172,15 +172,15 @@ object SyncMergePlanner {
                 remote.payloadJson, remote.envelope.revision, remote.envelope.modifiedAt, remote.envelope.originDeviceId, false)
         }
 
-        fun addDeleteConflict(remote: PlannedTombstone, canonicalId: String, local: LocalRecordState) {
-            val key = syncConflictKey(remote.envelope.recordType, canonicalId, local.contentHash,
+        fun addDeleteConflict(remote: PlannedTombstone, canonicalId: String, localRecord: LocalRecordState) {
+            val key = syncConflictKey(remote.envelope.recordType, canonicalId, localRecord.contentHash,
                 remote.contentHash, false, true)
             if (key in local.existingConflictKeys || !plannedConflictKeys.add(key)) {
                 skipped += SkippedRecord(remote.envelope.recordType, canonicalId, remote.envelope, remote.contentHash, "duplicate-conflict")
                 return
             }
             conflicts += PlannedConflict(key, remote.envelope.recordType, canonicalId, remote.envelope.gitHubRepositoryId,
-                local.payloadJson, local.revision, local.modifiedAt, local.originDeviceId, false,
+                localRecord.payloadJson, localRecord.revision, localRecord.modifiedAt, localRecord.originDeviceId, false,
                 remote.payloadJson, remote.envelope.revision, remote.envelope.modifiedAt, remote.envelope.originDeviceId, true)
         }
 
