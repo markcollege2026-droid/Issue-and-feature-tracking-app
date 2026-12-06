@@ -222,8 +222,16 @@ val MIGRATION_3_4 = object : Migration(3, 4) {
 /** Version 4 to 5 retains bounded known content ancestry for records, deletions and conflicts. */
 val MIGRATION_4_5 = object : Migration(4, 5) {
     override fun migrate(db: SupportSQLiteDatabase) {
-        db.execSQL("ALTER TABLE `sync_meta` ADD COLUMN `ancestorHashesJson` TEXT NOT NULL DEFAULT '[]'")
-        db.execSQL("ALTER TABLE `sync_tombstones` ADD COLUMN `ancestorHashesJson` TEXT NOT NULL DEFAULT '[]'")
-        db.execSQL("ALTER TABLE `sync_conflicts` ADD COLUMN `remoteAncestorHashesJson` TEXT NOT NULL DEFAULT '[]'")
+        fun addIfMissing(table: String, column: String, definition: String) {
+            val exists = db.query("PRAGMA table_info(`$table`)").use { cursor ->
+                var found = false
+                while (cursor.moveToNext()) if (cursor.getString(1) == column) found = true
+                found
+            }
+            if (!exists) db.execSQL("ALTER TABLE `$table` ADD COLUMN `$column` $definition")
+        }
+        addIfMissing("sync_meta", "ancestorHashesJson", "TEXT NOT NULL DEFAULT '[]'")
+        addIfMissing("sync_tombstones", "ancestorHashesJson", "TEXT NOT NULL DEFAULT '[]'")
+        addIfMissing("sync_conflicts", "remoteAncestorHashesJson", "TEXT NOT NULL DEFAULT '[]'")
     }
 }
