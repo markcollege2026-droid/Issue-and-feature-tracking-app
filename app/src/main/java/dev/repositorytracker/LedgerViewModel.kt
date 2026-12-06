@@ -20,7 +20,8 @@ data class SyncState(val running: Boolean = false, val message: String? = null, 
 @OptIn(ExperimentalCoroutinesApi::class)
 @HiltViewModel
 class LedgerViewModel @Inject constructor(val store: TrackerStore, private val settings: Settings,
-    private val login: DeviceLogin, private val browser: BrowserLogin, private val authorization: GithubAuthorization, private val saved: SavedStateHandle) : ViewModel() {
+    private val login: DeviceLogin, private val browser: BrowserLogin, private val authorization: GithubAuthorization,
+    private val deviceSync: DeviceSyncService, private val saved: SavedStateHandle) : ViewModel() {
     private val dao = store.dao
     val preferences = settings.data.stateIn(viewModelScope, SharingStarted.Eagerly, Preferences())
     val ready = MutableStateFlow(false)
