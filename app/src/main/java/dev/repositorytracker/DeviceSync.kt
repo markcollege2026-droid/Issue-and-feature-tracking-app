@@ -90,7 +90,7 @@ class SyncRecorder(private val db: TrackerDatabase) {
             previousHash = meta?.contentHash, previousRevision = meta?.revision ?: 0,
             ancestorHashesJson = encodeAncestorHashes(retainAncestorHashes(
                 syncContentHash(json), listOfNotNull(meta?.contentHash), decodeAncestorHashes(meta?.ancestorHashesJson ?: "[]"),
-                listOfNotNull(meta?.baseHash, meta?.previousHash))))
+                listOfNotNull(meta?.baseHash, meta?.previousHash)))))
         if (syncDao.tombstone(type, id) != null) syncDao.deleteTombstone(type, id)
     }
 
