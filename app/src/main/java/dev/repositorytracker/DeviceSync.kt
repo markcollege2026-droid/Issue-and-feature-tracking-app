@@ -9,7 +9,6 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.parseToJsonElement
 import java.security.MessageDigest
 
 /** Portable manual-transfer wire format. Credential and auth-session types are intentionally absent. */
@@ -383,8 +382,8 @@ class DeviceSyncService(private val db: TrackerDatabase) {
         val updates = mutableListOf<SyncRecordEntity>()
         live.forEach { (key, current) ->
             val old = known[key]
-            if (old == null) updates += current.copy(revision = 1, modifiedAt = current.modifiedAt.coerceAtLeast(1), originDeviceId = device,
-                deleted = false, payload = current.payload?.toString(), baseRevision = 0, basePayload = null)
+            if (old == null) updates += current.entity().copy(revision = 1, modifiedAt = current.modifiedAt.coerceAtLeast(1), originDeviceId = device,
+                deleted = false, baseRevision = 0, basePayload = null)
             else if (old.deleted || old.payload != current.payload?.toString()) updates += old.copy(
                 revision = old.revision + 1, modifiedAt = at, originDeviceId = device, deleted = false,
                 payload = current.payload?.toString(), baseRevision = old.revision, basePayload = old.payload)
