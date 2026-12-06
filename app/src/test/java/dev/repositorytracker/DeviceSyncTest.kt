@@ -633,6 +633,33 @@ class DeviceSyncTest {
         assertEquals("B intervening edit", b.dao.feature(feature.id)?.notes)
     }
 
+    @Test fun delayedAncestorPackagesOlderThanImmediatePredecessorDoNotOverwriteOrConflict() = runBlocking {
+        val (feature, category) = a.syncedFeature()
+        val v0 = a.sync.exportPackage(USER)
+        b.sync.importPackage(v0, USER)
+
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "v1"), category.name)
+        val v1 = a.sync.exportPackage(USER) // delayed in transit
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "v2"), category.name)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "v3"), category.name)
+        val v3 = a.sync.exportPackage(USER)
+
+        b.sync.importPackage(v3, USER)
+        assertEquals("v3", b.dao.feature(feature.id)?.notes)
+        for (old in listOf(v0, v1)) {
+            val summary = b.sync.importPackage(old, USER)
+            assertEquals("delayed ancestor must not update", 0, summary.updates)
+            assertEquals("delayed ancestor must not create a false conflict", 0, summary.conflictsCreated)
+            assertEquals("v3", b.dao.feature(feature.id)?.notes)
+        }
+        // A fresh package with a new package ID exercises merge idempotence, not only package-ID
+        // duplicate detection.
+        val oldAgain = v0.copy(packageId = uuid())
+        val repeated = b.sync.importPackage(oldAgain, USER)
+        assertEquals(0, repeated.conflictsCreated)
+        assertEquals("v3", b.dao.feature(feature.id)?.notes)
+    }
+
     @Test fun delayedOlderPackageDoesNotOverwriteNewerVersion() = runBlocking {
         val (feature, category) = a.syncedFeature()
         a.exportTo(b)
