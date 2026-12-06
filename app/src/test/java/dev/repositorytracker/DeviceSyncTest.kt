@@ -3,6 +3,9 @@ package dev.repositorytracker
 import android.app.Application
 import android.content.Context
 import androidx.room.Room
+import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteOpenHelper
+import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
 import androidx.work.testing.WorkManagerTestInitHelper
@@ -541,6 +544,44 @@ class DeviceSyncTest {
         db.close()
         context.deleteDatabase(name)
         Unit
+    }
+
+    @Test fun migrationFourToFiveAddsRetainedHistoryColumnsAndPreservesExistingRows() {
+        val name = "sync-v4-migration.db"
+        context.deleteDatabase(name)
+        val helper = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(context).name(name)
+                .callback(object : SupportSQLiteOpenHelper.Callback(4) {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        db.execSQL("CREATE TABLE sync_meta (recordType TEXT NOT NULL)")
+                        db.execSQL("CREATE TABLE sync_tombstones (recordType TEXT NOT NULL)")
+                        db.execSQL("CREATE TABLE sync_conflicts (recordType TEXT NOT NULL)")
+                        db.execSQL("INSERT INTO sync_meta VALUES ('feature')")
+                        db.execSQL("INSERT INTO sync_tombstones VALUES ('bug')")
+                        db.execSQL("INSERT INTO sync_conflicts VALUES ('category')")
+                    }
+                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                }).build()
+        )
+        val sqlite = helper.writableDatabase
+        MIGRATION_4_5.migrate(sqlite)
+        sqlite.query("SELECT recordType, ancestorHashesJson FROM sync_meta").use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals("feature", cursor.getString(0))
+            assertEquals("[]", cursor.getString(1))
+        }
+        sqlite.query("SELECT recordType, ancestorHashesJson FROM sync_tombstones").use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals("bug", cursor.getString(0))
+            assertEquals("[]", cursor.getString(1))
+        }
+        sqlite.query("SELECT recordType, remoteAncestorHashesJson FROM sync_conflicts").use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals("category", cursor.getString(0))
+            assertEquals("[]", cursor.getString(1))
+        }
+        helper.close()
+        context.deleteDatabase(name)
     }
 
     @Test fun undeliveredExportDoesNotMakeIndependentEditsOverwriteEachOther() = runBlocking {
