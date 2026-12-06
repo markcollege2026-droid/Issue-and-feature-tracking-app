@@ -103,7 +103,7 @@ class WorkspacePersistenceTest {
         val peer = Room.databaseBuilder(context, TrackerDatabase::class.java, peerName)
             .addMigrations(MIGRATION_1_2, MIGRATION_2_3).build()
         try {
-            peer.dao().saveUser(User(repo.userId, "team"))
+            peer.dao().saveUser(User(repo.userId, "team", null))
             peer.dao().saveRepos(listOf(repo.copy(owner = "renamed-owner", name = "renamed-repository")))
             val category = store.createCategory(repo.key, "Shared")
             val feature = Feature(userId = repo.userId, repoId = repo.id, categoryId = category.id, title = "Shared feature", notes = "Base")
