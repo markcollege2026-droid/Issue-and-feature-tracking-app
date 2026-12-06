@@ -69,6 +69,7 @@ class DeviceSyncTest {
         val store = TrackerStore(db, stubApi, vault, settings, CredentialRefresh(stubDeviceApi))
         val sync = DeviceSyncService(db)
         val dao get() = db.dao()
+        suspend fun categoryById(id: String): Category? = db.syncDao().categoryById(id)
         suspend fun addCategory(name: String = "Timers", repoId: Long = REPO): Category =
             store.createCategory(RepoKey(USER, repoId), name)
         suspend fun addFeature(category: Category, title: String, notes: String = "",
@@ -147,7 +148,7 @@ class DeviceSyncTest {
         assertEquals(simple.id, b.dao.feature(feature.id)?.linkedSimpleId)
         assertEquals(feature.id, b.dao.bug(bug.id)?.linkedItemId)
         assertEquals(category.id, b.dao.feature(feature.id)?.categoryId)
-        assertEquals("Timers", b.dao.categoryById(category.id)?.name)
+        assertEquals("Timers", b.categoryById(category.id)?.name)
     }
 
     @Test fun repeatedImportIsIdempotent() = runBlocking {
@@ -247,7 +248,7 @@ class DeviceSyncTest {
         a.exportTo(b)
         a.store.rename(category, "Schedules")
         a.exportTo(b)
-        val renamed = b.dao.categoryById(category.id)!!
+        val renamed = b.categoryById(category.id)!!
         assertEquals("Schedules", renamed.name)
         assertEquals(category.id, b.dao.feature(feature.id)?.categoryId)
     }
@@ -259,11 +260,11 @@ class DeviceSyncTest {
         a.exportTo(b)
         a.store.merge(legacy, timers)
         a.exportTo(b)
-        assertNull(b.dao.categoryById(legacy.id))
+        assertNull(b.categoryById(legacy.id))
         assertEquals(timers.id, b.dao.feature(feature.id)?.categoryId)
 
         // A local-only feature in a category the other device merged away blocks the deletion.
-        val onlyB = b.addFeature(b.dao.categoryById(timers.id)!!, "Only on B")
+        val onlyB = b.addFeature(b.categoryById(timers.id)!!, "Only on B")
         assertEquals(timers.id, onlyB.categoryId)
         val localCategory = a.addCategory("Local")
         a.exportTo(b)
@@ -271,7 +272,7 @@ class DeviceSyncTest {
         b.addFeature(bLocalCategory, "Stays in Local")
         a.store.merge(localCategory, timers)
         a.exportTo(b)
-        assertNotNull(b.dao.categoryById(bLocalCategory.id))
+        assertNotNull(b.categoryById(bLocalCategory.id))
         assertTrue(b.sync.openConflicts(USER).any { it.recordId == bLocalCategory.id && it.remoteDeleted })
     }
 
@@ -388,7 +389,7 @@ class DeviceSyncTest {
         assertEquals(1, plan.problems.size)
         assertEquals(SYNC_FEATURE, plan.problems.single().recordType)
         b.sync.importPackage(pkg, USER)
-        assertNotNull(b.dao.categoryById(category.id))
+        assertNotNull(b.categoryById(category.id))
         assertTrue(b.dao.features(USER).first().none { it.title == "Orphan" })
     }
 
@@ -406,7 +407,7 @@ class DeviceSyncTest {
         val plan = MergePlan(pkg.packageId, "device-x", USER, 1, 1_000, pkg.repositories,
             additions = listOf(planned(SYNC_CATEGORY, category.id, categoryJson), planned(SYNC_BUG, bug.id, bugJson)))
         assertThrows(Exception::class.java) { runBlocking { b.sync.applyPlan(pkg, plan, USER) } }
-        assertNull(b.dao.categoryById(category.id))
+        assertNull(b.categoryById(category.id))
         assertNull(b.db.syncDao().importById(pkg.packageId))
         assertEquals(1, b.dao.bugs(USER).first().size)
     }
