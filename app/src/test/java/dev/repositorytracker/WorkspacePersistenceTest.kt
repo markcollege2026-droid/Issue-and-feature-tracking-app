@@ -103,6 +103,8 @@ class WorkspacePersistenceTest {
         val peer = Room.databaseBuilder(context, TrackerDatabase::class.java, peerName)
             .addMigrations(MIGRATION_1_2, MIGRATION_2_3).build()
         try {
+            db.dao().saveUser(User(repo.userId, "team", null))
+            db.dao().saveRepos(listOf(repo))
             peer.dao().saveUser(User(repo.userId, "team", null))
             peer.dao().saveRepos(listOf(repo.copy(owner = "renamed-owner", name = "renamed-repository")))
             val category = store.createCategory(repo.key, "Shared")
@@ -132,6 +134,8 @@ class WorkspacePersistenceTest {
     }
 
     @Test fun syncRejectsAccountMismatchAndCorruptionWithoutWorkspaceChanges() = runBlocking {
+        db.dao().saveUser(User(repo.userId, "team", null))
+        db.dao().saveRepos(listOf(repo))
         val category = store.createCategory(repo.key, "Protected")
         val feature = Feature(userId = repo.userId, repoId = repo.id, categoryId = category.id, title = "Keep unchanged")
         store.save(feature, category.name)
