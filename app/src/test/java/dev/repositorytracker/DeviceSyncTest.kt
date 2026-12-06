@@ -397,15 +397,13 @@ class DeviceSyncTest {
         b.addBug("Existing", issueId = 555, issueNumber = 5)
         val category = CategoryPayload(uuid(), USER, REPO, "NewCat", "Add:newcat", ADD, 1, 1_000)
         val categoryJson = categoryPayloadJson(category)
-        val bug = BugPayload(uuid(), USER, REPO, 555, 5, null, "Duplicate issue", "", "Medium", "Open",
-            "", "", null, false, 1_000, 1_000, "Local only")
-        val bugJson = bugPayloadJson(bug)
         fun planned(type: String, id: String, json: String) = PlannedRecord(
             SyncEnvelope(1, type, id, USER, REPO, 1, 0, null, syncContentHash(json), 1_000, "device-x",
                 payload = payloadJsonOf(type, json)), id, json, syncContentHash(json))
         val pkg = SyncPackage(SYNC_FORMAT, uuid(), 1, 1_000, "device-x", USER, listOf(SyncRepoRef(REPO, "team", "test")))
+        // The category applies first; the malformed feature then fails inside the same transaction.
         val plan = MergePlan(pkg.packageId, "device-x", USER, 1, 1_000, pkg.repositories,
-            additions = listOf(planned(SYNC_CATEGORY, category.id, categoryJson), planned(SYNC_BUG, bug.id, bugJson)))
+            additions = listOf(planned(SYNC_CATEGORY, category.id, categoryJson), planned(SYNC_FEATURE, uuid(), "{}")))
         assertThrows(Exception::class.java) { runBlocking { b.sync.applyPlan(pkg, plan, USER) } }
         assertNull(b.categoryById(category.id))
         assertNull(b.db.syncDao().importById(pkg.packageId))
