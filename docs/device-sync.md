@@ -116,11 +116,10 @@ UTF-8 JSON, currently limited to 16 MB and 100,000 envelopes:
   payload hashes known to precede this version. It is ordered nearest-first when exported; hashes
   are content identities, not sender-authenticated claims. `baseHash` remains a separate field and
   may fall outside (and therefore be absent from) a full 128-hash history window. Its absence from
-  `ancestorHashes` is not treated as proof of ancestry: only exact base/predecessor matches or
-  retained lineage establish a relationship; otherwise the planner uses its conservative conflict
-  rules. Schema-1 packages remain accepted with
-  their old base/immediate-predecessor semantics and are never silently treated as having a
-  complete history.
+  `ancestorHashes` is not proof of ancestry: only exact base/predecessor matches or retained lineage
+  establish a relationship; otherwise the planner uses its conservative conflict rules. Schema-1
+  packages remain accepted with their old base/immediate-predecessor semantics and are never silently
+  treated as having a complete history.
 - `contentHash` is SHA-256 of the canonical payload JSON and is verified on import. It is a
   corruption checksum, not a sender signature (see Limitations).
 - `payload` is typed by `recordType` (`category`, `feature`, `bug`) and contains only

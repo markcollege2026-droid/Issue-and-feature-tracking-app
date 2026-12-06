@@ -304,9 +304,9 @@ object SyncPackageCodec {
             envelope.previousHash != envelope.contentHash && envelope.previousHash !in envelope.ancestorHashes) {
             throw SyncRejectException("This sync package omits its immediate predecessor from record history.")
         }
-        // The common base is also carried separately and may be older than the bounded history.
-        // When the ancestry list is not full, omitting it is inconsistent; at the retention limit
-        // it may have been pruned and must remain valid but unknown to descendant checks.
+        // The separately recorded common base can predate a full retained history window.
+        // At capacity, its absence is unknown rather than malformed; immediate-predecessor
+        // membership above remains mandatory.
         if (pkg.schemaVersion >= 2 && envelope.baseHash != null &&
             envelope.baseHash != envelope.contentHash && envelope.baseHash !in envelope.ancestorHashes &&
             envelope.ancestorHashes.size < SYNC_MAX_ANCESTORS_PER_RECORD) {
