@@ -86,17 +86,33 @@ class SyncRecorder(private val db: TrackerDatabase) {
         syncDao.saveMeta(SyncRecordMeta(type, id, userId, repoId,
             revision = (meta?.revision ?: 0) + 1, baseRevision = meta?.baseRevision ?: 0,
             baseHash = meta?.baseHash, contentHash = syncContentHash(json),
-            modifiedAt = modifiedAt, originDeviceId = deviceId()))
+            modifiedAt = modifiedAt, originDeviceId = deviceId(),
+            previousHash = meta?.contentHash, previousRevision = meta?.revision ?: 0))
         if (syncDao.tombstone(type, id) != null) syncDao.deleteTombstone(type, id)
     }
 
     private suspend fun tombstone(type: String, id: String, userId: Long, repoId: Long, json: String) {
         val meta = syncDao.meta(type, id)
-        val base = meta?.revision ?: 1
         val hash = syncContentHash(json)
+        // The tombstone's base is the last genuinely common version (meta.base*), never the
+        // version being deleted: a deleter-side edit that was never synchronized must not make
+        // the deletion look based on a version the other device has seen. previousHash is the
+        // known ancestor preceding the deleted version on this device.
+        val previousHash = when {
+            meta == null -> null
+            meta.contentHash == hash -> meta.previousHash
+            else -> meta.contentHash
+        }
+        val previousRevision = when {
+            meta == null -> 0L
+            meta.contentHash == hash -> meta.previousRevision
+            else -> meta.revision
+        }
         syncDao.saveTombstone(SyncTombstone(type, id, userId, repoId,
-            revision = base + 1, baseRevision = base, baseHash = hash,
-            modifiedAt = now(), originDeviceId = deviceId(), payloadJson = json))
+            revision = (meta?.revision ?: 0) + 1, baseRevision = meta?.baseRevision ?: 0,
+            baseHash = meta?.baseHash,
+            modifiedAt = now(), originDeviceId = deviceId(), payloadJson = json,
+            previousHash = previousHash, previousRevision = previousRevision))
         syncDao.deleteMeta(type, id)
     }
 
@@ -133,8 +149,11 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
     /**
      * Builds a package containing every eligible record and tombstone for [userId]. Metadata is
      * repaired first (records predating sync, or changed by a path that missed recording, receive
-     * a fresh revision), envelopes carry the pre-export base, and bases then advance to the
-     * exported versions inside the same transaction.
+     * a fresh revision), then envelopes carry each record's current revision, its genuine common
+     * base and its immediate predecessor. Export deliberately does NOT advance any base: creating
+     * a package proves nothing about whether another device receives it, and advancing the base
+     * would make a later independent edit on the other device look one-sided. Bases advance only
+     * when a version is successfully imported here or a conflict is resolved.
      */
     suspend fun exportPackage(userId: Long, createdAt: Long = now()): SyncPackage {
         if (userId <= 0) throw UserError("Connect a GitHub account before exporting a sync package. The sample workspace stays on this device.")
@@ -149,7 +168,8 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
                 val meta = metas.getValue(type to id)
                 return SyncEnvelope(SYNC_SCHEMA_VERSION, type, id, userId, repoId, meta.revision,
                     meta.baseRevision, meta.baseHash, meta.contentHash, meta.modifiedAt,
-                    meta.originDeviceId, deleted = false, payload = payloadJsonOf(type, json))
+                    meta.originDeviceId, deleted = false, payload = payloadJsonOf(type, json),
+                    previousHash = meta.previousHash, previousRevision = meta.previousRevision)
             }
             val records = mutableListOf<SyncEnvelope>()
             categories.forEach { records += envelope(SYNC_CATEGORY, it.id, it.repoId, canonicalPayloadJson(SYNC_CATEGORY, it)) }
@@ -158,7 +178,8 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
             val tombstones = syncDao.tombstones(userId).filter { it.repoId > 0 }.map { tomb ->
                 SyncEnvelope(SYNC_SCHEMA_VERSION, tomb.recordType, tomb.recordId, userId, tomb.repoId,
                     tomb.revision, tomb.baseRevision, tomb.baseHash, syncContentHash(tomb.payloadJson),
-                    tomb.modifiedAt, tomb.originDeviceId, deleted = true, payload = payloadJsonOf(tomb.recordType, tomb.payloadJson))
+                    tomb.modifiedAt, tomb.originDeviceId, deleted = true, payload = payloadJsonOf(tomb.recordType, tomb.payloadJson),
+                    previousHash = tomb.previousHash, previousRevision = tomb.previousRevision)
             }
             val reposById = dao.repos(userId).first().filter { it.id > 0 }.associateBy { it.id }
             val referencedRepoIds = (records.map { it.gitHubRepositoryId } + tombstones.map { it.gitHubRepositoryId }).toSet()
@@ -171,27 +192,27 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
                 records.sortedWith(compareBy({ it.recordType }, { it.recordId })),
                 tombstones.sortedWith(compareBy({ it.recordType }, { it.recordId })))
             SyncPackageCodec.validate(pkg)
-            for (meta in metas.values) {
-                if (meta.baseRevision != meta.revision || meta.baseHash != meta.contentHash) {
-                    syncDao.saveMeta(meta.copy(baseRevision = meta.revision, baseHash = meta.contentHash))
-                }
-            }
             val state = syncDao.state() ?: SyncStateRow()
             syncDao.saveState(state.copy(lastExportAt = createdAt, lastExportPackageId = pkg.packageId))
             pkg
         }
     }
 
-    /** Validates [pkg] against the target account and computes a preview without applying it. */
+    /**
+     * Validates [pkg] against the target account and computes a preview without applying it.
+     * Preview is strictly read-only: it writes nothing — no metadata repair, no tombstones, no
+     * conflicts, no import history, not even a device row. Missing or stale metadata is
+     * synthesized in memory by [loadLocalStateLocked] with exactly the rules the import-time
+     * repair uses, so the preview matches what confirmation will compute. Confirmation always
+     * re-validates and re-plans inside the import transaction, so a stale preview can never
+     * authorize an unsafe import.
+     */
     suspend fun preview(pkg: SyncPackage, targetUserId: Long): MergePlan {
         SyncPackageCodec.validate(pkg)
         if (pkg.gitHubUserId != targetUserId) {
             throw SyncRejectException("This package belongs to a different GitHub account and cannot be imported into this workspace.")
         }
-        val local = db.withTransaction {
-            repairMetasLocked(targetUserId, now())
-            loadLocalStateLocked(targetUserId)
-        }
+        val local = loadLocalStateLocked(targetUserId)
         return SyncMergePlanner.plan(pkg, local)
     }
 
@@ -283,10 +304,18 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
             } else if (conflict.remoteDeleted) {
                 deleteRecordLocked(type, id, conflict.userId, conflict.repoId, at, moveCategoryDependents = true)
                 val meta = syncDao.meta(type, id)
+                // Preserve the remote tombstone's genuine common ancestor (falling back to the
+                // deleted version for conflicts recorded before ancestry was stored), so the
+                // deletion propagates with the correct base instead of claiming the deleted
+                // version itself was common.
+                val hasRemoteBase = conflict.remoteBaseHash != null
                 syncDao.saveTombstone(SyncTombstone(type, id, conflict.userId, conflict.repoId,
                     revision = maxOf(meta?.revision ?: 0, conflict.remoteRevision) + 1,
-                    baseRevision = conflict.remoteRevision, baseHash = remoteHash, modifiedAt = at,
-                    originDeviceId = deviceId, payloadJson = conflict.remotePayloadJson.orEmpty()))
+                    baseRevision = if (hasRemoteBase) conflict.remoteBaseRevision else conflict.remoteRevision,
+                    baseHash = if (hasRemoteBase) conflict.remoteBaseHash else remoteHash, modifiedAt = at,
+                    originDeviceId = deviceId, payloadJson = conflict.remotePayloadJson.orEmpty(),
+                    previousHash = conflict.remotePreviousHash,
+                    previousRevision = conflict.remotePreviousRevision))
                 syncDao.deleteMeta(type, id)
             } else {
                 val payloadJson = conflict.remotePayloadJson ?: throw UserError("This conflict has no imported version to accept.")
@@ -294,8 +323,11 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
                 val newRevision = maxOf(meta?.revision ?: 0, conflict.remoteRevision) + 1
                 upsertPayloadLocked(type, payloadJson)
                 syncDao.deleteTombstone(type, id)
-                syncDao.saveMeta(SyncRecordMeta(type, id, conflict.userId, conflict.repoId, newRevision,
-                    newRevision, remoteHash, remoteHash.orEmpty(), at, deviceId))
+                syncDao.saveMeta(SyncRecordMeta(type, id, conflict.userId, conflict.repoId,
+                    revision = newRevision, baseRevision = conflict.remoteRevision,
+                    baseHash = remoteHash, contentHash = remoteHash.orEmpty(), modifiedAt = at,
+                    originDeviceId = deviceId, previousHash = conflict.remotePreviousHash,
+                    previousRevision = conflict.remotePreviousRevision))
             }
             syncDao.saveConflictResolved(conflict.copy(status = SyncConflict.RESOLVED,
                 resolution = if (keepLocal) SyncConflict.KEPT_LOCAL else SyncConflict.ACCEPTED_REMOTE, resolvedAt = at))
@@ -313,7 +345,8 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
                 meta.contentHash != hash || meta.userId != userId || meta.repoId != repoId ->
                     syncDao.saveMeta(meta.copy(userId = userId, repoId = repoId,
                         revision = meta.revision + 1, contentHash = hash, modifiedAt = modifiedAt,
-                        originDeviceId = deviceId))
+                        originDeviceId = deviceId,
+                        previousHash = meta.contentHash, previousRevision = meta.revision))
             }
         }
         dao.categories(userId).first().forEach { repair(SYNC_CATEGORY, it.id, it.repoId, canonicalPayloadJson(SYNC_CATEGORY, it), it.createdAt) }
@@ -325,9 +358,22 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
         val metas = syncDao.metas(userId).associateBy { it.recordType to it.recordId }
         fun state(type: String, id: String, repoId: Long, json: String): LocalRecordState {
             val meta = metas[type to id]
-            return LocalRecordState(type, id, userId, repoId, json, syncContentHash(json),
-                meta?.revision ?: 1, meta?.baseRevision ?: 0, meta?.baseHash,
-                meta?.modifiedAt ?: 0, meta?.originDeviceId ?: "")
+            val hash = syncContentHash(json)
+            // Mirror repairMetasLocked in memory only: a missing meta starts at revision 1, and a
+            // meta whose recorded hash no longer matches the live row counts as one new local
+            // revision on top of the recorded predecessor. Preview relies on this without writing.
+            if (meta == null) {
+                return LocalRecordState(type, id, userId, repoId, json, hash,
+                    revision = 1, baseRevision = 0, baseHash = null,
+                    modifiedAt = 0, originDeviceId = "")
+            }
+            val stale = meta.contentHash != hash || meta.userId != userId || meta.repoId != repoId
+            return LocalRecordState(type, id, userId, repoId, json, hash,
+                revision = if (stale) meta.revision + 1 else meta.revision,
+                baseRevision = meta.baseRevision, baseHash = meta.baseHash,
+                modifiedAt = meta.modifiedAt, originDeviceId = meta.originDeviceId,
+                previousHash = if (stale) meta.contentHash else meta.previousHash,
+                previousRevision = if (stale) meta.revision else meta.previousRevision)
         }
         val records = mutableMapOf<Pair<String, String>, LocalRecordState>()
         dao.categories(userId).first().forEach { records[SYNC_CATEGORY to it.id] = state(SYNC_CATEGORY, it.id, it.repoId, canonicalPayloadJson(SYNC_CATEGORY, it)) }
@@ -336,7 +382,8 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
         val tombstones = syncDao.tombstones(userId).associate { tomb ->
             (tomb.recordType to tomb.recordId) to LocalTombstoneState(tomb.recordType, tomb.recordId,
                 userId, tomb.repoId, tomb.payloadJson, syncContentHash(tomb.payloadJson), tomb.revision,
-                tomb.baseRevision, tomb.baseHash, tomb.modifiedAt, tomb.originDeviceId)
+                tomb.baseRevision, tomb.baseHash, tomb.modifiedAt, tomb.originDeviceId,
+                previousHash = tomb.previousHash)
         }
         return LocalSyncState(userId, records, tombstones,
             syncDao.conflictList(userId).map { it.conflictKey }.toSet(),
@@ -368,7 +415,9 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
             syncDao.saveMeta(SyncRecordMeta(item.envelope.recordType, item.canonicalId,
                 item.envelope.gitHubUserId, item.envelope.gitHubRepositoryId, item.envelope.revision,
                 item.envelope.revision, item.contentHash, item.contentHash,
-                item.envelope.modifiedAt, item.envelope.originDeviceId))
+                item.envelope.modifiedAt, item.envelope.originDeviceId,
+                previousHash = item.envelope.previousHash,
+                previousRevision = item.envelope.previousRevision))
             syncDao.deleteTombstone(item.envelope.recordType, item.canonicalId)
         }
         val tombstones = (plan.deletions + plan.tombstoneStores)
@@ -383,7 +432,10 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
                 localDeleted = conflict.localDeleted, remotePayloadJson = conflict.remotePayloadJson,
                 remoteRevision = conflict.remoteRevision, remoteModifiedAt = conflict.remoteModifiedAt,
                 remoteOriginDeviceId = conflict.remoteOriginDeviceId, remoteDeleted = conflict.remoteDeleted,
-                status = SyncConflict.OPEN, resolution = null, createdAt = at, resolvedAt = null))
+                status = SyncConflict.OPEN, resolution = null, createdAt = at, resolvedAt = null,
+                remoteBaseRevision = conflict.remoteBaseRevision, remoteBaseHash = conflict.remoteBaseHash,
+                remotePreviousHash = conflict.remotePreviousHash,
+                remotePreviousRevision = conflict.remotePreviousRevision))
         }
         for (skip in plan.skipped.filter { it.reason == "identical" }) {
             val envelope = skip.envelope ?: continue
@@ -417,7 +469,9 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
         if (existing == null || planned.envelope.revision > existing.revision) {
             syncDao.saveTombstone(SyncTombstone(type, id, userId, repoId, planned.envelope.revision,
                 planned.envelope.baseRevision, planned.envelope.baseHash, planned.envelope.modifiedAt,
-                planned.envelope.originDeviceId, planned.payloadJson))
+                planned.envelope.originDeviceId, planned.payloadJson,
+                previousHash = planned.envelope.previousHash,
+                previousRevision = planned.envelope.previousRevision))
         }
         syncDao.deleteMeta(type, id)
     }

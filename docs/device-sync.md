@@ -106,8 +106,13 @@ UTF-8 JSON, currently limited to 16 MB and 100,000 envelopes:
 ```
 
 - `revision` increases on every local change to that record on its origin device lineage;
-  `baseRevision`/`baseHash` identify the last version known to be common with another device.
-- `contentHash` is SHA-256 of the canonical payload JSON and is verified on import.
+  `baseRevision`/`baseHash` identify the last version known to be common with another device
+  (advanced only by successful import or conflict resolution — never by export).
+- `previousHash`/`previousRevision` identify the immediate predecessor version on the origin
+  device, letting receivers recognize descendants and stale ancestors even when bases differ.
+  Older schema-1 packages without these fields still import (null/0 ancestry).
+- `contentHash` is SHA-256 of the canonical payload JSON and is verified on import. It is a
+  corruption checksum, not a sender signature (see Limitations).
 - `payload` is typed by `recordType` (`category`, `feature`, `bug`) and contains only
   user-maintained fields.
 - Future format changes bump `schemaVersion`; packages from a newer version are rejected with an
@@ -122,6 +127,7 @@ content hashes and recorded bases (never timestamps alone):
 |---|---|
 | Record unknown locally | Added with its original ID and relationships |
 | Identical content | Skipped (idempotent) |
+| One side's current version is the other side's recorded predecessor | That side is a descendant: fast-forward applied (covers delayed/out-of-order packages whose bases differ) |
 | Only one side changed since the common version | That change is applied |
 | Both sides changed since the common version | Conflict; both versions preserved, nothing overwritten |
 | One side deleted, the other edited | Delete-versus-edit conflict; the edited data is preserved |
@@ -144,6 +150,24 @@ Rules and safeguards:
   in **Workspace settings → Device sync** with **Keep this device's** or **Use imported**. The
   losing version stays in the resolved conflict row. Resolution creates a fresh revision based on
   the other version, so the decision propagates on the next exchange instead of re-conflicting.
+- Each envelope also carries the hash/revision of its immediate predecessor (`previousHash`).
+  Exporting — including saving, sharing, cancelling or abandoning a package — never advances a
+  record's common base, because creating a file proves nothing about receipt. Bases advance only
+  when a version is successfully imported or a conflict is resolved, so an undelivered export can
+  never make two independent edits look one-sided; they surface as a conflict with both versions
+  preserved. The predecessor hash additionally lets the planner recognize descendants when bases
+  legitimately differ (delayed or out-of-order packages, multi-device exchanges).
+- Tombstones carry the last genuinely common version as their base, not the version that was
+  deleted. If the deleter had unsynchronized edits, those edits are part of the deleted payload
+  and the predecessor hash; a peer that edited independently therefore conflicts
+  (delete-versus-edit) instead of being silently deleted, while an unchanged peer still accepts
+  the deletion. An older package arriving after a deletion cannot resurrect the record: versions
+  equal to the tombstone's base, predecessor or deleted payload are recognized as ancestors and
+  skipped.
+- Preview is strictly read-only. It writes nothing — no metadata repair, tombstones, conflicts or
+  import history; missing metadata is synthesized in memory with the same rules the import uses.
+  Confirming always re-validates and re-plans against the current database inside the import
+  transaction, so a stale preview cannot authorize an unsafe import.
 - Imports are atomic: validation, preview, then one Room transaction. A failure (corrupt file,
   account mismatch, constraint error) leaves the workspace unchanged and is not recorded as a
   successful import; the reason is shown in Device sync status.
@@ -157,11 +181,16 @@ migration itself.
 ## Database
 
 Schema version 3 (`MIGRATION_2_3`) only adds tables; `MIGRATION_1_2` and all existing tables are
-untouched and no destructive migration is used:
+untouched and no destructive migration is used. Schema version 4 (`MIGRATION_3_4`) only adds
+nullable/defaulted ancestry columns (`previousHash`/`previousRevision` on records and tombstones,
+and the remote base/predecessor on conflicts); existing rows keep working with null/0 ancestry.
 
-- `sync_meta` — per-record revision, base revision/hash, content hash, modified time, origin device.
-- `sync_tombstones` — deletion revision/base, origin device, last known payload.
-- `sync_conflicts` — both versions, resolution status/outcome.
+- `sync_meta` — per-record revision, base revision/hash, content hash, predecessor hash/revision,
+  modified time, origin device.
+- `sync_tombstones` — deletion revision, genuine common-base revision/hash, predecessor
+  hash/revision, origin device, last known payload.
+- `sync_conflicts` — both versions plus the remote version's base and predecessor ancestry,
+  resolution status/outcome.
 - `sync_imports` — applied package IDs with source device, schema version and result summary.
 - `sync_device` — this installation's stable random device ID (generated once).
 - `sync_state` — last export/import times and last rejection, shown in the UI.
@@ -192,9 +221,11 @@ validation and `SyncMergePlanner`. Room entities and merge rules contain no Fire
 - Tombstones are retained indefinitely (safe, but storage grows with deletions over years).
 - Bugs cannot be permanently deleted from the current UI (archive/restore only); tombstone
   handling for bugs is implemented for imported deletions and future paths.
-- A package is only as trustworthy as its file: hashes detect corruption/tampering of content
-  versus envelopes, but anyone holding the file can read the workspace data in it. Transfer it
-  only through channels you trust; do not post packages publicly.
+- A package is only as trustworthy as its file: the SHA-256 content hashes are an integrity
+  checksum — they detect accidental corruption and payload/envelope inconsistency, but they are
+  **not** a signature and do not authenticate the sender (anyone can recompute them), and anyone
+  holding the file can read the workspace data in it. Transfer it only through channels you trust;
+  do not post packages publicly.
 - “Open in another app” is supported by picking the received file through Android's file picker;
   there is no deep-link/view-intent registration for sync files.
 - Repository-specific export is not offered yet; the format already scopes every envelope by
@@ -213,3 +244,24 @@ validation and `SyncMergePlanner`. Room entities and merge rules contain no Fire
   keeps the other version in conflict history; records are never silently discarded.
 - **Interrupted import:** imports are transactional, so a partial import cannot be observed.
   Simply import again (the same package ID remains unrecorded until an import succeeds).
+
+## Hardening review: evaluating the other agent's architecture (read-only)
+
+Before the hardening changes below, Agent A's implementation (`arena/9c9fe8df-…`) was inspected
+read-only for two specific ideas. No code was copied and B's merge engine was not replaced.
+
+- **Previous-revision ancestry (adopted, adapted).** A stores the immediately previous payload
+  with each journal record and never advances it on export, which is the correct instinct: export
+  proves nothing about receipt. B adopts the same principle in hash form — envelopes and metadata
+  now carry `previousHash`/`previousRevision` alongside the last genuinely common base, and export
+  advances nothing. Full previous payloads are unnecessary because the planner only needs equality
+  checks against local hashes.
+- **Explicit Link records (rejected).** A syncs `Link` rows as records. In B, every `Link` row is
+  derived at save time from synced fields (`Feature.githubUrl`, `Feature.linkedSimpleId`,
+  `Bug.issueUrl`, `Bug.linkedItemId`, plus the publish link from `Bug.issueUrl`); there is no
+  user interface that creates a free-standing link, and the `links()` helper deletes and recreates
+  rows with fresh UUIDs on every edit, so Link IDs are not stable user data. B therefore rebuilds
+  links deterministically on import from the synced fields (covered by tests comparing derived
+  link sets in both directions) instead of transferring redundant, churn-prone rows.
+- **A's `resolvedConflictId` propagation** was not adopted: B's resolution already propagates by
+  recording the rejected version as the new base, which the hash ancestry checks can verify.

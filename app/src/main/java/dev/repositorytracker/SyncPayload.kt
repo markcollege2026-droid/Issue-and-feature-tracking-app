@@ -59,7 +59,8 @@ data class SyncEnvelope(
     val schemaVersion: Int, val recordType: String, val recordId: String,
     val gitHubUserId: Long, val gitHubRepositoryId: Long, val revision: Long, val baseRevision: Long,
     val baseHash: String? = null, val contentHash: String, val modifiedAt: Long,
-    val originDeviceId: String, val deleted: Boolean = false, val payload: JsonObject? = null
+    val originDeviceId: String, val deleted: Boolean = false, val payload: JsonObject? = null,
+    val previousHash: String? = null, val previousRevision: Long = 0
 )
 
 @Serializable
@@ -251,6 +252,18 @@ object SyncPackageCodec {
         }
         if (envelope.revision < 1 || envelope.baseRevision < 0 || envelope.baseRevision > envelope.revision) {
             throw SyncRejectException("This sync package contains a record with an invalid revision.")
+        }
+        if (envelope.previousRevision < 0 || envelope.previousRevision > envelope.revision) {
+            throw SyncRejectException("This sync package contains a record with an invalid previous revision.")
+        }
+        if ((envelope.previousHash == null) != (envelope.previousRevision == 0L)) {
+            throw SyncRejectException("This sync package contains inconsistent record ancestry.")
+        }
+        if (envelope.previousHash != null && envelope.previousHash.length != 64) {
+            throw SyncRejectException("This sync package contains a malformed previous-version hash.")
+        }
+        if (envelope.baseHash != null && envelope.baseHash.length != 64) {
+            throw SyncRejectException("This sync package contains a malformed base-version hash.")
         }
         if (envelope.modifiedAt < 0) throw SyncRejectException("This sync package contains a record with an invalid timestamp.")
         if (envelope.originDeviceId.isBlank() || envelope.originDeviceId.length > 80) {

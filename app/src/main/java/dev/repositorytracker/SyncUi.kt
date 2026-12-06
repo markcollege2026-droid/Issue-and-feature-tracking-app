@@ -194,6 +194,8 @@ fun DeviceSyncSection(vm: LedgerViewModel, user: User) {
                         }
                         Text("Nothing changes until you confirm. Records are merged; this workspace is never replaced wholesale.",
                             style = MaterialTheme.typography.bodySmall)
+                        Text("Integrity hashes detect accidental corruption only. They do not prove who created this package, so only import packages from your own devices.",
+                            style = MaterialTheme.typography.bodySmall)
                     }
                 }
             },

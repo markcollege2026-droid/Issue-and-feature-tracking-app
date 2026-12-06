@@ -1,5 +1,6 @@
 package dev.repositorytracker
 
+import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Entity
 import androidx.room.Index
@@ -20,30 +21,38 @@ val syncRecordTypes = listOf(SYNC_CATEGORY, SYNC_FEATURE, SYNC_BUG)
 
 /**
  * Per-record synchronization metadata. [revision] increases on every local change and is carried in
- * the sync envelope. [baseRevision]/[baseHash] describe the last version known to be common with
- * another device (advanced on export and on successful import); they let the merge planner tell a
- * one-sided update from two concurrent edits without relying on timestamps.
+ * the sync envelope. [baseRevision]/[baseHash] describe the last version genuinely common with
+ * another device; they advance only when a version is successfully imported or a conflict is
+ * resolved, never merely because a package was exported. [previousHash]/[previousRevision]
+ * identify the immediate predecessor of the current version, which lets the planner recognize
+ * descendants and stale ancestors. Together they let the merge planner tell a one-sided update
+ * from two concurrent edits without relying on timestamps.
  */
 @Entity(tableName = "sync_meta", primaryKeys = ["recordType", "recordId"],
     indices = [Index(value = ["userId", "repoId"])])
 data class SyncRecordMeta(
     val recordType: String, val recordId: String, val userId: Long, val repoId: Long,
     val revision: Long, val baseRevision: Long, val baseHash: String?,
-    val contentHash: String, val modifiedAt: Long, val originDeviceId: String
+    val contentHash: String, val modifiedAt: Long, val originDeviceId: String,
+    val previousHash: String? = null, @ColumnInfo(defaultValue = "0") val previousRevision: Long = 0
 )
 
 /**
  * A deleted record. Tombstones are retained until a future cleanup can prove every device has
  * acknowledged them; this version never discards them automatically.
- * [baseHash] is the hash of the version the deletion was based on and [payloadJson] is the
- * canonical payload of that version, kept so a delete-versus-edit conflict preserves both sides.
+ * [baseRevision]/[baseHash] are the last genuinely common version at deletion time (not the
+ * deleter's latest local edit), [previousHash] is the predecessor of [payloadJson], and
+ * [payloadJson] is the canonical payload as deleted, kept so a delete-versus-edit conflict
+ * preserves both sides.
  */
 @Entity(tableName = "sync_tombstones", primaryKeys = ["recordType", "recordId"],
     indices = [Index(value = ["userId", "repoId"])])
 data class SyncTombstone(
     val recordType: String, val recordId: String, val userId: Long, val repoId: Long,
     val revision: Long, val baseRevision: Long, val baseHash: String?,
-    val modifiedAt: Long, val originDeviceId: String, val payloadJson: String
+    val modifiedAt: Long, val originDeviceId: String, val payloadJson: String,
+    val previousHash: String? = null,
+    @ColumnInfo(defaultValue = "0") val previousRevision: Long = 0
 )
 
 /**
@@ -60,7 +69,10 @@ data class SyncConflict(
     val localOriginDeviceId: String, val localDeleted: Boolean,
     val remotePayloadJson: String?, val remoteRevision: Long, val remoteModifiedAt: Long,
     val remoteOriginDeviceId: String, val remoteDeleted: Boolean,
-    val status: String, val resolution: String?, val createdAt: Long, val resolvedAt: Long?
+    val status: String, val resolution: String?, val createdAt: Long, val resolvedAt: Long?,
+    @ColumnInfo(defaultValue = "0") val remoteBaseRevision: Long = 0, val remoteBaseHash: String? = null,
+    val remotePreviousHash: String? = null,
+    @ColumnInfo(defaultValue = "0") val remotePreviousRevision: Long = 0
 ) {
     companion object {
         const val OPEN = "open"
@@ -137,6 +149,8 @@ interface SyncDao {
     @Query("SELECT * FROM heavy_bugs WHERE linkedItemId = :target") suspend fun bugsLinkingTo(target: String): List<Bug>
     @Query("DELETE FROM heavy_bugs WHERE id = :id") suspend fun deleteBugById(id: String)
     @Query("DELETE FROM categories WHERE id = :id") suspend fun deleteCategoryById(id: String)
+    @Query("SELECT * FROM links WHERE userId = :user ORDER BY sourceId, target, relationship")
+    suspend fun links(user: Long): List<Link>
 }
 
 /**
@@ -156,5 +170,47 @@ val MIGRATION_2_3 = object : Migration(2, 3) {
         db.execSQL("""CREATE TABLE IF NOT EXISTS `sync_imports` (`packageId` TEXT NOT NULL, `sourceDeviceId` TEXT NOT NULL, `gitHubUserId` INTEGER NOT NULL, `schemaVersion` INTEGER NOT NULL, `importedAt` INTEGER NOT NULL, `summary` TEXT NOT NULL, PRIMARY KEY(`packageId`))""")
         db.execSQL("""CREATE TABLE IF NOT EXISTS `sync_device` (`id` INTEGER NOT NULL, `deviceId` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, PRIMARY KEY(`id`))""")
         db.execSQL("""CREATE TABLE IF NOT EXISTS `sync_state` (`id` INTEGER NOT NULL, `lastExportAt` INTEGER NOT NULL, `lastExportPackageId` TEXT, `lastImportAt` INTEGER NOT NULL, `lastImportPackageId` TEXT, `lastRejectedAt` INTEGER NOT NULL, `lastRejection` TEXT, PRIMARY KEY(`id`))""")
+    }
+}
+
+/**
+ * Version 3 to 4 adds ancestry columns: immediate-predecessor hash/revision on records and
+ * tombstones, and the remote tombstone's genuine base on conflicts (so accepting a deletion
+ * preserves the correct common ancestor). Column additions are guarded by a table-info check so
+ * the migration is safe on databases that already carry the new columns.
+ */
+val MIGRATION_3_4 = object : Migration(3, 4) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        fun columns(table: String): Set<String> {
+            val names = mutableSetOf<String>()
+            db.query("PRAGMA table_info(`$table`)").use { cursor ->
+                while (cursor.moveToNext()) cursor.getString(1)?.let { names += it }
+            }
+            return names
+        }
+        if ("previousHash" !in columns("sync_meta")) {
+            db.execSQL("ALTER TABLE `sync_meta` ADD COLUMN `previousHash` TEXT")
+        }
+        if ("previousRevision" !in columns("sync_meta")) {
+            db.execSQL("ALTER TABLE `sync_meta` ADD COLUMN `previousRevision` INTEGER NOT NULL DEFAULT 0")
+        }
+        if ("previousHash" !in columns("sync_tombstones")) {
+            db.execSQL("ALTER TABLE `sync_tombstones` ADD COLUMN `previousHash` TEXT")
+        }
+        if ("previousRevision" !in columns("sync_tombstones")) {
+            db.execSQL("ALTER TABLE `sync_tombstones` ADD COLUMN `previousRevision` INTEGER NOT NULL DEFAULT 0")
+        }
+        if ("remoteBaseRevision" !in columns("sync_conflicts")) {
+            db.execSQL("ALTER TABLE `sync_conflicts` ADD COLUMN `remoteBaseRevision` INTEGER NOT NULL DEFAULT 0")
+        }
+        if ("remoteBaseHash" !in columns("sync_conflicts")) {
+            db.execSQL("ALTER TABLE `sync_conflicts` ADD COLUMN `remoteBaseHash` TEXT")
+        }
+        if ("remotePreviousHash" !in columns("sync_conflicts")) {
+            db.execSQL("ALTER TABLE `sync_conflicts` ADD COLUMN `remotePreviousHash` TEXT")
+        }
+        if ("remotePreviousRevision" !in columns("sync_conflicts")) {
+            db.execSQL("ALTER TABLE `sync_conflicts` ADD COLUMN `remotePreviousRevision` INTEGER NOT NULL DEFAULT 0")
+        }
     }
 }
