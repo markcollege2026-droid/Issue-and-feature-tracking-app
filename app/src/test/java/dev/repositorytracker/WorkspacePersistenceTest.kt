@@ -59,7 +59,7 @@ class WorkspacePersistenceTest {
         }
     }
     private fun open() {
-        db = Room.databaseBuilder(context, TrackerDatabase::class.java, name).addMigrations(MIGRATION_1_2).build()
+        db = Room.databaseBuilder(context, TrackerDatabase::class.java, name).addMigrations(MIGRATION_1_2, MIGRATION_2_3).build()
         val client = Retrofit.Builder().baseUrl(server.url("/"))
             .client(OkHttpClient.Builder().retryOnConnectionFailure(false).addInterceptor { chain ->
                 if (offline) throw java.io.IOException("Offline fixture")
@@ -96,6 +96,56 @@ class WorkspacePersistenceTest {
     private fun json(value: String, status: Int = 200) = MockResponse().setResponseCode(status).setBody(value)
         .setHeader("Content-Type", "application/json")
     private fun issue(body: String = "") = """{"id":123,"number":9,"title":"Crash","state":"open","html_url":"https://github.com/team/test/issues/9","body":"$body"}"""
+
+    @Test fun manualSyncRoundTripsBetweenIndependentDatabasesAfterRepositoryDisplayRename() = runBlocking {
+        val peerName = "sync-peer-test.db"
+        context.deleteDatabase(peerName)
+        val peer = Room.databaseBuilder(context, TrackerDatabase::class.java, peerName)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3).build()
+        try {
+            peer.dao().saveUser(User(repo.userId, "team"))
+            peer.dao().saveRepos(listOf(repo.copy(owner = "renamed-owner", name = "renamed-repository")))
+            val category = store.createCategory(repo.key, "Shared")
+            val feature = Feature(userId = repo.userId, repoId = repo.id, categoryId = category.id, title = "Shared feature", notes = "Base")
+            store.save(feature, category.name)
+            val storedFeature = db.dao().feature(feature.id)!!
+
+            val a = DeviceSyncService(db)
+            val b = DeviceSyncService(peer)
+            val packageA = a.export(repo.userId, at = 1_000)
+            val preview = b.preview(packageA, repo.userId).second
+            assertEquals(2, preview.additions)
+            assertEquals(repo.id, preview.repositories.single().repositoryId)
+            b.import(packageA, repo.userId, preview.packageId, at = 1_001)
+            assertEquals(storedFeature.copy(syncStatus = "Local only"), peer.dao().feature(feature.id))
+            // A second import is package-idempotent and does not insert another record.
+            assertEquals(2, b.import(packageA, repo.userId, preview.packageId, at = 1_002).skipped)
+
+            val reverse = b.export(repo.userId, at = 1_003)
+            assertEquals(2, a.preview(reverse, repo.userId).second.skipped)
+            a.import(reverse, repo.userId, a.preview(reverse, repo.userId).second.packageId, at = 1_004)
+            assertEquals(repo.id, peer.dao().repo(repo.userId, repo.id)!!.id)
+        } finally {
+            peer.close()
+            context.deleteDatabase(peerName)
+        }
+    }
+
+    @Test fun syncRejectsAccountMismatchAndCorruptionWithoutWorkspaceChanges() = runBlocking {
+        val category = store.createCategory(repo.key, "Protected")
+        val feature = Feature(userId = repo.userId, repoId = repo.id, categoryId = category.id, title = "Keep unchanged")
+        store.save(feature, category.name)
+        val storedFeature = db.dao().feature(feature.id)!!
+        val service = DeviceSyncService(db)
+        val foreign = SyncPackage(packageId = "foreign-package", createdAt = now(), sourceDeviceId = "device-x", accountId = 11,
+            repositories = listOf(SyncRepository(repo.id, repo.owner, repo.name)), records = emptyList(), checksumSha256 = "")
+        try { service.preview(SyncPackageCodec.encode(foreign), repo.userId); fail("different GitHub users must be rejected") }
+        catch (e: UserError) { assertTrue(e.message.orEmpty().contains("belongs to GitHub account")) }
+        try { service.preview("{corrupt", repo.userId); fail("corrupt JSON must be rejected") }
+        catch (e: UserError) { assertTrue(e.message.orEmpty().contains("valid Repo Ledger")) }
+        assertEquals(storedFeature, db.dao().feature(feature.id))
+        assertEquals(1, db.dao().syncFeatures(repo.userId).size)
+    }
 
     @Test fun bugCrudPersistsAllSeveritiesAndArchiveState() = runBlocking {
         assertTrue(db.dao().bugs(repo.userId).first().isEmpty())

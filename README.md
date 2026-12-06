@@ -31,7 +31,21 @@ Debug always uses the public key. Release uses it only when `repoLedgerTestSigni
 - GitHub App user tokens (`ghu_`), refresh tokens (`ghr_`), and fine-grained PATs are encrypted with Android Keystore-backed AES-GCM. GitHub App credentials refresh when GitHub issued a refresh token; previously stored access-only credentials may need one reconnect. Sign-out and switching clear the previous account’s stored tokens, not its Room data. App data is not backed up to GitHub, and Android application backup is disabled.
 - **Authorize issue creation** in GitHub App mode requires a separate GitHub App with **Issues: Read and write** and the same account (`GITHUB_WRITE_CLIENT_ID` can prefill its public ID). Publishing is explicit. If GitHub’s response is inconclusive, sync can recover the issue link using an opaque marker included in the issue body. Another POST is blocked until the issue is linked or you deliberately enable a retry after checking GitHub.
 
-Database schema v2 retains `MIGRATION_1_2`: recognized bug severities are preserved and invalid values normalize to Medium. This version introduces no new schema or destructive upgrade.
+Database schema v3 retains `MIGRATION_1_2` and adds forward-only `MIGRATION_2_3` tables for device identity, record revisions, tombstones, conflicts, and import history. Existing workspace rows are not reset or discarded.
+
+### Manual Device Sync
+
+Workspace settings include **Device Sync** for manual JSON package exchange:
+
+1. On Device A, open Workspace settings → **Export package**, choose a save location, then share the saved JSON through Android’s share sheet (or transfer it with any file provider).
+2. On Device B, connect the **same GitHub account**, choose **Import package** or open the received JSON with Repo Ledger, inspect the preview, then explicitly confirm the merge.
+3. Export from Device B and import on Device A to complete the reverse exchange. Repeat after either device makes changes.
+
+Categories, features, bugs, relationships, archived state and necessary GitHub issue identity are eligible. Remote issue snapshots, authentication credentials/session data, preferences and the sample workspace are excluded. The package uses GitHub’s immutable numeric user ID and repository IDs; it never uses a token or authentication provider as identity. Export is account-wide across locally stored repositories. Import rejects a different GitHub user even if a repository has the same name.
+
+Packages have schema version 1, a package/device ID, account and repository identities, record envelopes, revision/base metadata, tombstones and a SHA-256 corruption check. Import is previewed and applied in a Room transaction. One-sided changes propagate; divergent concurrent edits and delete-versus-edit are retained as unresolved conflicts until a person chooses a version. Tombstones are retained (there is no unsafe automatic cleanup). Broken dependencies block confirmation without partially applying records. See [Device Sync and manual exchange](docs/device-testing.md#device-sync-and-manual-exchange) for package details, recovery guidance, limitations and the physical-device checklist.
+
+This is manual file transport only. No Firebase SDK, cloud sync, background workspace synchronization, or repository-scoped export is included. The package/record envelope and merge service are kept separate from Android file handling so a future transport can deliver the same envelopes to the same validation and merge path.
 
 ## Testing
 

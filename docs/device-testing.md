@@ -133,3 +133,61 @@ Keep these **Not Tested** until performed on a real device and a disposable GitH
 - **Browser App Link:** use a private-signed build and disposable HTTPS domain/App. Compare the packaged callback host and APK SHA-256 certificate against the live host's `/.well-known/assetlinks.json`. Run `adb shell pm verify-app-links --re-verify dev.repositorytracker` then `adb shell pm get-app-links dev.repositorytracker`; require `verified` for the host. Finish the GitHub flow and tap **Return to Repo Ledger**. Repeat after killing the background process without clearing data. Verify state rejection, expiry, and cleanup on cancellation. Public test signers are unsuitable for a production App Link.
 - **Rotation:** for each App flow, authorize an expiring GitHub App, sync near or after access-token expiry, and verify no repeated authorization prompt, then test a temporary network outage and a revoked grant. Confirm a broken write connection does not disable reading or cause a duplicate issue. Do not capture credentials in device or proxy logs.
 - **PAT:** connect with a repository-restricted read-only fine-grained token; confirm the identity, browse and sync, then opt in to publication and observe GitHub reject a write. Replace it with an Issues read/write token and publish only in a disposable repository. Confirm removing the local token keeps Room data and does not revoke the token remotely. Verify switching to a second verified account does not mix local data.
+
+## Device Sync and manual exchange
+
+### Workflow
+
+The feature is in **Workspace settings → Device Sync**. Use two devices signed into the same GitHub user:
+
+1. On A, choose **Export package**, choose a destination in Android’s Storage Access Framework, and save. Repo Ledger then offers Android’s normal share sheet. The JSON can instead be transferred using USB, nearby sharing, messaging, or another file provider.
+2. On B, use **Import package** and select the received JSON, or open/share the JSON to Repo Ledger from another app. Check account ID, repositories, additions, updates, deletions, conflicts, skipped records, and dependency problems. Only **Confirm and merge** starts the transaction.
+3. Export from B and import that package on A. Repeat both directions after making new changes. Neither device is authoritative.
+
+The package picker does not request broad storage permission. The app reads only the selected URI and limits input to 8 MiB. Export’s filename includes Repo Ledger, the date, and a package ID fragment. The saved URI is offered to Android’s share sheet with a read grant.
+
+### Identity and data boundaries
+
+The package’s `accountId` is the immutable numeric GitHub user ID returned by GitHub. Repository identity is the immutable numeric GitHub repository ID; owner/name are display metadata only. Room already keys each repository by the account ID plus repository ID. Changing from Device Flow/OAuth-style GitHub App authentication to a PAT for the same user therefore does not create another synchronization identity. A package for another numeric account is rejected before repository or workspace rows are changed.
+
+Included data is locally maintained categories, features, bugs, feature/category/bug links, archive/order fields, and the minimum account/repository metadata needed for association. GitHub issue IDs on locally tracked bugs are retained for duplicate protection. Remote issue snapshots, PATs, access/refresh tokens, OAuth/device-flow sessions, encrypted credential storage, local UI settings, temporary state, and sample data are not package fields. The JSON payload is built from explicit allow-listed DTOs rather than serialized Room entities.
+
+### Package and merge behavior
+
+Schema v1 is JSON with `schemaVersion`, `packageId`, `createdAt`, `sourceDeviceId`, `accountId`, `repositories`, `records`, and `checksumSha256`. Each record envelope carries an envelope schema, type/ID, account/repository IDs, revision, modification time, origin device, deletion flag, payload, common/base revision and payload, and (for an explicit resolution) its conflict ID. An absent payload is a tombstone. A SHA-256 digest detects accidental corruption; it is **not** a signature or proof of sender authenticity. Only exchange packages with devices/people you trust.
+
+The journal compares an allow-listed view of current Room records with persisted sync metadata during export. This observes ordinary store edits, category moves, sorting, archive changes, and physical deletions without making any GitHub-authentication code part of sync identity. Room migration `2→3` creates device/revision/tombstone/conflict/import-history tables; `1→2` is retained. No destructive fallback/reset is configured.
+
+Import validates the version, checksum, record IDs, identity scope, repository scope, duplicate IDs, and references. The preview is informational and performs no workspace-row changes. On confirmation a single Room transaction applies the safe merge and writes import history. A transaction failure rolls everything back. Re-importing the same package ID is idempotent. A dependency problem blocks the whole confirmation rather than leaving a partial workspace. Concurrent versions are not resolved by timestamp: both are saved in conflict history, and the settings screen offers **Keep local** or **Use imported**. The chosen revision is marked as an explicit conflict resolution for propagation on the reverse exchange. Tombstones are retained indefinitely until a future safe acknowledgement/cleanup design exists.
+
+### Recovery and current limitations
+
+- A corrupt, unsupported, account-mismatched, malformed, or too-large package is rejected before workspace changes. Export again or transfer the file without alteration.
+- If dependencies are missing, the transaction is rejected and unchanged; inspect the reported parent IDs and export a fresh package containing the related records.
+- If conflicts appear, inspect both displayed payloads, choose a version deliberately, then export and reverse-import again. The alternative remains recoverable in conflict history.
+- A GitHub repository rename does not change the repository ID. Package display names do not replace the local repository row when that ID already exists.
+- Current export is account-wide, not repository-selective. There is no cloud/background workspace sync, no tombstone garbage collection, and no Firebase implementation. The SHA-256 checksum detects accidental damage only. Packages are not cryptographically signed.
+- The database’s unique GitHub issue constraint prevents duplicate issue rows. Independently tracked copies with the same remote issue identity are skipped rather than force-inserted; advanced reconciliation of independently authored bug text across different local UUIDs still needs additional validation and device coverage.
+
+### Future Firebase transport boundary
+
+The intended future Firebase adapter would upload/download the existing versioned record envelopes (including revisions and tombstones), then pass downloaded envelopes through the same package validation, merge planner, conflict store, and transactional Room application. Transport-specific IDs or credentials must not enter record identity or the payload. No Firebase SDK/configuration/network behavior is part of the present implementation.
+
+### Automated checks vs physical-device checks
+
+The added JVM tests cover package serialization/checksum validation, account/repository-ID rules, merge planning (one-sided updates, independent IDs, conflicts, tombstones and explicit resolution), plus an independent two-database Room round trip and idempotent import. These are automated tests only; they do not prove Android document-provider behavior or physical device exchange. Run CI’s unit-test/lint workflow separately and report its actual result. No physical two-device test is claimed here.
+
+Before release, complete this manual checklist on two physical Android devices (start every row **Not Tested** and record real outcomes):
+
+| ID / gate | Exact steps | Expected | Actual / status |
+|---|---|---|---|
+| DS-01 / E | On A, create a category, a feature, a linked feature, a bug linked to a feature, an archived feature, and a GitHub-linked bug. Export with SAF. | File is saved and can be shared; no credential prompt or credential text appears in the package. | — / Not Tested |
+| DS-02 / E | Transfer A’s file, open it on B from the receiving app and also repeat using B’s Import picker. Review preview, cancel once, reopen, and confirm. | Cancel leaves workspace unchanged; confirmation preserves record IDs and relationships and reports a useful result. | — / Not Tested |
+| DS-03 / E | Export B and import on A; then import the same package again. | Reverse exchange converges; repeated import creates no duplicate records or repeat deletions. | — / Not Tested |
+| DS-04 / E | Edit different features independently on A and B, export/import each direction. Then edit the same feature on both before exchanging. | Independent records coexist; one-sided edit propagates; concurrent edit is shown as conflict and both versions remain available. | — / Not Tested |
+| DS-05 / E | Delete a feature on A, export/import on B. Separately edit a record on B after A’s last common version, then import A’s tombstone. | Tombstone propagates; delete-versus-edit creates a recoverable conflict rather than silent loss. | — / Not Tested |
+| DS-06 / E | Resolve a conflict on one device, export that device, and import the resolution on the other. | Explicitly selected version propagates and the alternative remains in conflict history. | — / Not Tested |
+| DS-07 / E | Attempt import while connected as a different GitHub user whose repository has the same name; then connect the same user on both devices using different supported auth methods. | Wrong account is rejected; same numeric GitHub user/repository identities remain the same across auth methods. | — / Not Tested |
+| DS-08 / E | Rename/transfer a disposable repository without changing its GitHub repository ID, refresh, and exchange again. | Existing repository identity/records are not duplicated based on changed owner/name. | — / Not Tested |
+| DS-09 / E | Try a truncated JSON file, a modified package, a future schema number, and a package above the size limit. | Each is rejected with an actionable message; existing workspace rows remain unchanged. | — / Not Tested |
+| DS-10 / S | Use a third-party document provider, external share/open flow, offline mode, large workspace, small display, and large font. | No broad storage permission, crash, UI-thread freeze, or inaccessible preview/confirmation. | — / Not Tested |

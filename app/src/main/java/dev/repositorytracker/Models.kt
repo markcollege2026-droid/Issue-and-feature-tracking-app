@@ -103,6 +103,7 @@ interface TrackerDao {
     @Query("SELECT * FROM categories WHERE userId = :user ORDER BY sortOrder, nameKey") fun categories(user: Long): Flow<List<Category>>
     @Query("SELECT * FROM categories WHERE userId = :user AND repoId = :repo AND nameKey = :name LIMIT 1") suspend fun category(user: Long, repo: Long, name: String): Category?
     @Upsert suspend fun saveCategory(value: Category)
+    @Query("SELECT * FROM categories WHERE id = :id LIMIT 1") suspend fun categoryById(id: String): Category?
     @Query("SELECT * FROM categories WHERE id = :id AND userId = :user AND repoId = :repo")
     suspend fun ownedCategory(id: String, user: Long, repo: Long): Category?
     @Query("UPDATE categories SET sortOrder = :position WHERE id = :id AND userId = :user AND repoId = :repo") suspend fun orderCategory(id: String, user: Long, repo: Long, position: Long)
@@ -132,14 +133,66 @@ interface TrackerDao {
     @Query("SELECT * FROM heavy_bugs WHERE userId = :user AND repoId = :repo AND issueId = :issue LIMIT 1")
     suspend fun findBug(user: Long, repo: Long, issue: Long): Bug?
     @Upsert suspend fun saveBug(value: Bug)
+    @Query("DELETE FROM heavy_bugs WHERE id = :id") suspend fun deleteBugById(id: String)
     @Query("UPDATE heavy_bugs SET issueId = :issueId, issueNumber = :number, issueUrl = :url, syncStatus = 'Synced' WHERE id = :id AND issueId IS NULL")
     suspend fun attachIssue(id: String, issueId: Long, number: Int, url: String)
     @Query("DELETE FROM links WHERE sourceId = :id") suspend fun clearLinks(id: String)
     @Query("DELETE FROM links WHERE userId = :user AND repoId = :repo AND target = :id") suspend fun clearTargetLinks(user: Long, repo: Long, id: String)
     @Insert suspend fun saveLinks(value: List<Link>)
+    @Upsert suspend fun saveLink(value: Link)
+
+    @Query("SELECT * FROM categories WHERE userId = :user ORDER BY id") suspend fun syncCategories(user: Long): List<Category>
+    @Query("SELECT * FROM features WHERE userId = :user ORDER BY id") suspend fun syncFeatures(user: Long): List<Feature>
+    @Query("SELECT * FROM heavy_bugs WHERE userId = :user ORDER BY id") suspend fun syncBugs(user: Long): List<Bug>
+    @Query("SELECT * FROM links WHERE userId = :user ORDER BY id") suspend fun syncLinks(user: Long): List<Link>
+    @Query("SELECT * FROM links WHERE id = :id") suspend fun link(id: String): Link?
+    @Query("SELECT * FROM links WHERE userId = :user AND repoId = :repo AND sourceId = :source AND target = :target LIMIT 1")
+    suspend fun matchingLink(user: Long, repo: Long, source: String, target: String): Link?
+    @Query("DELETE FROM links WHERE id = :id") suspend fun deleteLink(id: String)
+    @Query("SELECT * FROM sync_device WHERE `key` = 'local' LIMIT 1") suspend fun syncDevice(): SyncDeviceEntity?
+    @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun saveSyncDevice(value: SyncDeviceEntity)
+    @Query("UPDATE sync_device SET lastExportAt = :at WHERE `key` = 'local'") suspend fun markSyncExport(at: Long)
+    @Query("SELECT DISTINCT sourceDeviceId FROM sync_import_history WHERE accountId = :user ORDER BY sourceDeviceId") suspend fun knownSyncDevices(user: Long): List<String>
+    @Query("SELECT * FROM sync_import_history WHERE accountId = :user ORDER BY importedAt DESC LIMIT 1") suspend fun lastSyncImport(user: Long): SyncImportHistoryEntity?
+    @Query("SELECT * FROM sync_records WHERE userId = :user") suspend fun syncRecords(user: Long): List<SyncRecordEntity>
+    @Query("SELECT * FROM sync_records WHERE recordType = :type AND recordId = :id LIMIT 1") suspend fun syncRecord(type: String, id: String): SyncRecordEntity?
+    @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun saveSyncRecords(values: List<SyncRecordEntity>)
+    @Query("SELECT * FROM sync_conflicts WHERE userId = :user AND resolved = 0 ORDER BY detectedAt") fun unresolvedConflicts(user: Long): Flow<List<SyncConflictEntity>>
+    @Query("SELECT COUNT(*) FROM sync_conflicts WHERE userId = :user AND resolved = 0") suspend fun unresolvedConflictCount(user: Long): Int
+    @Query("SELECT * FROM sync_conflicts WHERE id = :id LIMIT 1") suspend fun syncConflict(id: String): SyncConflictEntity?
+    @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun saveSyncConflict(value: SyncConflictEntity)
+    @Query("UPDATE sync_conflicts SET resolved = 1, resolution = :resolution WHERE id = :id") suspend fun resolveSyncConflict(id: String, resolution: String)
+    @Query("SELECT * FROM sync_import_history WHERE packageId = :id LIMIT 1") suspend fun importHistory(id: String): SyncImportHistoryEntity?
+    @Insert(onConflict = OnConflictStrategy.ABORT) suspend fun saveImportHistory(value: SyncImportHistoryEntity)
+    @Query("SELECT * FROM sync_import_history ORDER BY importedAt DESC LIMIT 1") suspend fun lastImport(): SyncImportHistoryEntity?
 }
 
-@Database(entities = [User::class, Repo::class, Category::class, Feature::class, RemoteIssue::class, Bug::class, Link::class], version = 2)
+@Entity(tableName = "sync_device")
+data class SyncDeviceEntity(@PrimaryKey val key: String = "local", val deviceId: String, @ColumnInfo(defaultValue = "0") val lastExportAt: Long = 0)
+
+@Entity(tableName = "sync_records", primaryKeys = ["recordType", "recordId"], indices = [Index(value = ["userId", "repoId"])])
+data class SyncRecordEntity(
+    val recordType: String, val recordId: String, val userId: Long, val repoId: Long,
+    val revision: Long, val modifiedAt: Long, val originDeviceId: String, val deleted: Boolean,
+    val payload: String?, val baseRevision: Long, val basePayload: String?, val resolvedConflictId: String? = null
+)
+
+@Entity(tableName = "sync_conflicts", indices = [Index(value = ["userId", "resolved"])])
+data class SyncConflictEntity(
+    @PrimaryKey val id: String, val recordType: String, val recordId: String, val userId: Long, val repoId: Long,
+    val localPayload: String?, val incomingPayload: String?, val localRevision: Long, val incomingRevision: Long,
+    val localModifiedAt: Long, val incomingModifiedAt: Long, val localDeleted: Boolean, val incomingDeleted: Boolean, val localDeviceId: String, val incomingDeviceId: String,
+    val detectedAt: Long, val resolved: Boolean = false, val resolution: String? = null
+)
+
+@Entity(tableName = "sync_import_history", indices = [Index(value = ["accountId"])])
+data class SyncImportHistoryEntity(
+    @PrimaryKey val packageId: String, val accountId: Long, val sourceDeviceId: String, val schemaVersion: Int,
+    val importedAt: Long, val summary: String
+)
+
+@Database(entities = [User::class, Repo::class, Category::class, Feature::class, RemoteIssue::class, Bug::class, Link::class,
+    SyncDeviceEntity::class, SyncRecordEntity::class, SyncConflictEntity::class, SyncImportHistoryEntity::class], version = 3)
 abstract class TrackerDatabase : RoomDatabase() {
     abstract fun dao(): TrackerDao
 }
@@ -151,6 +204,19 @@ val MIGRATION_1_2 = object : Migration(1, 2) {
             WHEN 'critical' THEN 'Critical' WHEN 'high' THEN 'High'
             WHEN 'medium' THEN 'Medium' WHEN 'low' THEN 'Low' ELSE 'Medium' END
             WHERE severity NOT IN ('Critical', 'High', 'Medium', 'Low')""")
+    }
+}
+
+/** Forward-only sync metadata migration; existing workspace rows and their IDs are untouched. */
+val MIGRATION_2_3 = object : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS sync_device (`key` TEXT NOT NULL, deviceId TEXT NOT NULL, lastExportAt INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(`key`))")
+        db.execSQL("CREATE TABLE IF NOT EXISTS sync_records (recordType TEXT NOT NULL, recordId TEXT NOT NULL, userId INTEGER NOT NULL, repoId INTEGER NOT NULL, revision INTEGER NOT NULL, modifiedAt INTEGER NOT NULL, originDeviceId TEXT NOT NULL, deleted INTEGER NOT NULL, payload TEXT, baseRevision INTEGER NOT NULL, basePayload TEXT, resolvedConflictId TEXT, PRIMARY KEY(recordType, recordId))")
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_sync_records_userId_repoId ON sync_records(userId, repoId)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS sync_conflicts (id TEXT NOT NULL, recordType TEXT NOT NULL, recordId TEXT NOT NULL, userId INTEGER NOT NULL, repoId INTEGER NOT NULL, localPayload TEXT, incomingPayload TEXT, localRevision INTEGER NOT NULL, incomingRevision INTEGER NOT NULL, localModifiedAt INTEGER NOT NULL, incomingModifiedAt INTEGER NOT NULL, localDeleted INTEGER NOT NULL, incomingDeleted INTEGER NOT NULL, localDeviceId TEXT NOT NULL, incomingDeviceId TEXT NOT NULL, detectedAt INTEGER NOT NULL, resolved INTEGER NOT NULL, resolution TEXT, PRIMARY KEY(id))")
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_sync_conflicts_userId_resolved ON sync_conflicts(userId, resolved)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS sync_import_history (packageId TEXT NOT NULL, accountId INTEGER NOT NULL, sourceDeviceId TEXT NOT NULL, schemaVersion INTEGER NOT NULL, importedAt INTEGER NOT NULL, summary TEXT NOT NULL, PRIMARY KEY(packageId))")
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_sync_import_history_accountId ON sync_import_history(accountId)")
     }
 }
 

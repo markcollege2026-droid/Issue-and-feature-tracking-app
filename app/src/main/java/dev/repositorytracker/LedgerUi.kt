@@ -2,6 +2,8 @@
 package dev.repositorytracker
 
 import android.content.ActivityNotFoundException
+import android.app.Activity
+import android.net.Uri
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.os.PersistableBundle
@@ -9,6 +11,8 @@ import android.content.Context
 import android.content.Intent
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.net.toUri
 import androidx.compose.foundation.Canvas
@@ -54,6 +58,10 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.text.DateFormat
 import java.util.Date
 
@@ -76,6 +84,53 @@ fun LedgerApp(vm: LedgerViewModel) {
     val busy by vm.authBusy.collectAsStateWithLifecycle()
     val browserWaiting by vm.browserWaiting.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val syncUi by vm.deviceSync.collectAsStateWithLifecycle()
+    val conflicts by vm.syncConflicts.collectAsStateWithLifecycle()
+    var exportRaw by remember { mutableStateOf<String?>(null) }
+    var handledLaunch by rememberSaveable { mutableStateOf(false) }
+    val createSyncDocument = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        val raw = exportRaw
+        exportRaw = null
+        if (uri != null && raw != null) scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri, "wt")?.bufferedWriter(Charsets.UTF_8)?.use { it.write(raw) }
+                        ?: throw UserError("Could not open the selected location for writing.")
+                }
+                vm.completeSyncExport()
+                val share = Intent(Intent.ACTION_SEND).apply {
+                    type = "application/json"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    clipData = ClipData.newUri(context.contentResolver, "Repo Ledger sync package", uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(Intent.createChooser(share, "Share sync package"))
+            } catch (e: Exception) { vm.setDeviceSyncError(userMessage(e)) }
+        }
+    }
+    val openSyncDocument = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) scope.launch {
+            try {
+                val raw = withContext(Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        val output = ByteArrayOutputStream()
+                        val buffer = ByteArray(16 * 1024)
+                        var total = 0
+                        while (true) {
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            total += count
+                            if (total > SyncPackageCodec.MAX_PACKAGE_BYTES) throw UserError("This sync package is larger than the 8 MB safety limit.")
+                            output.write(buffer, 0, count)
+                        }
+                        output.toString(Charsets.UTF_8.name())
+                    } ?: throw UserError("Could not read the selected sync package.")
+                }
+                vm.previewSyncPackage(raw)
+            } catch (e: Exception) { vm.setDeviceSyncError(userMessage(e)) }
+        }
+    }
     val error by vm.authError.collectAsStateWithLifecycle()
     val matching = data.user?.id == prefs.active && data.user != null
     val repo = data.repos.firstOrNull { it.id == selection }.takeIf { matching && selectionOwner == prefs.active }
@@ -89,6 +144,31 @@ fun LedgerApp(vm: LedgerViewModel) {
         } else if (prefs.githubClient(write).isBlank()) connectionSetup = write
         else vm.authenticate(write)
     }
+    val externalSyncUri = remember(context) {
+        val activityIntent = (context as? Activity)?.intent
+        activityIntent?.data ?: activityIntent?.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+            ?: activityIntent?.clipData?.getItemAt(0)?.uri
+    }
+    LaunchedEffect(externalSyncUri) {
+        if (!handledLaunch) {
+            handledLaunch = true
+            if (externalSyncUri != null) {
+                try {
+                    val raw = withContext(Dispatchers.IO) {
+                        context.contentResolver.openInputStream(externalSyncUri)?.use { input ->
+                            val output = ByteArrayOutputStream(); val buffer = ByteArray(16 * 1024); var total = 0
+                            while (true) { val count = input.read(buffer); if (count < 0) break; total += count
+                                if (total > SyncPackageCodec.MAX_PACKAGE_BYTES) throw UserError("This sync package is larger than the 8 MB safety limit.")
+                                output.write(buffer, 0, count) }
+                            output.toString(Charsets.UTF_8.name())
+                        } ?: throw UserError("Could not read the shared sync package.")
+                    }
+                    vm.previewSyncPackage(raw)
+                } catch (e: Exception) { vm.setDeviceSyncError(userMessage(e)) }
+            }
+        }
+    }
+    LaunchedEffect(settingsOpen, prefs.active) { if (settingsOpen && prefs.active != null && prefs.active != SAMPLE) vm.loadDeviceSyncStatus() }
     val snack = remember { SnackbarHostState() }
     LaunchedEffect(vm) { vm.messages.collect { snack.showSnackbar(it) } }
     BackHandler(repo != null && !settingsOpen) { vm.back() }
@@ -110,6 +190,48 @@ fun LedgerApp(vm: LedgerViewModel) {
             Heading("Workspace settings")
             Text(if (user.id == SAMPLE) "Sample workspace · local only" else "Signed in as @${user.username}")
             if (user.id != SAMPLE) {
+                HorizontalDivider()
+                Text("Device Sync", style = MaterialTheme.typography.titleMedium)
+                Text("Transfer this account’s local workspace between devices. GitHub authentication stays on this device and is never included.", style = MaterialTheme.typography.bodySmall)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = {
+                        scope.launch {
+                            try {
+                                val raw = vm.exportSyncPackage()
+                                exportRaw = raw
+                                val packageId = SyncPackageCodec.decode(raw).packageId.take(8)
+                                val stamp = DateFormat.getDateInstance(DateFormat.SHORT).format(Date()).replace('/', '-')
+                                createSyncDocument.launch("Repo-Ledger-sync-$stamp-$packageId.json")
+                            } catch (e: Exception) { vm.setDeviceSyncError(userMessage(e)) }
+                        }
+                    }, enabled = !syncUi.busy) { Text("Export package") }
+                    OutlinedButton(onClick = { openSyncDocument.launch(arrayOf("application/json", "application/octet-stream", "text/plain")) }, enabled = !syncUi.busy) {
+                        Text("Import package")
+                    }
+                }
+                syncUi.status?.let { status ->
+                    Text("Last export: ${date(status.lastExportAt)} · last import: ${date(status.lastImportAt)}", style = MaterialTheme.typography.bodySmall)
+                    Text("Known source devices: ${status.knownDevices.size} · unresolved conflicts: ${status.unresolvedConflicts}", style = MaterialTheme.typography.bodySmall)
+                }
+                if (syncUi.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                syncUi.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                syncUi.result?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                conflicts.forEach { conflict ->
+                    OutlinedCard(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("Conflict · ${conflict.recordType} ${conflict.recordId}", style = MaterialTheme.typography.titleSmall)
+                            Text("Local version · revision ${conflict.localRevision} · ${date(conflict.localModifiedAt)} · ${conflict.localDeviceId.take(8)}", fontWeight = FontWeight.SemiBold)
+                            Text(conflict.localPayload?.take(1200) ?: "[Deleted]", style = MaterialTheme.typography.bodySmall, maxLines = 6, overflow = TextOverflow.Ellipsis)
+                            Text("Imported version · revision ${conflict.incomingRevision} · ${date(conflict.incomingModifiedAt)} · ${conflict.incomingDeviceId.take(8)}", fontWeight = FontWeight.SemiBold)
+                            Text(conflict.incomingPayload?.take(1200) ?: "[Deleted]", style = MaterialTheme.typography.bodySmall, maxLines = 6, overflow = TextOverflow.Ellipsis)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TextButton(onClick = { vm.resolveSyncConflict(conflict.id, false) }) { Text("Keep local") }
+                                TextButton(onClick = { vm.resolveSyncConflict(conflict.id, true) }) { Text("Use imported") }
+                            }
+                            Text("The losing version is retained in conflict history.", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
                 Text(authMethod?.label ?: "Not connected · local data available")
                 SwitchRow("Automatic GitHub refresh", "Refresh repositories and opened issue lists in the background.", prefs.auto, vm::toggleAuto)
                 SwitchRow("Include pull requests", "Show pull requests in the imported issue list.", prefs.pulls, vm::togglePulls)
@@ -136,6 +258,30 @@ fun LedgerApp(vm: LedgerViewModel) {
             TextButton(onClick = { settingsOpen = false; vm.signOut() }) { Text(if (user.id == SAMPLE) "Leave sample workspace" else if (authMethod == AuthMethod.PAT) "Remove token from this device" else "Sign out") }
             if (authMethod == AuthMethod.PAT) Text("Removing the token here does not revoke it on GitHub. To revoke it, visit GitHub token settings.", style = MaterialTheme.typography.bodySmall)
         }
+    }
+    syncUi.preview?.let { preview ->
+        AlertDialog(
+            onDismissRequest = vm::dismissSyncPreview,
+            title = { Text("Review workspace import") },
+            text = {
+                Column(Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("GitHub account ID: ${preview.accountId}")
+                    Text("Repositories (${preview.repositories.size}): ${preview.repositories.joinToString { "${it.owner}/${it.name} · ${it.repositoryId}" }.ifBlank { "None" }}")
+                    Text("New records: ${preview.additions}")
+                    Text("Updates: ${preview.updates}")
+                    Text("Deletions: ${preview.deletions}")
+                    Text("Conflicts to preserve and review: ${preview.conflicts}")
+                    Text("Skipped / already known: ${preview.skipped}")
+                    Text("Dependency problems: ${preview.dependencies.size}")
+                    preview.dependencies.forEach { Text("• $it", color = MaterialTheme.colorScheme.error) }
+                    syncUi.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    if (preview.hasWarnings) Text("Review deletions and conflicts carefully. No records change until you confirm.", color = MaterialTheme.colorScheme.error)
+                    Text("Package ${preview.packageId.take(12)}")
+                }
+            },
+            confirmButton = { Button(onClick = vm::confirmSyncImport, enabled = !syncUi.busy) { Text(if (syncUi.busy) "Importing…" else "Confirm and merge") } },
+            dismissButton = { TextButton(onClick = vm::dismissSyncPreview, enabled = !syncUi.busy) { Text("Cancel") } }
+        )
     }
     if (patSetup) PatSetup({ patSetup = false }) { token, write -> patSetup = false; vm.validatePat(token, write) }
     patAccount?.let { login -> Confirm("Connect as @$login?", "This token was verified by GitHub. Connecting a different account opens that account's workspace without moving or deleting your local data.",

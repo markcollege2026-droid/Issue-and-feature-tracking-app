@@ -7,7 +7,9 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -22,7 +24,12 @@ data class SyncState(val running: Boolean = false, val message: String? = null, 
 class LedgerViewModel @Inject constructor(val store: TrackerStore, private val settings: Settings,
     private val login: DeviceLogin, private val browser: BrowserLogin, private val authorization: GithubAuthorization, private val saved: SavedStateHandle) : ViewModel() {
     private val dao = store.dao
+    private val deviceSyncService = DeviceSyncService(store.database)
+    val deviceSync = MutableStateFlow(DeviceSyncUiState())
     val preferences = settings.data.stateIn(viewModelScope, SharingStarted.Eagerly, Preferences())
+    val syncConflicts = preferences.map { it.active }.distinctUntilChanged().flatMapLatest { account ->
+        if (account == null || account == SAMPLE) flowOf(emptyList()) else dao.unresolvedConflicts(account)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val ready = MutableStateFlow(false)
     val online = settings.online.stateIn(viewModelScope, SharingStarted.Eagerly, true)
     val repoId = saved.getStateFlow<Long?>("repo", null)
@@ -201,6 +208,75 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
     fun sample() = action { back(); store.sample() }
     fun togglePulls(value: Boolean) = action { settings.includePulls(value) }
     fun toggleAuto(value: Boolean) = action { settings.automatic(value) }
+    suspend fun exportSyncPackage(): String {
+        val account = preferences.value.active ?: throw UserError("Connect a GitHub account before exporting.")
+        return withContext(Dispatchers.IO) { deviceSyncService.export(account) }
+    }
+
+    fun completeSyncExport() {
+        val account = preferences.value.active?.takeIf { it != SAMPLE } ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                deviceSyncService.markExported(account)
+                deviceSync.value = deviceSync.value.copy(result = "Sync package saved and ready to transfer.", error = null,
+                    status = deviceSyncService.status(account))
+            } catch (e: Exception) { deviceSync.value = deviceSync.value.copy(error = userMessage(e)) }
+        }
+    }
+
+    fun loadDeviceSyncStatus() {
+        val account = preferences.value.active?.takeIf { it != SAMPLE } ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { deviceSyncService.status(account) }.onSuccess { deviceSync.value = deviceSync.value.copy(status = it) }
+        }
+    }
+
+    fun previewSyncPackage(raw: String) {
+        val account = preferences.value.active?.takeIf { it != SAMPLE }
+        if (account == null) { deviceSync.value = deviceSync.value.copy(error = "Connect the package's GitHub account before importing."); return }
+        deviceSync.value = deviceSync.value.copy(busy = true, error = null, result = null, preview = null, packageText = raw)
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val (_, preview) = deviceSyncService.preview(raw, account)
+                deviceSync.value = deviceSync.value.copy(busy = false, preview = preview, error = null)
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { deviceSync.value = deviceSync.value.copy(busy = false, error = userMessage(e), preview = null, packageText = null) }
+        }
+    }
+
+    fun confirmSyncImport() {
+        val account = preferences.value.active?.takeIf { it != SAMPLE } ?: return
+        val current = deviceSync.value
+        val raw = current.packageText ?: return
+        val preview = current.preview ?: return
+        deviceSync.value = current.copy(busy = true, error = null)
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val result = deviceSyncService.import(raw, account, preview.packageId)
+                val status = deviceSyncService.status(account)
+                deviceSync.value = deviceSync.value.copy(busy = false, preview = null, packageText = null, error = null,
+                    result = "Import complete · ${result.added} added, ${result.updated} updated, ${result.deleted} deleted, ${result.conflicts} conflicts, ${result.skipped} skipped, ${result.dependencies} dependency issues.", status = status)
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { deviceSync.value = deviceSync.value.copy(busy = false, error = userMessage(e)) }
+        }
+    }
+
+    fun dismissSyncPreview() { deviceSync.value = deviceSync.value.copy(preview = null, packageText = null, error = null) }
+    fun dismissSyncMessage() { deviceSync.value = deviceSync.value.copy(result = null, error = null) }
+    fun setDeviceSyncError(message: String) { deviceSync.value = deviceSync.value.copy(busy = false, error = message) }
+
+    fun resolveSyncConflict(conflictId: String, keepImported: Boolean) {
+        val account = preferences.value.active?.takeIf { it != SAMPLE } ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                deviceSyncService.resolveConflict(conflictId, keepImported)
+                deviceSync.value = deviceSync.value.copy(result = "Conflict resolved. The other version remains in conflict history.",
+                    status = deviceSyncService.status(account), error = null)
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { deviceSync.value = deviceSync.value.copy(error = userMessage(e)) }
+        }
+    }
+
     fun action(after: () -> Unit = {}, onError: ((String) -> Unit)? = null, block: suspend TrackerStore.() -> Unit): Job = viewModelScope.launch {
         try { store.block(); after() }
         catch (e: CancellationException) { throw e }

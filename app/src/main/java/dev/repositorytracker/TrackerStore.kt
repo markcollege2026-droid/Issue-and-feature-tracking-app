@@ -13,6 +13,7 @@ import javax.inject.Singleton
 class TrackerStore @Inject internal constructor(private val db: TrackerDatabase, private val api: GithubApi,
     private val vault: GithubCredentials, private val settings: Settings, private val rotation: CredentialRefresh) {
     val dao get() = db.dao()
+    internal val database get() = db
     private val remote = Mutex()
     // Order account changes with refresh and publication; a queued operation rechecks its account.
     internal suspend fun <T> accountTransition(block: suspend () -> T): T = remote.withLock { block() }
