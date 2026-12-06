@@ -84,7 +84,7 @@ class SyncPackageTest {
         // A previous hash without a previous revision (or vice versa) is malformed ancestry.
         rejects(SyncPackageCodec.encode(pkg(listOf(env.copy(previousHash = syncContentHash(categoryJson))))))
         rejects(SyncPackageCodec.encode(pkg(listOf(env.copy(previousRevision = 1)))))
-        rejects(SyncPackageCodec.encode(pkg(listOf(env.copy(previousHash = "short", previousRevision = 1))))))
+        rejects(SyncPackageCodec.encode(pkg(listOf(env.copy(previousHash = "short", previousRevision = 1)))))
     }
 
     @Test fun plannerFastForwardsWhenRemoteDescendsFromLocalCurrent() {
