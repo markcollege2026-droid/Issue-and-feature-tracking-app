@@ -31,7 +31,11 @@ Debug always uses the public key. Release uses it only when `repoLedgerTestSigni
 - GitHub App user tokens (`ghu_`), refresh tokens (`ghr_`), and fine-grained PATs are encrypted with Android Keystore-backed AES-GCM. GitHub App credentials refresh when GitHub issued a refresh token; previously stored access-only credentials may need one reconnect. Sign-out and switching clear the previous account’s stored tokens, not its Room data. App data is not backed up to GitHub, and Android application backup is disabled.
 - **Authorize issue creation** in GitHub App mode requires a separate GitHub App with **Issues: Read and write** and the same account (`GITHUB_WRITE_CLIENT_ID` can prefill its public ID). Publishing is explicit. If GitHub’s response is inconclusive, sync can recover the issue link using an opaque marker included in the issue body. Another POST is blocked until the issue is linked or you deliberately enable a retry after checking GitHub.
 
-Database schema v2 retains `MIGRATION_1_2`: recognized bug severities are preserved and invalid values normalize to Medium. This version introduces no new schema or destructive upgrade.
+Database schema v2 retains `MIGRATION_1_2`: recognized bug severities are preserved and invalid values normalize to Medium. Schema v3 adds device-sync tables only (`MIGRATION_2_3`); existing tables and data are untouched and there is no destructive upgrade.
+
+## Device sync (manual transfer between devices)
+
+Without any server or Firebase, you can exchange your locally maintained workspace — categories, features, bugs and deletions — between two Android devices by file: **Workspace settings → Device sync → Export package**, transfer the JSON file, then **Import sync package** on the other device and confirm the merged preview. Repeat in reverse to sync both ways. Records keep stable IDs and revisions; simultaneous edits become conflicts that preserve both versions for review, and deletions propagate as tombstones. Synchronization identity is the immutable GitHub user ID and repository IDs, never the sign-in method or any credential, and packages never contain tokens. See [docs/device-sync.md](docs/device-sync.md) for the package format, merge rules, limitations and the future Firebase transport design, and the DSW rows in [docs/device-testing.md](docs/device-testing.md) for the physical two-device checklist (automated tests simulate two devices but do not replace it).
 
 ## Testing
 

@@ -48,6 +48,12 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
     var lastAuthorizationWasForWriting: Boolean = false
         private set
     val messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    // Device-to-device sync state. Packages are decoded and planned here; file IO stays in the UI.
+    val deviceStatus = MutableStateFlow(ExchangeStatus())
+    val deviceConflicts = MutableStateFlow<List<SyncConflict>>(emptyList())
+    val deviceSyncPreview = MutableStateFlow<Pair<SyncPackage, MergePlan>?>(null)
+    val deviceSyncBusy = MutableStateFlow(false)
+    val deviceSyncError = MutableStateFlow<String?>(null)
     private var authJob: Job? = null
     private var syncJob: Job? = null
     private var queuedIssue: Repo? = null
@@ -198,6 +204,91 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
         store.disconnect(id, writeOnly)
         updateAuthorization(if (writeOnly) id else null)
     }
+    suspend fun refreshDeviceSync(userId: Long? = preferences.value.active) {
+        if (userId == null || userId == SAMPLE) {
+            deviceStatus.value = ExchangeStatus()
+            deviceConflicts.value = emptyList()
+            return
+        }
+        try {
+            deviceStatus.value = deviceSync.exchangeStatus(userId)
+            deviceConflicts.value = deviceSync.openConflicts(userId)
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { /* Device sync status is supplementary; local work stays available. */ }
+    }
+    suspend fun createDeviceExport(): ExportedSyncPackage? {
+        val user = preferences.value.active
+        if (user == null || user == SAMPLE) {
+            messages.emit("Connect a GitHub account before exporting a sync package.")
+            return null
+        }
+        deviceSyncBusy.value = true
+        return try {
+            deviceSync.createExport(user).also { refreshDeviceSync(user) }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            messages.emit(userMessage(e))
+            null
+        } finally { deviceSyncBusy.value = false }
+    }
+    fun prepareDeviceImport(bytes: ByteArray) {
+        if (deviceSyncBusy.value) return
+        deviceSyncBusy.value = true
+        deviceSyncError.value = null
+        viewModelScope.launch {
+            val user = preferences.value.active
+            try {
+                if (user == null || user == SAMPLE) throw SyncRejectException("Connect a GitHub account before importing a sync package.")
+                val pkg = SyncPackageCodec.decodeBytes(bytes)
+                val plan = deviceSync.preview(pkg, user)
+                deviceSyncPreview.value = pkg to plan
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                val message = (e as? SyncRejectException)?.message ?: userMessage(e)
+                deviceSyncError.value = message
+                deviceSync.recordRejection(message)
+                messages.emit(message)
+            } finally { deviceSyncBusy.value = false }
+        }
+    }
+    fun confirmDeviceImport() {
+        val prepared = deviceSyncPreview.value ?: return
+        if (deviceSyncBusy.value) return
+        deviceSyncBusy.value = true
+        viewModelScope.launch {
+            val user = preferences.value.active
+            try {
+                if (user == null || user == SAMPLE) throw SyncRejectException("Connect a GitHub account before importing a sync package.")
+                val summary = deviceSync.importPackage(prepared.first, user)
+                deviceSyncPreview.value = null
+                messages.emit(deviceImportSummary(summary))
+                refreshDeviceSync(user)
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                val message = (e as? SyncRejectException)?.message ?: userMessage(e)
+                deviceSyncError.value = message
+                deviceSync.recordRejection(message)
+                messages.emit(message)
+            } finally { deviceSyncBusy.value = false }
+        }
+    }
+    fun dismissDeviceImport() {
+        deviceSyncPreview.value = null
+        deviceSyncError.value = null
+    }
+    fun resolveDeviceConflict(conflictId: String, keepLocal: Boolean) {
+        if (deviceSyncBusy.value) return
+        deviceSyncBusy.value = true
+        viewModelScope.launch {
+            try {
+                deviceSync.resolveConflict(conflictId, keepLocal)
+                messages.emit(if (keepLocal) "Kept this device's version. The other version is preserved in conflict history." else "Accepted the imported version. The other version is preserved in conflict history.")
+                refreshDeviceSync()
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { messages.emit(userMessage(e)) }
+            finally { deviceSyncBusy.value = false }
+        }
+    }
     fun sample() = action { back(); store.sample() }
     fun togglePulls(value: Boolean) = action { settings.includePulls(value) }
     fun toggleAuto(value: Boolean) = action { settings.automatic(value) }
@@ -210,4 +301,11 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
             if (e is GitFailure && e.status == 401) updateAuthorization()
         }
     }
+}
+
+internal fun deviceImportSummary(summary: ImportSummary): String = when {
+    summary.duplicatePackage -> "This package was already imported. Nothing was changed."
+    else -> "Import complete: ${summary.additions} new, ${summary.updates} updated, " +
+        "${summary.deletions} deletions, ${summary.conflictsCreated} conflicts, " +
+        "${summary.skipped} skipped, ${summary.problems} problems."
 }
