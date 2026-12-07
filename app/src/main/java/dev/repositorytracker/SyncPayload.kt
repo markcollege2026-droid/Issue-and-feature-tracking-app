@@ -25,6 +25,8 @@ const val SYNC_MAX_ANCESTORS_PER_RECORD = 128
 const val SYNC_MAX_ANCESTOR_ENTRIES = 20_000
 const val SYNC_MAX_TEXT = 500_000
 
+private val syncPlanTypes = setOf(ADD, REMOVE)
+
 /** Rejection of a sync package that must not be applied. The message is safe to show to the user. */
 class SyncRejectException(message: String) : Exception(message)
 
@@ -329,7 +331,8 @@ object SyncPackageCodec {
                 if (value.id != envelope.recordId || value.userId != envelope.gitHubUserId || value.repoId != envelope.gitHubRepositoryId) {
                     throw SyncRejectException("This sync package contains a category whose identity does not match its envelope.")
                 }
-                if (value.name.isBlank() || value.type.isBlank() || !value.nameKey.endsWith(":${categoryKey(value.name)}")) {
+                if (value.name.isBlank() || value.type !in syncPlanTypes ||
+                    value.nameKey != "${value.type}:${categoryKey(value.name)}") {
                     throw SyncRejectException("This sync package contains a malformed category record.")
                 }
                 checkTextLengths(value.name, value.nameKey, value.type)
@@ -342,7 +345,7 @@ object SyncPackageCodec {
                 if (value.id != envelope.recordId || value.userId != envelope.gitHubUserId || value.repoId != envelope.gitHubRepositoryId) {
                     throw SyncRejectException("This sync package contains a feature whose identity does not match its envelope.")
                 }
-                if (value.title.isBlank() || value.categoryId.isBlank() || value.type.isBlank()) {
+                if (value.title.isBlank() || value.categoryId.isBlank() || value.type !in syncPlanTypes) {
                     throw SyncRejectException("This sync package contains a malformed feature record.")
                 }
                 checkTextLengths(value.title, value.type, value.categoryId, value.description, value.difficulty,

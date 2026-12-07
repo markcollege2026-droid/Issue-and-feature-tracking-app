@@ -9,6 +9,10 @@ import org.junit.Test
 class SyncPackageTest {
     private val category = CategoryPayload("cat-1", 10, 42, "Timers", "Add:timers", ADD, 1, 1_000)
     private val categoryJson = categoryPayloadJson(category)
+    private val feature = Feature(
+        id = "feature-1", userId = 10, repoId = 42, title = "Timer feature", type = ADD,
+        categoryId = category.id, sortOrder = 1, createdAt = 1_000, updatedAt = 1_000
+    ).toPayload()
 
     private fun envelope(type: String, id: String, json: String, revision: Long = 1, baseRevision: Long = 0,
         baseHash: String? = null, userId: Long = 10, repoId: Long = 42, deleted: Boolean = false,
@@ -33,6 +37,54 @@ class SyncPackageTest {
         val decoded = SyncPackageCodec.decode(SyncPackageCodec.encode(pkg(listOf(envelope(SYNC_CATEGORY, category.id, categoryJson)))))
         assertEquals(1, decoded.records.size)
         assertEquals(category.id, decoded.records.single().recordId)
+    }
+
+    @Test fun supportedAddAndRemoveCategoryAndFeatureTypesAreAccepted() {
+        val removalCategory = category.copy(
+            id = "cat-remove", name = "Removal backlog", nameKey = "$REMOVE:${categoryKey("Removal backlog")}", type = REMOVE
+        )
+        val removalFeature = feature.copy(id = "feature-remove", type = REMOVE, categoryId = removalCategory.id)
+        val records = listOf(
+            envelope(SYNC_CATEGORY, category.id, categoryJson),
+            envelope(SYNC_CATEGORY, removalCategory.id, categoryPayloadJson(removalCategory)),
+            envelope(SYNC_FEATURE, feature.id, featurePayloadJson(feature)),
+            envelope(SYNC_FEATURE, removalFeature.id, featurePayloadJson(removalFeature))
+        )
+
+        // Encoding is serialization only; decode exercises the production package validator.
+        val decoded = SyncPackageCodec.decode(SyncPackageCodec.encode(pkg(records)))
+        assertEquals(ADD, decoded.records.first { it.recordId == category.id }.let { decodeCategoryPayload(it.payload!!).type })
+        assertEquals(REMOVE, decoded.records.first { it.recordId == removalCategory.id }.let { decodeCategoryPayload(it.payload!!).type })
+        assertEquals(ADD, decoded.records.first { it.recordId == feature.id }.let { decodeFeaturePayload(it.payload!!).type })
+        assertEquals(REMOVE, decoded.records.first { it.recordId == removalFeature.id }.let { decodeFeaturePayload(it.payload!!).type })
+        assertEquals(1, decoded.schemaVersion) // Existing schema-1 packages remain valid.
+    }
+
+    @Test fun malformedCategoryTypeAndNameKeysAreRejectedDuringDecode() {
+        val wrongPrefix = category.copy(nameKey = "$REMOVE:${categoryKey(category.name)}")
+        rejects(SyncPackageCodec.encode(pkg(listOf(
+            envelope(SYNC_CATEGORY, wrongPrefix.id, categoryPayloadJson(wrongPrefix))
+        ))))
+
+        val wrongNormalizedName = category.copy(nameKey = "${ADD}:timer")
+        rejects(SyncPackageCodec.encode(pkg(listOf(
+            envelope(SYNC_CATEGORY, wrongNormalizedName.id, categoryPayloadJson(wrongNormalizedName))
+        ))))
+
+        val unsupportedType = category.copy(type = "Archive", nameKey = "Archive:${categoryKey(category.name)}")
+        rejects(SyncPackageCodec.encode(pkg(listOf(
+            envelope(SYNC_CATEGORY, unsupportedType.id, categoryPayloadJson(unsupportedType))
+        ))))
+    }
+
+    @Test fun unsupportedFeatureAndEnvelopeRecordTypesAreRejectedDuringDecode() {
+        val unsupportedFeature = feature.copy(type = "Archive")
+        rejects(SyncPackageCodec.encode(pkg(listOf(
+            envelope(SYNC_FEATURE, unsupportedFeature.id, featurePayloadJson(unsupportedFeature))
+        ))))
+
+        val unsupportedRecord = envelope("task", category.id, categoryJson)
+        rejects(SyncPackageCodec.encode(pkg(listOf(unsupportedRecord))))
     }
 
     @Test fun corruptFutureDuplicateAndTamperedPackagesAreRejected() {
@@ -100,6 +152,8 @@ class SyncPackageTest {
             previousHash = fullHistory.first(), ancestorHashes = fullHistory)
         val boundaryPackage = pkg(listOf(boundaryEnvelope), schemaVersion = 2)
         val decodedBoundary = SyncPackageCodec.decode(SyncPackageCodec.encode(boundaryPackage))
+        assertEquals(2, decodedBoundary.schemaVersion)
+        assertEquals(SYNC_MAX_ANCESTORS_PER_RECORD, decodedBoundary.records.single().ancestorHashes.size)
         assertEquals(prunedBaseHash, decodedBoundary.records.single().baseHash)
         assertTrue(prunedBaseHash !in decodedBoundary.records.single().ancestorHashes)
         rejects(SyncPackageCodec.encode(pkg(listOf(boundaryEnvelope.copy(baseHash = "g".repeat(64))), schemaVersion = 2)))

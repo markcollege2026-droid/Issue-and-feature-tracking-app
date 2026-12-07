@@ -1,7 +1,7 @@
 name: Android local test APK
 on:
   push:
-    branches: [arena/5d71cd70-issue-and-feature-tracking-app]
+    branches: [arena/b6b344a0-issue-and-feature-tracking-app]
   pull_request:
     branches: [main]
   workflow_dispatch:
