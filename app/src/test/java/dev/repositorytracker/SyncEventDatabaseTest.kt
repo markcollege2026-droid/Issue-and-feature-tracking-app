@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.room.Room
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteOpenHelper
+import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -92,6 +94,9 @@ class SyncEventDatabaseTest {
         assertEquals(1, db.dao().categories(20).first().size)
         // Existing category primary IDs remain globally unique; multiple scoped source IDs are tested separately.
         assertTrue(runCatching { db.dao().saveFeatures(listOf(feature.copy(id = "invalid", categoryId = "missing"))) }.isFailure)
+        assertTrue(runCatching {
+            db.openHelper.writableDatabase.execSQL("INSERT INTO categories (id, userId, repoId, name, nameKey, type, sortOrder, createdAt) VALUES ('other', 10, 42, 'Timers', 'Add:timers', 'Add', 1, 1)")
+        }.isFailure)
         db.close()
     }
 
@@ -104,7 +109,19 @@ class SyncEventDatabaseTest {
         db = open(name, fail)
         assertTrue(runCatching { db.openHelper.writableDatabase }.isFailure)
         db.close()
-        // The second open would fail Room validation if the first transaction left a partial upgrade.
+        val helper = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(context).name(name)
+                .callback(object : SupportSQLiteOpenHelper.Callback(5) {
+                    override fun onCreate(db: SupportSQLiteDatabase) = Unit
+                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                }).build()
+        )
+        val sql = helper.writableDatabase
+        assertEquals(5, sql.version)
+        sql.query("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'sync_events'").use { cursor ->
+            assertTrue(cursor.moveToFirst()); assertEquals(0, cursor.getInt(0))
+        }
+        helper.close()
         db = open(name)
         assertEquals(6, db.openHelper.writableDatabase.version)
         assertTrue(snapshot(db).values.all { it.isEmpty() })
