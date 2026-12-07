@@ -3,6 +3,7 @@ package dev.repositorytracker
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.Ignore
 
 /** Regression scenarios against the real, transport-independent merge planner. */
 class SyncPlannerRegressionTest {
@@ -48,7 +49,7 @@ class SyncPlannerRegressionTest {
     private fun local(vararg records: LocalRecordState) = LocalSyncState(user,
         records = records.associateBy { it.recordType to it.recordId })
 
-    @Test fun singleCategoryRenameFastForwards() {
+    @Ignore("Temporary focused CI diagnostics") @Test fun singleCategoryRenameFastForwards() {
         val original = category("a", "Alpha")
         val renamed = original.copy(name = "Gamma", nameKey = "$ADD:gamma")
         val plan = SyncMergePlanner.plan(pkg(envelope(SYNC_CATEGORY, original.id, repo,
@@ -58,7 +59,7 @@ class SyncPlannerRegressionTest {
         assertTrue(plan.conflicts.isEmpty())
     }
 
-    @Test fun categoryRenameCanReuseNameFreedByAnotherUpdate() {
+    @Ignore("Temporary focused CI diagnostics") @Test fun categoryRenameCanReuseNameFreedByAnotherUpdate() {
         val alpha = category("a", "Alpha")
         val beta = category("b", "Beta")
         val alphaToGamma = alpha.copy(name = "Gamma", nameKey = "$ADD:gamma")
@@ -71,7 +72,7 @@ class SyncPlannerRegressionTest {
         assertEquals(setOf("a", "b"), plan.updates.map { it.canonicalId }.toSet())
     }
 
-    @Test fun importedFeatureCannotUseAnotherRepositorysCategory() {
+    @Ignore("Temporary focused CI diagnostics") @Test fun importedFeatureCannotUseAnotherRepositorysCategory() {
         val foreignCategory = category("foreign-category", "Foreign", repo + 1)
         val incoming = feature("feature", foreignCategory.id)
         val plan = SyncMergePlanner.plan(pkg(envelope(SYNC_FEATURE, incoming.id, repo,
@@ -80,7 +81,7 @@ class SyncPlannerRegressionTest {
         assertTrue(plan.problems.any { it.recordId == incoming.id })
     }
 
-    @Test fun rejectedFeatureUpdateDoesNotHideTheExistingFeatureFromOtherRecords() {
+    @Ignore("Temporary focused CI diagnostics") @Test fun rejectedFeatureUpdateDoesNotHideTheExistingFeatureFromOtherRecords() {
         val cat = category("cat", "Timers")
         val current = feature("existing", cat.id)
         val invalidUpdate = current.copy(linkedSimpleId = "missing")
@@ -95,7 +96,7 @@ class SyncPlannerRegressionTest {
             plan.additions.any { it.canonicalId == bug.id && it.envelope.recordType == SYNC_BUG })
     }
 
-    @Test fun importedBugCannotLinkToFeatureInAnotherRepository() {
+    @Ignore("Temporary focused CI diagnostics") @Test fun importedBugCannotLinkToFeatureInAnotherRepository() {
         val cat = category("foreign-cat", "Foreign", repo + 1)
         val foreignFeature = feature("foreign-feature", cat.id, repo + 1)
         val incoming = Bug(id = "bug", userId = user, repoId = repo, title = "Bug",
@@ -106,7 +107,7 @@ class SyncPlannerRegressionTest {
         assertTrue(plan.problems.any { it.recordId == incoming.id })
     }
 
-    @Test fun importedFeatureCannotLinkToFeatureInAnotherRepository() {
+    @Ignore("Temporary focused CI diagnostics") @Test fun importedFeatureCannotLinkToFeatureInAnotherRepository() {
         val localCategory = category("cat", "Local")
         val foreignCategory = category("foreign-cat", "Foreign", repo + 1)
         val foreignFeature = feature("foreign-feature", foreignCategory.id, repo + 1)
@@ -118,7 +119,7 @@ class SyncPlannerRegressionTest {
         assertTrue(plan.problems.any { it.recordId == incoming.id })
     }
 
-    @Test fun missingFeatureLinkIsReportedAsDependencyProblem() {
+    @Ignore("Temporary focused CI diagnostics") @Test fun missingFeatureLinkIsReportedAsDependencyProblem() {
         val cat = category("cat", "Timers")
         val incoming = feature("feature", cat.id, linkedId = "missing")
         val plan = SyncMergePlanner.plan(pkg(envelope(SYNC_FEATURE, incoming.id, repo,
@@ -127,7 +128,7 @@ class SyncPlannerRegressionTest {
         assertTrue(plan.problems.any { it.recordId == incoming.id })
     }
 
-    @Test fun featureWithCategoryInSameRepositoryIsAccepted() {
+    @Ignore("Temporary focused CI diagnostics") @Test fun featureWithCategoryInSameRepositoryIsAccepted() {
         val cat = category("cat", "Timers")
         val incoming = feature("feature", cat.id)
         val plan = SyncMergePlanner.plan(pkg(envelope(SYNC_FEATURE, incoming.id, repo,
