@@ -345,6 +345,29 @@ class DeviceSyncRegressionTest {
         assertEquals(1, b.dao.categories(USER).first().size)
     }
 
+    @Test fun identicalHigherRevisionDoesNotInvalidateSubsequentExport() = runBlocking {
+        val category = a.category("Timers")
+        a.sendTo(b)
+        a.store.rename(category, "Temporary")
+        a.store.rename(category, "Timers")
+        val incoming = a.sync.exportPackage(USER)
+        b.sync.importPackage(incoming, USER)
+        val meta = b.db.syncDao().meta(SYNC_CATEGORY, category.id)!!
+        assertTrue(meta.baseRevision <= meta.revision)
+        assertNotNull(b.sync.exportPackage(USER).records.single { it.recordId == category.id })
+    }
+
+    @Test fun delayedIntermediateVersionMustNotUndoRepeatedContent() = runBlocking {
+        val category = a.category("Timers")
+        a.sendTo(b)
+        a.store.rename(category, "Temporary")
+        val intermediate = a.sync.exportPackage(USER)
+        a.store.rename(category, "Timers")
+        b.sync.importPackage(a.sync.exportPackage(USER), USER)
+        b.sync.importPackage(intermediate, USER)
+        assertEquals("Timers", b.db.syncDao().categoryById(category.id)!!.name)
+    }
+
     companion object {
         private const val USER = 10L
         private const val REPO = 42L
