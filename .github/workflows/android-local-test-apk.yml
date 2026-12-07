@@ -1,0 +1,224 @@
+name: Android local test APK
+on:
+  push:
+    branches: [arena/b6b344a0-issue-and-feature-tracking-app]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  broker:
+    name: OAuth broker contract tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s oauth-broker -v
+  android-ui:
+    name: Android emulator instrumentation
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-read-only: true
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+          log-accepted-android-sdk-licenses: false
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          profile: pixel_2
+          disable-animations: true
+          script: bash .github/scripts/android-instrumentation.sh
+      - name: Report instrumentation outcomes
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          cases = [case for p in Path('app/build/outputs/androidTest-results').rglob('*.xml') for case in ET.parse(p).getroot().iter('testcase')]
+          failures = sum(case.find('failure') is not None or case.find('error') is not None for case in cases)
+          skipped = sum(case.find('skipped') is not None for case in cases)
+          for case in cases:
+              failure = case.find('failure')
+              if failure is None:
+                  failure = case.find('error')
+              if failure is not None:
+                  reason = (failure.get('message') or failure.text or 'No failure details').strip().splitlines()[:5]
+                  message = f"{case.get('name')}: " + ' | '.join(reason)
+                  print('::error::' + message.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')[:1200])
+          print(f'::notice::Android instrumentation: tests={len(cases)}, failures={failures}, skipped={skipped}')
+          assert len(cases) >= 2, 'Instrumentation did not run the required tests'
+          assert failures == skipped == 0
+          PY
+      - name: Upload instrumentation reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-instrumentation-reports
+          path: |
+            app/build/reports/androidTests/connected/
+            app/build/outputs/androidTest-results/connected/
+            ${{ runner.temp }}/connected-android-test.log
+          if-no-files-found: ignore
+  local-test-apk:
+    name: Test APK (${{ matrix.build }})
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [primary, independent]
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      REPO_LEDGER_OAUTH_HOST: ${{ vars.REPO_LEDGER_OAUTH_HOST }}
+      GITHUB_READ_CLIENT_ID: ${{ vars.GITHUB_READ_CLIENT_ID }}
+      GITHUB_WRITE_CLIENT_ID: ${{ vars.GITHUB_WRITE_CLIENT_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' || matrix.build == 'independent' }}
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
+      - name: Test unit-test report diagnostics
+        run: python3 -m unittest discover -s .github/scripts -v
+      - name: Unit tests and lint
+        shell: bash
+        run: |
+          out="$RUNNER_TEMP/quality-checks.log"
+          reports=app/build/test-results/testReleaseUnitTest
+          if ./gradlew --no-daemon --continue :app:testReleaseUnitTest :app:lintRelease 2>&1 | tee "$out"; then
+            python3 .github/scripts/report-unit-tests.py "$reports"
+          else
+            grep -E '^e: |^> Task .* FAILED| > .* FAILED|^ERROR' "$out" | head -15 | while IFS= read -r line; do
+              echo "::error::${line//%/%25}"
+            done || true
+            python3 .github/scripts/report-unit-tests.py "$reports" || true
+            exit 1
+          fi
+      - name: Assemble with the persistent public test key
+        run: ./gradlew --no-daemon --no-build-cache -PrepoLedgerTestSigning=true :app:assembleRelease :app:assembleDebug
+      - name: Verify both APK signatures and release debuggability
+        shell: bash
+        run: |
+          expected="$(cat signing/test-cert.sha256)"
+          for variant in release debug; do
+            apk="app/build/outputs/apk/$variant/app-$variant.apk"
+            test -s "$apk"
+            test "$(apkanalyzer manifest application-id "$apk")" = dev.repositorytracker
+            test "$(apkanalyzer manifest version-code "$apk")" = 5
+            test "$(apkanalyzer manifest version-name "$apk")" = 1.4.0
+            test "$(apkanalyzer manifest min-sdk "$apk")" = 26
+            test "$(apkanalyzer manifest target-sdk "$apk")" = 35
+            out="$("$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$apk")"
+            actual="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' <<< "$out")"
+            if [[ "$actual" != "$expected" ]]; then
+              echo "::error::$variant APK does not match the expected public test certificate."
+              exit 1
+            fi
+            echo "$variant certificate SHA-256: $actual"
+          done
+          test "$(apkanalyzer manifest debuggable app/build/outputs/apk/release/app-release.apk)" = false
+      - name: Verify AppLock exemption in the merged and packaged manifests
+        shell: bash
+        run: |
+          apk=app/build/outputs/apk/release/app-release.apk
+          apkanalyzer manifest print "$apk" > "$RUNNER_TEMP/packaged-manifest.xml"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump xmltree --file AndroidManifest.xml "$apk" > "$RUNNER_TEMP/packaged-manifest.tree"
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import os
+          import re
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          android = "http://schemas.android.com/apk/res/android"
+          marker = "dev.pranav.applock.AUTOLOCK_EXEMPT"
+          temp = Path(sys.argv[1])
+          manifests = {
+              "Source": Path("app/src/main/AndroidManifest.xml"),
+              "Merged release": Path("app/build/intermediates/merged_manifests/release/processReleaseManifest/AndroidManifest.xml"),
+              "Packaged APK": temp / "packaged-manifest.xml",
+          }
+          for label, path in manifests.items():
+              root = ET.parse(path).getroot()
+              matches = [node for node in root.iter("meta-data") if node.get(f"{{{android}}}name") == marker]
+              if (len(matches) != 1 or matches != root.findall(f"./application/meta-data[@{{{android}}}name='{marker}']")
+                  or matches[0].get(f"{{{android}}}value") != "true" or f"{{{android}}}resource" in matches[0].attrib):
+                  sys.exit(f"{label} manifest must contain exactly one application-level {marker}=true declaration.")
+              print(f"{label} manifest: verified {marker}=true under <application>.")
+
+          # Verify packaged callback wiring; this is not Android domain association verification.
+          host = os.environ.get("REPO_LEDGER_OAUTH_HOST", "").strip()
+          app = ET.parse(manifests["Packaged APK"]).getroot().find("application")
+          attr = lambda name: f"{{{android}}}{name}"
+          receivers = [a for a in app.findall("activity") if a.get(attr("name")) in
+                       (".OAuthReturnActivity", "dev.repositorytracker.OAuthReturnActivity")]
+          assert len(receivers) == 1, "Missing packaged OAuth callback activity"
+          receiver = receivers[0]
+          assert receiver.get(attr("enabled")) == str(bool(host)).lower(), "Unexpected callback enablement"
+          filters = receiver.findall("intent-filter")
+          assert len(filters) == 1 and filters[0].get(attr("autoVerify")) == "true", "Unexpected callback filter"
+          assert any(data.get(attr("scheme")) == "https" and data.get(attr("path")) == "/oauth/return"
+                     and data.get(attr("host")) == (host or "repo-ledger.invalid") for data in filters[0].findall("data")), "Unexpected callback origin/path"
+          print("Packaged OAuth callback: " + ("configured HTTPS host; association not tested" if host else "disabled (no host configured)"))
+
+          # AAPT2 prints a compiled Boolean as unquoted true; a string is quoted.
+          tree = (temp / "packaged-manifest.tree").read_text()
+          metadata = re.findall(r"(?m)^ *E: meta-data\b[^\n]*\n((?: +A: [^\n]*\n)+)", tree)
+          name = rf'{re.escape(android)}:name\(0x[0-9a-fA-F]+\)="{re.escape(marker)}"'
+          value = rf'{re.escape(android)}:value\(0x[0-9a-fA-F]+\)=true(?: \(Raw: "true"\))?$'
+          if not any(re.search(name, block) and re.search(value, block, re.M) for block in metadata):
+              sys.exit(f"Packaged {marker} is not a compiled Boolean true.")
+          print("Packaged APK: verified compiled Boolean true, not a string.")
+          PY
+      - name: Upload signed release and debug APKs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: github-tracker-test-apks-1.4.0-5-${{ matrix.build }}
+          path: |
+            app/build/outputs/apk/release/app-release.apk
+            app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      - name: Upload unit test and lint reports
+        if: ${{ always() && matrix.build == 'primary' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-test-reports
+          path: |
+            app/build/reports/lint-results-release.*
+            app/build/reports/tests/testReleaseUnitTest/
+            app/build/test-results/testReleaseUnitTest/TEST-*.xml
+          if-no-files-found: ignore

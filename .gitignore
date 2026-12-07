@@ -1,0 +1,26 @@
+.gradle/
+.kotlin/
+.idea/
+**/build/
+local.properties
+*.iml
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.pems
+*.pem
+*.key
+*signing*.properties
+release.keystore*
+
+# Sole intentional public test fixture; real signing keys stay ignored.
+!/signing/repo-ledger-test.p12
+
+# Local OAuth broker runtime files and secrets
+__pycache__/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+.env

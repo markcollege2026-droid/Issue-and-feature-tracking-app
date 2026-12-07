@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">Repo Ledger</string>
+    <color name="launcher_background">#24213E</color>
+    <style name="Theme.Tracker" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+</resources>
