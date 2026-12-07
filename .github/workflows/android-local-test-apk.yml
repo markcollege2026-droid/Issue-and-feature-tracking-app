@@ -129,8 +129,12 @@ jobs:
             exit 1
           fi
       - name: Assemble with the persistent public test key
+        id: assemble_apks
+        if: ${{ !cancelled() }}
         run: ./gradlew --no-daemon --no-build-cache -PrepoLedgerTestSigning=true :app:assembleRelease :app:assembleDebug
       - name: Verify both APK signatures and release debuggability
+        id: verify_apks
+        if: ${{ !cancelled() && steps.assemble_apks.outcome == 'success' }}
         shell: bash
         run: |
           expected="$(cat signing/test-cert.sha256)"
@@ -152,6 +156,8 @@ jobs:
           done
           test "$(apkanalyzer manifest debuggable app/build/outputs/apk/release/app-release.apk)" = false
       - name: Verify AppLock exemption in the merged and packaged manifests
+        id: verify_manifests
+        if: ${{ !cancelled() && steps.assemble_apks.outcome == 'success' }}
         shell: bash
         run: |
           apk=app/build/outputs/apk/release/app-release.apk
@@ -205,6 +211,7 @@ jobs:
           print("Packaged APK: verified compiled Boolean true, not a string.")
           PY
       - name: Upload signed release and debug APKs
+        if: ${{ !cancelled() && steps.assemble_apks.outcome == 'success' && steps.verify_apks.outcome == 'success' && steps.verify_manifests.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: github-tracker-test-apks-1.4.0-5-${{ matrix.build }}
