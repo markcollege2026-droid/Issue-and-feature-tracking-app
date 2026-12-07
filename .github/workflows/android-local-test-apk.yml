@@ -223,7 +223,12 @@ jobs:
         if: ${{ always() && matrix.build == 'primary' }}
         run: |
           schema="$(gzip -c app/schemas/dev.repositorytracker.TrackerDatabase/6.json | base64 -w0)"
-          echo "::notice title=Room schema::ROOM_SCHEMA_GZIP_BASE64=$schema"
+          part=0
+          while [[ -n "$schema" ]]; do
+            part=$((part + 1))
+            echo "::notice title=Room schema $part::ROOM_SCHEMA_PART_${part}=${schema:0:2500}"
+            schema="${schema:2500}"
+          done
       - name: Upload generated Room schema
         if: ${{ always() && matrix.build == 'primary' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
