@@ -535,6 +535,18 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
                 incomingCategories.any { it.id != id && it.userId == category.userId && it.repoId == category.repoId && it.nameKey == category.nameKey }
             if (renamed || replaced) dao.saveCategory(category.copy(nameKey = "sync-temporary:${uuid()}"))
         }
+        // Bug deletions have no incoming FK dependents. Free a tracked issue's unique key
+        // before inserting a distinct replacement, without losing its tombstone.
+        val newBugIssues = planned.filter { it.envelope.recordType == SYNC_BUG }
+            .map { decodeBugPayloadJson(it.payloadJson) }
+        val earlyBugDeletions = plan.deletions.filter { deletion ->
+            if (deletion.envelope.recordType != SYNC_BUG) false else {
+                val old = decodeBugPayloadJson(deletion.payloadJson)
+                old.issueId != null && newBugIssues.any { it.id != old.id && it.userId == old.userId &&
+                    it.repoId == old.repoId && it.issueId == old.issueId }
+            }
+        }
+        for (deletion in earlyBugDeletions) applyTombstoneLocked(deletion, at)
         val order = mapOf(SYNC_CATEGORY to 0, SYNC_FEATURE to 1, SYNC_BUG to 2)
         for (item in planned.sortedBy { order[it.envelope.recordType] ?: 9 }) {
             upsertPayloadLocked(item.envelope.recordType, item.payloadJson)
@@ -547,7 +559,7 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
                 ancestorHashesJson = encodeAncestorHashes(lineageFromEnvelope(item.envelope))))
             syncDao.deleteTombstone(item.envelope.recordType, item.canonicalId)
         }
-        val tombstones = (plan.deletions + plan.tombstoneStores)
+        val tombstones = (plan.deletions.filterNot { it in earlyBugDeletions } + plan.tombstoneStores)
             .sortedBy { mapOf(SYNC_BUG to 0, SYNC_FEATURE to 1, SYNC_CATEGORY to 2)[it.envelope.recordType] ?: 9 }
         for (tomb in tombstones) applyTombstoneLocked(tomb, at)
         for (conflict in plan.conflicts) {

@@ -108,9 +108,17 @@ object SyncMergePlanner {
         fun canonicalId(envelope: SyncEnvelope): String {
             remap[envelope.recordType to envelope.recordId]?.let { return it }
             val payload = envelope.payload ?: return envelope.recordId
+            // A tombstone must never identify a new live record merely by a reused key.
+            if (envelope.deleted) {
+                remap[envelope.recordType to envelope.recordId] = envelope.recordId
+                return envelope.recordId
+            }
             val canonical = when (envelope.recordType) {
                 SYNC_BUG -> runCatching { decodeBugPayload(payload) }.getOrNull()?.let { bug ->
-                    bug.issueId?.let { localBugsByIssue["${bug.userId}:${bug.repoId}:$it"] }?.recordId
+                    bug.issueId?.let { localBugsByIssue["${bug.userId}:${bug.repoId}:$it"] }
+                        ?.takeUnless { existing -> pkg.tombstones.any { tomb ->
+                            tomb.recordType == SYNC_BUG && tomb.recordId == existing.recordId
+                        } }?.recordId
                 }
                 else -> null
             }

@@ -69,7 +69,9 @@ name happens to match.
 Record identity is the existing local UUID for categories, features and bugs. Category names
 are not identity: independently created categories with the same name are not silently merged.
 Such a collision blocks the import and requires review. Tracked bugs may still reconcile by
-scoped GitHub issue ID; schema-2 remapped ancestry has known limitations.
+scoped GitHub issue ID; schema-2 remapped ancestry has known limitations. A package may contain a
+new live record and an older tombstone with the same natural key. Older schema-2 installations
+reject such files as conflicting; upgrade the receiving installation before importing them.
 
 ## Package format (schema version 2; schema-1 imports supported)
 

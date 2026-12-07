@@ -3,6 +3,7 @@ package dev.repositorytracker
 import android.app.Application
 import android.content.Context
 import androidx.room.Room
+import androidx.room.withTransaction
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
 import androidx.work.testing.WorkManagerTestInitHelper
@@ -298,6 +299,39 @@ class DeviceSyncRegressionTest {
         assertNotNull(b.dao.feature(feature.id))
         assertEquals(feature.id, b.dao.bug(localBug.id)!!.linkedItemId)
         assertNull(b.db.syncDao().importById(pkg.packageId))
+    }
+
+    @Test fun replacementAndOldTombstoneImportWithoutDeletingReplacement() = runBlocking {
+        val old = a.category("Timers")
+        val target = a.category("Other")
+        val feature = a.feature(old)
+        a.sendTo(b)
+        a.store.merge(old, target)
+        val replacement = a.category("Timers")
+        val exported = a.sync.exportPackage(USER)
+        val summary = b.sync.importPackage(exported, USER)
+        assertFalse(summary.blocked)
+        assertNull(b.db.syncDao().categoryById(old.id))
+        assertNotNull(b.db.syncDao().categoryById(replacement.id))
+        assertEquals(target.id, b.dao.feature(feature.id)!!.categoryId)
+        assertNotNull(b.db.syncDao().tombstone(SYNC_CATEGORY, old.id))
+    }
+
+    @Test fun replacementTrackedBugDoesNotAliasOrDeleteNewRecord() = runBlocking {
+        val old = Bug(userId = USER, repoId = REPO, title = "Old", issueId = 777, issueNumber = 9)
+        a.store.saveBug(old)
+        a.sendTo(b)
+        a.db.withTransaction {
+            a.store.syncRecorder.tombstoneBug(a.dao.bug(old.id)!!)
+            a.db.syncDao().deleteBugById(old.id)
+        }
+        val replacement = Bug(userId = USER, repoId = REPO, title = "New", issueId = 777, issueNumber = 9)
+        a.store.saveBug(replacement)
+        val summary = b.sync.importPackage(a.sync.exportPackage(USER), USER)
+        assertFalse(summary.blocked)
+        assertNull(b.dao.bug(old.id))
+        assertEquals("New", b.dao.bug(replacement.id)!!.title)
+        assertNotNull(b.db.syncDao().tombstone(SYNC_BUG, old.id))
     }
 
     companion object {

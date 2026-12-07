@@ -252,20 +252,8 @@ object SyncPackageCodec {
             if (seenRecords.contains(envelope.recordType to envelope.recordId)) {
                 throw SyncRejectException("This sync package contains a record that is both present and deleted.")
             }
-            when (envelope.recordType) {
-                SYNC_CATEGORY -> {
-                    val category = decodeCategoryPayload(envelope.payload!!)
-                    val key = "${category.userId}:${category.repoId}:${category.nameKey}"
-                    if (!categoryNameKeys.add(key)) throw SyncRejectException("This sync package contains conflicting categories.")
-                }
-                SYNC_BUG -> {
-                    val bug = decodeBugPayload(envelope.payload!!)
-                    if (bug.issueId != null) {
-                        val key = "${bug.userId}:${bug.repoId}:${bug.issueId}"
-                        if (!bugIssues.add(key)) throw SyncRejectException("This sync package contains conflicting tracked GitHub issues.")
-                    }
-                }
-            }
+            // Natural keys are unique among live rows only. Historical tombstones may
+            // share a former category name or tracked issue with a later new identity.
         }
         if (syncJson.encodeToString(pkg).toByteArray(Charsets.UTF_8).size > SYNC_MAX_PACKAGE_BYTES) {
             throw SyncRejectException("This sync package is too large to export or import safely.")
