@@ -234,6 +234,7 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
             throw SyncRejectException("This package belongs to a different GitHub account and cannot be imported into this workspace.")
         }
         return db.withTransaction {
+            validateExistingImportLocked(pkg, targetUserId)
             validateGlobalOwnershipLocked(pkg)
             SyncMergePlanner.plan(pkg, loadLocalStateLocked(targetUserId))
         }
@@ -254,9 +255,7 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
             throw SyncRejectException("This package belongs to a different GitHub account and cannot be imported into this workspace.")
         }
         return db.withTransaction {
-            val previousImport = syncDao.importById(pkg.packageId)
-            if (previousImport != null && previousImport.gitHubUserId != targetUserId)
-                throw SyncRejectException("This package identifier belongs to a different account.")
+            val previousImport = validateExistingImportLocked(pkg, targetUserId)
             validateGlobalOwnershipLocked(pkg)
             // Plan before repair, using the same in-memory synthesis as preview. Both steps
             // run in the write transaction, so an approved plan cannot become stale while applied.
@@ -413,6 +412,19 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
             syncDao.saveConflictResolved(conflict.copy(status = SyncConflict.RESOLVED,
                 resolution = if (keepLocal) SyncConflict.KEPT_LOCAL else SyncConflict.ACCEPTED_REMOTE, resolvedAt = at))
         }
+    }
+
+    /** Bind new import IDs to canonical package content. This digest is not authentication. */
+    private suspend fun validateExistingImportLocked(pkg: SyncPackage, targetUserId: Long): SyncImport? {
+        val previous = syncDao.importById(pkg.packageId) ?: return null
+        if (previous.gitHubUserId != targetUserId)
+            throw SyncRejectException("This package identifier belongs to a different account.")
+        val storedDigest = previous.summary.split(';').firstOrNull { it.startsWith("digest=") }?.removePrefix("digest=")
+        if (storedDigest != null && storedDigest != syncContentHash(SyncPackageCodec.encode(pkg)))
+            throw SyncRejectException("This package identifier was already used for different contents.")
+        // Historical imports have no digest; keep their existing duplicate behavior rather than
+        // inventing a digest or replaying an unknown previously applied package.
+        return previous
     }
 
     /** Workspace IDs and derived-link source IDs are globally keyed, not account-keyed. */
@@ -589,7 +601,8 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
             plan.deletionCount, plan.conflicts.size, plan.skipped.size, plan.problems.size)
         syncDao.saveImport(SyncImport(pkg.packageId, pkg.sourceDeviceId, targetUserId, pkg.schemaVersion, at,
             "additions=${summary.additions};updates=${summary.updates};deletions=${summary.deletions};" +
-                "conflicts=${summary.conflictsCreated};skipped=${summary.skipped};problems=${summary.problems}"))
+                "conflicts=${summary.conflictsCreated};skipped=${summary.skipped};problems=${summary.problems};" +
+                "digest=${syncContentHash(SyncPackageCodec.encode(pkg))}"))
         val state = syncDao.state() ?: SyncStateRow()
         syncDao.saveState(state.copy(lastImportAt = at, lastImportPackageId = pkg.packageId,
             lastRejectedAt = 0, lastRejection = null))

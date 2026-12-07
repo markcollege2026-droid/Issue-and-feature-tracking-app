@@ -25,7 +25,9 @@ conflicts that preserve both versions for your review.
    review the preview, and confirm **Import and merge**.
 4. Later, do the same in reverse: export on B, import on A.
 
-Re-importing the same package is safe: it is recognised by its package ID and changes nothing.
+Re-importing a completed package is a no-op. New import records also bind the package ID to a
+canonical content digest and reject reuse with different contents; older import records lack that
+digest and retain their legacy duplicate behavior. A digest detects changes, not the sender's identity.
 
 ## What synchronizes
 

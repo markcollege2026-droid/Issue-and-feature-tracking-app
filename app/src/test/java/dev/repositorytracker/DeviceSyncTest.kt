@@ -190,9 +190,17 @@ class DeviceSyncTest {
         a.addFeature(categoryA, "From A")
         val categoryB = b.addCategory()
         b.addFeature(categoryB, "From B")
-        a.exportTo(b)
+        // Equal names are not proof that two independently created categories are the
+        // same identity. The blocked file must not discard either device's local work.
+        val blocked = a.exportTo(b)
+        assertTrue(blocked.blocked)
+        assertEquals(setOf("From A"), a.featureTitles())
+        assertEquals(setOf("From B"), b.featureTitles())
+        b.store.rename(categoryB, "B timers")
+        val imported = a.exportTo(b)
+        assertFalse(imported.blocked)
         assertEquals(setOf("From A", "From B"), b.featureTitles())
-        assertEquals(1, b.dao.categories(USER).first().count { it.name == "Timers" })
+        assertEquals(setOf("Timers", "B timers"), b.dao.categories(USER).first().map { it.name }.toSet())
         b.exportTo(a)
         assertEquals(setOf("From A", "From B"), a.featureTitles())
     }

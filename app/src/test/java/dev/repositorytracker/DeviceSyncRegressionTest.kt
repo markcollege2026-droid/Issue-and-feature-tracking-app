@@ -334,6 +334,17 @@ class DeviceSyncRegressionTest {
         assertNotNull(b.db.syncDao().tombstone(SYNC_BUG, old.id))
     }
 
+    @Test fun reusedPackageIdWithDifferentContentsIsRejected() = runBlocking {
+        val category = a.category("Timers")
+        a.feature(category)
+        val pkg = a.sync.exportPackage(USER)
+        b.sync.importPackage(pkg, USER)
+        val changed = pkg.copy(createdAt = pkg.createdAt + 1)
+        assertTrue(runCatching { b.sync.preview(changed, USER) }.exceptionOrNull() is SyncRejectException)
+        assertTrue(runCatching { b.sync.importPackage(changed, USER) }.exceptionOrNull() is SyncRejectException)
+        assertEquals(1, b.dao.categories(USER).first().size)
+    }
+
     companion object {
         private const val USER = 10L
         private const val REPO = 42L

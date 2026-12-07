@@ -33,6 +33,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
@@ -150,8 +152,11 @@ fun DeviceSyncSection(vm: LedgerViewModel, user: User) {
                                 style = MaterialTheme.typography.bodySmall)
                             Text("Imported: ${conflictSummary(conflict.recordType, conflict.remotePayloadJson, conflict.remoteDeleted)}",
                                 style = MaterialTheme.typography.bodySmall)
-                            Text("Imported change: ${date(conflict.remoteModifiedAt)}",
+                            Text("This device: ${conflictTime(conflict.localModifiedAt)} · Imported: ${conflictTime(conflict.remoteModifiedAt)}",
                                 style = MaterialTheme.typography.bodySmall)
+                            conflictDifferences(conflict.localPayloadJson, conflict.remotePayloadJson).forEach { difference ->
+                                Text(difference, style = MaterialTheme.typography.bodySmall)
+                            }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(onClick = { vm.resolveDeviceConflict(conflict.id, true) }, enabled = !busy) {
                                     Text("Keep this device's")
@@ -253,4 +258,19 @@ private fun conflictSummary(recordType: String, payloadJson: String?, deleted: B
             else -> decodeFeaturePayloadJson(payloadJson).let { "${it.title} · ${it.status}" }
         }
     }.getOrDefault("Record contents unavailable")
+}
+
+private fun conflictTime(value: Long): String = if (value > 0) date(value) else "time unknown"
+
+/** Present changed fields from the immutable conflict snapshots, never log private notes. */
+internal fun conflictDifferences(localJson: String?, remoteJson: String?): List<String> {
+    if (localJson == null || remoteJson == null) return emptyList()
+    val local = runCatching { syncJson.parseToJsonElement(localJson).jsonObject }.getOrNull() ?: return emptyList()
+    val remote = runCatching { syncJson.parseToJsonElement(remoteJson).jsonObject }.getOrNull() ?: return emptyList()
+    fun display(value: kotlinx.serialization.json.JsonElement?): String {
+        val text = (value as? JsonPrimitive)?.content ?: value?.toString() ?: "—"
+        return if (text.length <= 10000) text else text.take(10000) + "… (truncated)"
+    }
+    return (local.keys + remote.keys).sorted().filter { local[it] != remote[it] }
+        .map { key -> "$key\nThis device: ${display(local[key])}\nImported: ${display(remote[key])}" }
 }

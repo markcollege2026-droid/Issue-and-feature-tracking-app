@@ -14,6 +14,16 @@ class SyncIoTest {
         }
     }
 
+    @Test fun conflictDifferencesIncludeNotesNotJustTitles() {
+        val differences = conflictDifferences(
+            """{"title":"Same","notes":"local note"}""",
+            """{"title":"Same","notes":"remote note"}"""
+        )
+        org.junit.Assert.assertEquals(1, differences.size)
+        org.junit.Assert.assertTrue(differences.single().contains("local note"))
+        org.junit.Assert.assertTrue(differences.single().contains("remote note"))
+    }
+
     @Test fun rejectsOversizedValidLookingPrefixRatherThanTruncating() {
         val prefix = "{}".toByteArray()
         assertThrows(SyncRejectException::class.java) {
