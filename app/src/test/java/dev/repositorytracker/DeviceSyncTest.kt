@@ -336,8 +336,9 @@ class DeviceSyncTest {
         a.exportTo(b)
         val repos = b.dao.repos(USER).first().filter { it.id == REPO }
         assertEquals(1, repos.size)
-        assertEquals("renamed", repos.single().name)
-        assertEquals("new-team", repos.single().owner)
+        // Package metadata is advisory; GitHub refresh, not an imported file, updates the address.
+        assertEquals("test", repos.single().name)
+        assertEquals("team", repos.single().owner)
         assertEquals("after rename", b.dao.feature(feature.id)?.notes)
     }
 
@@ -408,8 +409,12 @@ class DeviceSyncTest {
         val plan = b.sync.preview(pkg, USER)
         assertEquals(1, plan.problems.size)
         assertEquals(SYNC_FEATURE, plan.problems.single().recordType)
-        b.sync.importPackage(pkg, USER)
-        assertNotNull(b.categoryById(category.id))
+        // Without a per-record durable ledger the safe fallback is all-or-nothing,
+        // so the independent category must also remain unapplied and the file retryable.
+        val result = b.sync.importPackage(pkg, USER)
+        assertTrue(result.blocked)
+        assertNull(b.db.syncDao().importById(pkg.packageId))
+        assertNull(b.categoryById(category.id))
         assertTrue(b.dao.features(USER).first().none { it.title == "Orphan" })
     }
 

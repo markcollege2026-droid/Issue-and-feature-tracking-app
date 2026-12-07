@@ -13,7 +13,7 @@ import javax.inject.Singleton
 data class ImportSummary(
     val packageId: String, val additions: Int = 0, val updates: Int = 0, val deletions: Int = 0,
     val conflictsCreated: Int = 0, val skipped: Int = 0, val problems: Int = 0,
-    val duplicatePackage: Boolean = false
+    val duplicatePackage: Boolean = false, val blocked: Boolean = false
 )
 
 data class ExchangeStatus(
@@ -24,6 +24,9 @@ data class ExchangeStatus(
 )
 
 data class ExportedSyncPackage(val pkg: SyncPackage, val json: String, val fileName: String)
+
+/** The confirmed preview no longer describes the current transaction's plan. */
+class SyncPreviewChangedException(val updatedPlan: MergePlan) : Exception("The workspace changed. Review the updated import before confirming.")
 
 /**
  * Maintains synchronization metadata for locally maintained records. Every TrackerStore mutation
@@ -206,10 +209,14 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
                 records.sortedWith(compareBy({ it.recordType }, { it.recordId })),
                 tombstones.sortedWith(compareBy({ it.recordType }, { it.recordId })))
             SyncPackageCodec.validate(pkg)
-            val state = syncDao.state() ?: SyncStateRow()
-            syncDao.saveState(state.copy(lastExportAt = createdAt, lastExportPackageId = pkg.packageId))
             pkg
         }
+    }
+
+    /** Record a successful file save or initiation of sharing, not merely package creation. */
+    suspend fun recordExport(packageId: String, at: Long = now()) = db.withTransaction {
+        val state = syncDao.state() ?: SyncStateRow()
+        syncDao.saveState(state.copy(lastExportAt = at, lastExportPackageId = packageId))
     }
 
     /**
@@ -226,8 +233,10 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
         if (pkg.gitHubUserId != targetUserId) {
             throw SyncRejectException("This package belongs to a different GitHub account and cannot be imported into this workspace.")
         }
-        val local = loadLocalStateLocked(targetUserId)
-        return SyncMergePlanner.plan(pkg, local)
+        return db.withTransaction {
+            validateGlobalOwnershipLocked(pkg)
+            SyncMergePlanner.plan(pkg, loadLocalStateLocked(targetUserId))
+        }
     }
 
     suspend fun previewJson(text: String, targetUserId: Long): Pair<SyncPackage, MergePlan> {
@@ -239,17 +248,28 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
      * Re-plans and applies [pkg] in a single transaction. Any failure rolls back every change and
      * the package is not recorded as imported.
      */
-    suspend fun importPackage(pkg: SyncPackage, targetUserId: Long): ImportSummary {
+    suspend fun importPackage(pkg: SyncPackage, targetUserId: Long, expectedPlan: MergePlan? = null): ImportSummary {
         SyncPackageCodec.validate(pkg)
         if (pkg.gitHubUserId != targetUserId) {
             throw SyncRejectException("This package belongs to a different GitHub account and cannot be imported into this workspace.")
         }
         return db.withTransaction {
-            if (syncDao.importById(pkg.packageId) != null) {
-                return@withTransaction ImportSummary(pkg.packageId, duplicatePackage = true)
-            }
-            repairMetasLocked(targetUserId, now())
+            val previousImport = syncDao.importById(pkg.packageId)
+            if (previousImport != null && previousImport.gitHubUserId != targetUserId)
+                throw SyncRejectException("This package identifier belongs to a different account.")
+            validateGlobalOwnershipLocked(pkg)
+            // Plan before repair, using the same in-memory synthesis as preview. Both steps
+            // run in the write transaction, so an approved plan cannot become stale while applied.
             val plan = SyncMergePlanner.plan(pkg, loadLocalStateLocked(targetUserId))
+            if (expectedPlan != null && plan != expectedPlan) throw SyncPreviewChangedException(plan)
+            if (previousImport != null || plan.duplicatePackage)
+                return@withTransaction ImportSummary(pkg.packageId, duplicatePackage = true)
+            // Until individual outcomes can be recorded durably, never partially apply a
+            // dependency-blocked package. The original file remains safe to retry later.
+            if (plan.problems.isNotEmpty())
+                return@withTransaction ImportSummary(pkg.packageId, problems = plan.problems.size,
+                    skipped = plan.skipped.size, blocked = true)
+            repairMetasLocked(targetUserId, now())
             applyPlanLocked(pkg, plan, targetUserId, now())
         }
     }
@@ -304,13 +324,24 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
                 ?: tombBefore?.ancestorHashesJson ?: "[]")
             val remoteHash = conflict.remotePayloadJson?.let { syncContentHash(it) }
             val remoteAncestors = decodeAncestorHashes(conflict.remoteAncestorHashesJson)
+            // A conflict captures a specific local revision. Never discard a later edit,
+            // deletion, or restoration by applying a decision made for that old snapshot.
+            val liveHash = currentHashLocked(type, id)
+            val snapshotHash = conflict.localPayloadJson?.let(::syncContentHash)
+            val currentRevision = if (conflict.localDeleted) tombBefore?.revision else metaBefore?.revision
+            val stateMatches = if (conflict.localDeleted) liveHash == null && tombBefore != null
+                else liveHash != null && tombBefore == null
+            val currentSnapshotHash = if (conflict.localDeleted) tombBefore?.payloadJson?.let(::syncContentHash) else liveHash
+            if (!stateMatches || currentRevision != conflict.localRevision || currentSnapshotHash != snapshotHash) {
+                throw UserError("This record changed after the conflict was created. Review a fresh conflict before deciding.")
+            }
             if (keepLocal) {
                 when {
                     conflict.localDeleted -> {
                         val tomb = syncDao.tombstone(type, id)
                         if (tomb != null) {
                             val lineage = retainAncestorHashes(syncContentHash(tomb.payloadJson),
-                                decodeAncestorHashes(tomb.ancestorHashesJson), listOfNotNull(remoteHash), remoteAncestors,
+                                listOfNotNull(remoteHash ?: tomb.previousHash), decodeAncestorHashes(tomb.ancestorHashesJson), remoteAncestors,
                                 listOfNotNull(tomb.previousHash, tomb.baseHash))
                             syncDao.saveTombstone(tomb.copy(
                                 revision = maxOf(tomb.revision, conflict.remoteRevision) + 1,
@@ -325,8 +356,8 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
                         val meta = syncDao.meta(type, id)
                         val hash = currentHashLocked(type, id) ?: meta?.contentHash
                         if (meta != null && hash != null) {
-                            val lineage = retainAncestorHashes(hash, decodeAncestorHashes(meta.ancestorHashesJson),
-                                listOfNotNull(remoteHash), remoteAncestors,
+                            val lineage = retainAncestorHashes(hash, listOfNotNull(remoteHash ?: meta.previousHash),
+                                decodeAncestorHashes(meta.ancestorHashesJson), remoteAncestors,
                                 listOfNotNull(meta.previousHash, meta.baseHash))
                             syncDao.saveMeta(meta.copy(
                                 revision = maxOf(meta.revision, conflict.remoteRevision) + 1,
@@ -339,15 +370,19 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
                     }
                 }
             } else if (conflict.remoteDeleted) {
-                deleteRecordLocked(type, id, conflict.userId, conflict.repoId, at, moveCategoryDependents = true)
+                if (type == SYNC_CATEGORY && syncDao.featuresInCategory(id).isNotEmpty())
+                    throw UserError("Move this category's features before accepting its deletion.")
+                if (type == SYNC_FEATURE && (syncDao.featuresLinkingTo(id).any { it.id != id } || syncDao.bugsLinkingTo(id).isNotEmpty()))
+                    throw UserError("Unlink dependent records before accepting this feature deletion.")
+                deleteRecordLocked(type, id, conflict.userId, conflict.repoId, at, moveCategoryDependents = false)
                 // Preserve both known branches in the deletion lineage. The remote tombstone's
                 // last live payload remains the tombstone content; the local competing version
                 // is retained as a known ancestor of this explicit conflict resolution.
                 val hasRemoteBase = conflict.remoteBaseHash != null
                 val remotePayload = conflict.remotePayloadJson.orEmpty()
                 val deletedPayloadHash = syncContentHash(remotePayload)
-                val lineage = retainAncestorHashes(deletedPayloadHash, remoteAncestors,
-                    listOfNotNull(localHash), localAncestors, listOfNotNull(conflict.remotePreviousHash, conflict.remoteBaseHash))
+                val lineage = retainAncestorHashes(deletedPayloadHash, listOfNotNull(conflict.remotePreviousHash ?: localHash),
+                    remoteAncestors, listOfNotNull(localHash), localAncestors, listOfNotNull(conflict.remoteBaseHash))
                 syncDao.saveTombstone(SyncTombstone(type, id, conflict.userId, conflict.repoId,
                     revision = maxOf(metaBefore?.revision ?: tombBefore?.revision ?: 0, conflict.remoteRevision) + 1,
                     baseRevision = if (hasRemoteBase) conflict.remoteBaseRevision else conflict.remoteRevision,
@@ -361,10 +396,11 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
                 val payloadJson = conflict.remotePayloadJson ?: throw UserError("This conflict has no imported version to accept.")
                 val currentHash = remoteHash ?: syncContentHash(payloadJson)
                 val localRevision = metaBefore?.revision ?: tombBefore?.revision ?: 0
-                val lineage = retainAncestorHashes(currentHash, remoteAncestors,
-                    listOfNotNull(localHash), localAncestors,
+                val lineage = retainAncestorHashes(currentHash, listOfNotNull(localHash ?: conflict.remotePreviousHash),
+                    remoteAncestors, localAncestors,
                     listOfNotNull(conflict.remotePreviousHash, conflict.remoteBaseHash))
                 val newRevision = maxOf(localRevision, conflict.remoteRevision) + 1
+                validateResolvedPayloadLocked(type, payloadJson, conflict.userId, conflict.repoId, id)
                 upsertPayloadLocked(type, payloadJson)
                 syncDao.deleteTombstone(type, id)
                 syncDao.saveMeta(SyncRecordMeta(type, id, conflict.userId, conflict.repoId,
@@ -376,6 +412,29 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
             }
             syncDao.saveConflictResolved(conflict.copy(status = SyncConflict.RESOLVED,
                 resolution = if (keepLocal) SyncConflict.KEPT_LOCAL else SyncConflict.ACCEPTED_REMOTE, resolvedAt = at))
+        }
+    }
+
+    /** Workspace IDs and derived-link source IDs are globally keyed, not account-keyed. */
+    private suspend fun validateGlobalOwnershipLocked(pkg: SyncPackage) {
+        val types = mutableMapOf<String, String>()
+        for (envelope in pkg.records + pkg.tombstones) {
+            val id = envelope.recordId
+            val type = envelope.recordType
+            val priorType = types.putIfAbsent(id, type)
+            if (priorType != null && priorType != type)
+                throw SyncRejectException("This package reuses a record identifier across different record types.")
+            fun check(existingType: String, user: Long, repo: Long) {
+                if (existingType != type || user != envelope.gitHubUserId || repo != envelope.gitHubRepositoryId)
+                    throw SyncRejectException("A record identifier belongs to a different workspace or record type.")
+            }
+            syncDao.categoryById(id)?.let { check(SYNC_CATEGORY, it.userId, it.repoId) }
+            dao.feature(id)?.let { check(SYNC_FEATURE, it.userId, it.repoId) }
+            dao.bug(id)?.let { check(SYNC_BUG, it.userId, it.repoId) }
+            for (existingType in syncRecordTypes) {
+                syncDao.meta(existingType, id)?.let { check(existingType, it.userId, it.repoId) }
+                syncDao.tombstone(existingType, id)?.let { check(existingType, it.userId, it.repoId) }
+            }
         }
     }
 
@@ -457,16 +516,25 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
             if (existing == null) {
                 dao.saveRepos(listOf(Repo(targetUserId, ref.repoId, ref.owner, ref.name, null, "unknown",
                     null, ref.url, 0, 0, 0, available = false, watchIssues = false)))
-            } else if ((ref.owner.isNotBlank() && ref.owner != existing.owner) ||
-                (ref.name.isNotBlank() && ref.name != existing.name) ||
-                (ref.url.isNotBlank() && ref.url != existing.url)) {
-                dao.saveRepos(listOf(existing.copy(
-                    owner = ref.owner.ifBlank { existing.owner },
-                    name = ref.name.ifBlank { existing.name },
-                    url = ref.url.ifBlank { existing.url })))
             }
+            // Imported names and URLs are untrusted hints. Existing GitHub-refreshed
+            // metadata remains authoritative, including for publication destinations.
         }
         val planned = plan.additions + plan.updates
+        // SQLite checks the live category unique index after each statement. Temporarily
+        // free keys inside this transaction for renames, swaps and planned deletions.
+        val incomingCategories = planned.filter { it.envelope.recordType == SYNC_CATEGORY }
+            .map { decodeCategoryPayloadJson(it.payloadJson) }
+        val incomingKeys = incomingCategories.map { Triple(it.userId, it.repoId, it.nameKey) }.toSet()
+        val stagingIds = plan.updates.filter { it.envelope.recordType == SYNC_CATEGORY }.map { it.canonicalId }.toSet() +
+            plan.deletions.filter { it.envelope.recordType == SYNC_CATEGORY }.map { it.canonicalId }
+        for (id in stagingIds) {
+            val category = syncDao.categoryById(id) ?: continue
+            val renamed = incomingCategories.any { it.id == id && it.nameKey != category.nameKey }
+            val replaced = Triple(category.userId, category.repoId, category.nameKey) in incomingKeys &&
+                incomingCategories.any { it.id != id && it.userId == category.userId && it.repoId == category.repoId && it.nameKey == category.nameKey }
+            if (renamed || replaced) dao.saveCategory(category.copy(nameKey = "sync-temporary:${uuid()}"))
+        }
         val order = mapOf(SYNC_CATEGORY to 0, SYNC_FEATURE to 1, SYNC_BUG to 2)
         for (item in planned.sortedBy { order[it.envelope.recordType] ?: 9 }) {
             upsertPayloadLocked(item.envelope.recordType, item.payloadJson)
@@ -501,7 +569,8 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
             val envelope = skip.envelope ?: continue
             val meta = syncDao.meta(skip.recordType, skip.recordId) ?: continue
             if (envelope.revision > meta.baseRevision && skip.contentHash != null) {
-                syncDao.saveMeta(meta.copy(baseRevision = envelope.revision, baseHash = skip.contentHash))
+                syncDao.saveMeta(meta.copy(revision = maxOf(meta.revision, envelope.revision),
+                    baseRevision = envelope.revision, baseHash = skip.contentHash))
             }
         }
         val summary = ImportSummary(pkg.packageId, plan.additions.size, plan.updates.size,
@@ -521,8 +590,8 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
         val userId = planned.envelope.gitHubUserId
         val repoId = planned.envelope.gitHubRepositoryId
         if (type == SYNC_CATEGORY && syncDao.featuresInCategory(id).isNotEmpty()) {
-            // Dependents appeared after planning; never strand them or break the foreign key.
-            return
+            // A divergence between planning and apply must roll back, not silently mark success.
+            throw UserError("The category still has dependent features; review the import again.")
         }
         deleteRecordLocked(type, id, userId, repoId, at, moveCategoryDependents = false)
         val existing = syncDao.tombstone(type, id)
@@ -578,6 +647,43 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
         val dependents = syncDao.featuresInCategory(sourceId)
         dao.moveCategory(userId, repoId, sourceId, target.id, at)
         dependents.forEach { changed -> dao.feature(changed.id)?.let { recorder.touchFeature(it) } }
+    }
+
+    /** Recheck conflict choices against the current graph inside the resolution transaction. */
+    private suspend fun validateResolvedPayloadLocked(type: String, json: String, user: Long, repo: Long, id: String) {
+        fun ownerMatches(actualUser: Long, actualRepo: Long) = actualUser == user && actualRepo == repo
+        suspend fun checkFeature(target: String?) {
+            if (target == null || (type == SYNC_FEATURE && target == id)) return
+            val feature = dao.feature(target)
+            if (feature == null || !ownerMatches(feature.userId, feature.repoId))
+                throw UserError("A linked feature is no longer available in this repository.")
+        }
+        when (type) {
+            SYNC_CATEGORY -> {
+                val category = decodeCategoryPayloadJson(json)
+                if (category.id != id || !ownerMatches(category.userId, category.repoId))
+                    throw UserError("This category belongs to a different workspace.")
+                val existing = dao.category(user, repo, category.nameKey)
+                if (existing != null && existing.id != id) throw UserError("That category name is already in use.")
+            }
+            SYNC_FEATURE -> {
+                val feature = decodeFeaturePayloadJson(json)
+                if (feature.id != id || !ownerMatches(feature.userId, feature.repoId))
+                    throw UserError("This feature belongs to a different workspace.")
+                val category = dao.ownedCategory(feature.categoryId, user, repo)
+                if (category == null || category.type != feature.type)
+                    throw UserError("The feature's category is no longer available in this repository.")
+                checkFeature(feature.linkedSimpleId)
+            }
+            SYNC_BUG -> {
+                val bug = decodeBugPayloadJson(json)
+                if (bug.id != id || !ownerMatches(bug.userId, bug.repoId))
+                    throw UserError("This bug belongs to a different workspace.")
+                checkFeature(bug.linkedItemId)
+                val existing = bug.issueId?.let { dao.findBug(user, repo, it) }
+                if (existing != null && existing.id != id) throw UserError("This GitHub issue is already tracked by another bug.")
+            }
+        }
     }
 
     private suspend fun upsertPayloadLocked(type: String, payloadJson: String) {

@@ -1,5 +1,10 @@
 # Device sync: manual workspace transfer between Android devices
 
+> **Reliability warning:** The current schema uses content hashes for ancestry, not unique
+> version events. Repeated content (X → Y → X), deletion/restoration and remapped histories can
+> be ambiguous. Do not rely on device sync as a backup or assume every delayed exchange is safe.
+> Keep independent copies of important data until a versioned event model is implemented and tested.
+
 Repo Ledger can exchange locally maintained workspace data between two Android devices without a
 server, an account service or Firebase. You export a checksum-verified sync package on one device,
 move the file however you like (share sheet, USB, cloud drive folder you control, messaging app),
@@ -61,13 +66,10 @@ account) therefore does not create a new sync identity, duplicate repositories, 
 invalidate revision history. A package for a different GitHub user is rejected even if a repository
 name happens to match.
 
-Record identity is the existing local UUID for categories, features and bugs. Two natural
-identities are reconciled on import because two devices can create them independently:
-
-- Categories also match by `(user, repository, nameKey)` — creating “Timers” on both devices merges
-  into one category (the receiving device's ID wins; features are remapped to it).
-- Bugs also match by `(user, repository, GitHub issue ID)` — tracking the same issue on both
-  devices reconciles to a single bug instead of violating the uniqueness constraint.
+Record identity is the existing local UUID for categories, features and bugs. Category names
+are not identity: independently created categories with the same name are not silently merged.
+Such a collision blocks the import and requires review. Tracked bugs may still reconcile by
+scoped GitHub issue ID; schema-2 remapped ancestry has known limitations.
 
 ## Package format (schema version 2; schema-1 imports supported)
 
@@ -136,7 +138,7 @@ content hashes and recorded bases (never timestamps alone):
 |---|---|
 | Record unknown locally | Added with its original ID and relationships |
 | Identical content | Skipped (idempotent) |
-| One side's current version occurs anywhere in the other's retained ancestry | The latter is a proven descendant: fast-forward applied, or a delayed ancestor is skipped without conflict |
+| One side's content hash appears in retained ancestry | The current planner uses this as ancestry evidence; repeated content can make the result ambiguous |
 | A package's ancestry does not establish a relationship | It is not assumed to be older or newer; if both sides may have changed, both versions are preserved as a conflict |
 | Only one side changed since the common version | That change is applied |
 | Both sides changed since the common version | Conflict; both versions preserved, nothing overwritten |
@@ -147,11 +149,11 @@ Rules and safeguards:
 
 - Categories are applied before features, and features before bugs; deletions run in reverse
   (bugs, features, categories). A feature whose category is unavailable, or a bug/feature whose
-  linked record is unavailable, is reported as a dependency problem and skipped rather than
-  creating a broken relationship.
+  linked record is unavailable, is reported as a dependency problem. The entire package is
+  left unapplied so the same file can be retried when the dependency is available.
 - A category deletion that would strand locally kept features becomes a conflict instead.
-- Deleting a feature unlinks dependent features/bugs locally (mirroring the existing delete
-  behaviour) and records those unlinks as new revisions.
+- A feature deletion with surviving linked local features/bugs blocks import until those
+  relationships are explicitly removed or moved. Local deletion still unlinks as before.
 - Every physical deletion on either device writes a tombstone carrying the last known payload.
   Tombstones are exported with every package and are **retained indefinitely** in this version —
   they are only ever replaced by a newer tombstone for the same record. A future cleanup may drop
@@ -167,18 +169,15 @@ Rules and safeguards:
   16 MiB limit, 100,000-record limit, and a 20,000-total-ancestry-entry budget. Exporting — including
   saving, sharing, cancelling or abandoning a package — never advances a record's common base,
   because creating a file proves nothing about receipt. Bases advance only when a version is
-  successfully imported or a conflict is resolved. Therefore, after V0→V1→V2, a receiver that
-  imports V2 first can recognize a delayed V0 or V1 by its retained hash and skip it; it cannot
-  overwrite V2 or create a false conflict. A true descendant still fast-forwards when its ancestry
-  contains the receiver's current hash. Independent edits from a shared ancestor contain neither
-  other's current hash and remain conflicts with both payloads preserved.
+  successfully imported or a conflict is resolved. The hash-based planner can recognize some delayed distinct-content versions, but repeated
+  content and remapped IDs are ambiguous. These hashes must not be treated as a general proof of
+  event identity or as a lossless synchronization guarantee.
 - Tombstones carry the last genuinely common version as their base, not the version that was
   deleted, and retain the same bounded ancestor history as live records. If the deleter had
   unsynchronized edits, those edits are included in the deleted payload and known lineage; an
   independently edited peer whose hash is not on that lineage gets a delete-versus-edit conflict.
-  A peer with an unchanged or otherwise proven ancestor version accepts the deletion. Delayed old
-  live packages matching any retained tombstone ancestor are skipped, so they cannot resurrect the
-  record; unknown versions are not assumed to be ancestors.
+  A peer whose content matches retained history may accept a deletion or skip an old live record.
+  These decisions have known limitations when content repeats or identities were remapped.
 - Preview is strictly read-only. It writes nothing — no metadata repair, tombstones, conflicts or
   import history; missing metadata is synthesized in memory with the same rules the import uses.
   Confirming always re-validates and re-plans against the current database inside the import

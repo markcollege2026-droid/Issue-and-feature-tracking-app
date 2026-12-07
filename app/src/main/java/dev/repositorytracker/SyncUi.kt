@@ -60,6 +60,7 @@ fun DeviceSyncSection(vm: LedgerViewModel, user: User) {
                 try {
                     context.contentResolver.openOutputStream(uri)?.use { it.write(exported.json.toByteArray(Charsets.UTF_8)) }
                         ?: throw IllegalStateException("The selected location could not be written.")
+                    vm.recordDeviceExport(exported.pkg.packageId)
                     vm.messages.tryEmit("Sync package saved. Transfer it to your other device, then import it there.")
                 } catch (e: Exception) {
                     vm.messages.tryEmit("The sync package could not be saved. Try another location.")
@@ -71,11 +72,11 @@ fun DeviceSyncSection(vm: LedgerViewModel, user: User) {
         if (uri != null) {
             scope.launch(Dispatchers.IO) {
                 try {
-                    val bytes = context.contentResolver.openInputStream(uri)?.use { readLimited(it, SYNC_MAX_PACKAGE_BYTES + 1) }
+                    val bytes = context.contentResolver.openInputStream(uri)?.use { readLimited(it, SYNC_MAX_PACKAGE_BYTES) }
                         ?: throw IllegalStateException("The selected package could not be opened.")
                     vm.prepareDeviceImport(bytes)
                 } catch (e: Exception) {
-                    vm.messages.tryEmit("The selected package could not be opened.")
+                    vm.messages.tryEmit((e as? SyncRejectException)?.message ?: "The selected package could not be opened.")
                 }
             }
         }
@@ -92,7 +93,7 @@ fun DeviceSyncSection(vm: LedgerViewModel, user: User) {
                 "Sign-in method does not affect sync; your GitHub account and repositories are matched by their immutable IDs.",
                 style = MaterialTheme.typography.bodySmall)
             if (status.deviceId.isNotBlank()) Text("This device: ${status.deviceId.take(8)}…", style = MaterialTheme.typography.bodySmall)
-            Text("Last export: ${if (status.lastExportAt > 0) date(status.lastExportAt) else "not yet"}", style = MaterialTheme.typography.bodySmall)
+            Text("Last saved or shared: ${if (status.lastExportAt > 0) date(status.lastExportAt) else "not yet"}", style = MaterialTheme.typography.bodySmall)
             Text("Last import: ${if (status.lastImportAt > 0) date(status.lastImportAt) else "not yet"}", style = MaterialTheme.typography.bodySmall)
             Text(if (status.knownDeviceIds.isEmpty()) "No other devices have sent packages yet."
                 else "Known devices: ${status.knownDeviceIds.joinToString { it.take(8) }}", style = MaterialTheme.typography.bodySmall)
@@ -125,6 +126,7 @@ fun DeviceSyncSection(vm: LedgerViewModel, user: User) {
                                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                 }
                                 context.startActivity(Intent.createChooser(send, "Share sync package"))
+                                vm.recordDeviceExport(exported.pkg.packageId)
                             } catch (e: Exception) {
                                 vm.messages.tryEmit("The sync package could not be shared. Try Export package instead.")
                             }
@@ -148,7 +150,7 @@ fun DeviceSyncSection(vm: LedgerViewModel, user: User) {
                                 style = MaterialTheme.typography.bodySmall)
                             Text("Imported: ${conflictSummary(conflict.recordType, conflict.remotePayloadJson, conflict.remoteDeleted)}",
                                 style = MaterialTheme.typography.bodySmall)
-                            Text("Changed ${date(maxOf(conflict.localModifiedAt, conflict.remoteModifiedAt))} on the other device",
+                            Text("Imported change: ${date(conflict.remoteModifiedAt)}",
                                 style = MaterialTheme.typography.bodySmall)
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(onClick = { vm.resolveDeviceConflict(conflict.id, true) }, enabled = !busy) {
@@ -213,17 +215,20 @@ fun DeviceSyncSection(vm: LedgerViewModel, user: User) {
     }
 }
 
-private fun readLimited(input: InputStream, limit: Int): ByteArray {
+internal fun readLimited(input: InputStream, limit: Int): ByteArray {
+    require(limit >= 0)
     val output = ByteArrayOutputStream()
     val buffer = ByteArray(8192)
-    var total = 0
-    while (true) {
-        val read = input.read(buffer)
-        if (read < 0) break
-        total += read
-        if (total <= limit) output.write(buffer, 0, read)
-        if (total > limit) break
+    while (output.size() < limit) {
+        val read = input.read(buffer, 0, minOf(buffer.size, limit - output.size()))
+        if (read < 0) return output.toByteArray()
+        if (read == 0) {
+            val byte = input.read()
+            if (byte < 0) return output.toByteArray()
+            output.write(byte)
+        } else output.write(buffer, 0, read)
     }
+    if (input.read() != -1) throw SyncRejectException("This sync package is too large to import safely.")
     return output.toByteArray()
 }
 

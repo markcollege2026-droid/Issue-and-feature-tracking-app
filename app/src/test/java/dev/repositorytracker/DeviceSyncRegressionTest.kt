@@ -12,6 +12,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -203,6 +204,100 @@ class DeviceSyncRegressionTest {
         assertEquals(1, categories.size)
         assertEquals(local.id, categories.single().id)
         assertEquals("Schedules", categories.single().name)
+    }
+
+    @Test fun changedPreviewRequiresAnotherConfirmation() = runBlocking {
+        val category = a.category("Timers")
+        val feature = a.feature(category)
+        a.sendTo(b)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "remote"), category.name)
+        val pkg = a.sync.exportPackage(USER)
+        val preview = b.sync.preview(pkg, USER)
+        b.store.save(b.dao.feature(feature.id)!!.copy(notes = "local after preview"), category.name)
+        val result = runCatching { b.sync.importPackage(pkg, USER, preview) }
+        assertTrue(result.exceptionOrNull() is SyncPreviewChangedException)
+        assertEquals("local after preview", b.dao.feature(feature.id)!!.notes)
+        assertNull(b.db.syncDao().importById(pkg.packageId))
+        val refreshed = (result.exceptionOrNull() as SyncPreviewChangedException).updatedPlan
+        val summary = b.sync.importPackage(pkg, USER, refreshed)
+        assertEquals(1, summary.conflictsCreated)
+        assertEquals("local after preview", b.dao.feature(feature.id)!!.notes)
+    }
+
+    @Test fun recordIdentifierCannotOverwriteAnotherAccount() = runBlocking {
+        val incoming = a.category("Incoming")
+        val foreign = Category(id = incoming.id, userId = 11, repoId = REPO, name = "Foreign",
+            nameKey = "Add:foreign", type = ADD)
+        b.dao.saveCategory(foreign)
+        val pkg = a.sync.exportPackage(USER)
+        val result = runCatching { b.sync.importPackage(pkg, USER) }
+        assertTrue(result.exceptionOrNull() is SyncRejectException)
+        assertEquals(foreign, b.db.syncDao().categoryById(foreign.id))
+        assertNull(b.db.syncDao().importById(pkg.packageId))
+    }
+
+    @Test fun conflictResolutionRechecksDeletedDependency() = runBlocking {
+        val category = a.category("Timers")
+        val feature = a.feature(category)
+        val bug = Bug(userId = USER, repoId = REPO, title = "Bug")
+        a.store.saveBug(bug)
+        a.sendTo(b)
+        a.store.saveBug(a.dao.bug(bug.id)!!.copy(notes = "remote", linkedItemId = feature.id))
+        b.store.saveBug(b.dao.bug(bug.id)!!.copy(notes = "local"))
+        a.sendTo(b)
+        val conflict = b.sync.openConflicts(USER).single { it.recordId == bug.id }
+        b.store.delete(listOf(b.dao.feature(feature.id)!!))
+        val result = runCatching { b.sync.resolveConflict(conflict.id, keepLocal = false) }
+        assertTrue(result.exceptionOrNull() is UserError)
+        assertEquals("local", b.dao.bug(bug.id)!!.notes)
+        assertNull(b.dao.bug(bug.id)!!.linkedItemId)
+        assertEquals(SyncConflict.OPEN, b.db.syncDao().conflict(conflict.id)!!.status)
+    }
+
+    @Test fun generatingExportDoesNotClaimItWasSaved() = runBlocking {
+        val exported = a.sync.createExport(USER)
+        assertEquals(0L, a.db.syncDao().state()?.lastExportAt ?: 0L)
+        a.sync.recordExport(exported.pkg.packageId, 1234L)
+        assertEquals(1234L, a.db.syncDao().state()!!.lastExportAt)
+        assertEquals(exported.pkg.packageId, a.db.syncDao().state()!!.lastExportPackageId)
+    }
+
+    @Test fun renameCanReuseNameFreedByAnotherRename() = runBlocking {
+        val alpha = a.category("Alpha")
+        val beta = a.category("Beta")
+        a.sendTo(b)
+        a.store.rename(alpha, "Gamma")
+        a.store.rename(beta, "Alpha")
+        val result = a.sendTo(b)
+        assertEquals(0, result.problems)
+        assertEquals("Gamma", b.db.syncDao().categoryById(alpha.id)!!.name)
+        assertEquals("Alpha", b.db.syncDao().categoryById(beta.id)!!.name)
+    }
+
+    @Test fun differentCategoryIdsWithSameNameAreNotSilentlyMerged() = runBlocking {
+        val source = a.category("Timers")
+        val target = b.category("Timers")
+        val result = a.sendTo(b)
+        assertTrue(result.blocked)
+        assertTrue(source.id != target.id)
+        assertNotNull(a.db.syncDao().categoryById(source.id))
+        assertNotNull(b.db.syncDao().categoryById(target.id))
+        assertNull(b.db.syncDao().categoryById(source.id))
+    }
+
+    @Test fun featureDeletionWithLocalDependentsIsBlockedInsteadOfUnlinking() = runBlocking {
+        val category = a.category("Timers")
+        val feature = a.feature(category)
+        a.sendTo(b)
+        val localBug = Bug(userId = USER, repoId = REPO, title = "Local bug", linkedItemId = feature.id)
+        b.store.saveBug(localBug)
+        a.store.delete(listOf(a.dao.feature(feature.id)!!))
+        val pkg = a.sync.exportPackage(USER)
+        val result = b.sync.importPackage(pkg, USER)
+        assertTrue(result.blocked)
+        assertNotNull(b.dao.feature(feature.id))
+        assertEquals(feature.id, b.dao.bug(localBug.id)!!.linkedItemId)
+        assertNull(b.db.syncDao().importById(pkg.packageId))
     }
 
     companion object {
