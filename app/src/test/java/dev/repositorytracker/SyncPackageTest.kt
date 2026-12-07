@@ -51,6 +51,25 @@ class SyncPackageTest {
         rejects(SyncPackageCodec.encode(candidate))
     }
 
+    @Test fun totalHistoryLimitRejectsWithoutTruncating() {
+        val ancestors = (0 until SYNC_MAX_ANCESTORS_PER_RECORD).map { syncContentHash("history-$it") }
+        fun record(i: Int): SyncEnvelope {
+            val value = category.copy(id = "cat-$i", name = "Category $i", nameKey = "$ADD:category $i")
+            return envelope(SYNC_CATEGORY, value.id, categoryPayloadJson(value))
+                .copy(schemaVersion = 2, ancestorHashes = ancestors)
+        }
+        val within = pkg((0 until 156).map(::record), schemaVersion = 2)
+        SyncPackageCodec.validate(within)
+        val tooMany = pkg((0 until 157).map(::record), schemaVersion = 2)
+        try {
+            SyncPackageCodec.validate(tooMany)
+            fail("History above the global limit must not be silently truncated")
+        } catch (e: SyncRejectException) {
+            assertTrue(e.message!!.contains("No data was changed"))
+        }
+        assertEquals(128, tooMany.records.first().ancestorHashes.size)
+    }
+
     @Test fun supportedAddAndRemoveCategoryAndFeatureTypesAreAccepted() {
         val removalCategory = category.copy(
             id = "cat-remove", name = "Removal backlog", nameKey = "$REMOVE:${categoryKey("Removal backlog")}", type = REMOVE

@@ -206,7 +206,7 @@ object SyncPackageCodec {
         val envelopes = pkg.records + pkg.tombstones
         val ancestryEntries = envelopes.sumOf { it.ancestorHashes.size }
         if (ancestryEntries > SYNC_MAX_ANCESTOR_ENTRIES) {
-            throw SyncRejectException("This sync package contains too much record history to import safely.")
+            throw SyncRejectException("This sync package contains too much record history for this app version. No data was changed; retain your workspace and use an updated app with larger-history support.")
         }
         val repoIds = mutableSetOf<Long>()
         for (repo in pkg.repositories) {
