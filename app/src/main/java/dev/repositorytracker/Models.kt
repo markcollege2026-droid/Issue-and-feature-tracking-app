@@ -140,10 +140,14 @@ interface TrackerDao {
 }
 
 @Database(entities = [User::class, Repo::class, Category::class, Feature::class, RemoteIssue::class, Bug::class, Link::class,
-    SyncRecordMeta::class, SyncTombstone::class, SyncConflict::class, SyncImport::class, SyncDeviceRow::class, SyncStateRow::class], version = 5)
+    SyncRecordMeta::class, SyncTombstone::class, SyncConflict::class, SyncImport::class, SyncDeviceRow::class, SyncStateRow::class,
+    SyncEventRow::class, SyncEventParentRow::class, SyncLogicalIdentityRow::class, SyncSourceIdentityRow::class, SyncEventHeadRow::class,
+    SyncIdentityDecisionRow::class, SyncIdentityMemberRow::class, SyncProjectionRow::class,
+    SyncIdentityProposalRow::class, SyncLegacyCheckpointRow::class, SyncImportReceiptRow::class], version = 6)
 abstract class TrackerDatabase : RoomDatabase() {
     abstract fun dao(): TrackerDao
     abstract fun syncDao(): SyncDao
+    abstract fun syncEventDao(): SyncEventDao
 }
 
 /** Version 1 already stores severity. Keep recognized values and repair only invalid labels. */

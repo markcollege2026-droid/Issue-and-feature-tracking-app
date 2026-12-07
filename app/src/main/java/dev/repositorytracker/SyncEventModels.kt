@@ -1,0 +1,190 @@
+package dev.repositorytracker
+
+import androidx.room.Dao
+import androidx.room.Entity
+import androidx.room.Index
+import androidx.room.Insert
+import androidx.room.Query
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
+
+// Append-only service semantics and cross-row scope/graph validation are future work.
+// Parent and head references intentionally have no FK: history may be incomplete.
+@Entity(tableName = "sync_events", primaryKeys = ["eventId"], indices = [Index(value = ["userId", "repoId", "recordType", "sourceRecordId"])])
+data class SyncEventRow(
+    val eventId: String,
+    val userId: Long,
+    val repoId: Long,
+    val recordType: String,
+    val sourceRecordId: String,
+    val operation: String,
+    val payloadJson: String,
+    val payloadDigest: String,
+    val originDeviceId: String,
+    val createdAt: Long,
+    val ancestryUnknown: Boolean,
+    val legacyOrigin: Boolean
+)
+@Entity(tableName = "sync_event_parents", primaryKeys = ["eventId", "parentEventId"], indices = [Index(value = ["parentEventId"]), Index(value = ["userId", "repoId", "recordType", "eventId"])])
+data class SyncEventParentRow(
+    val eventId: String,
+    val parentEventId: String,
+    val userId: Long,
+    val repoId: Long,
+    val recordType: String
+)
+@Entity(tableName = "sync_logical_identities", primaryKeys = ["userId", "repoId", "recordType", "logicalId"])
+data class SyncLogicalIdentityRow(
+    val userId: Long,
+    val repoId: Long,
+    val recordType: String,
+    val logicalId: String,
+    val createdAt: Long
+)
+@Entity(tableName = "sync_source_identities", primaryKeys = ["userId", "repoId", "recordType", "sourceRecordId", "logicalId"], indices = [Index(value = ["userId", "repoId", "recordType", "logicalId"])])
+data class SyncSourceIdentityRow(
+    val userId: Long,
+    val repoId: Long,
+    val recordType: String,
+    val sourceRecordId: String,
+    val logicalId: String
+)
+@Entity(tableName = "sync_event_heads", primaryKeys = ["userId", "repoId", "recordType", "logicalId", "eventId"], indices = [Index(value = ["eventId"])])
+data class SyncEventHeadRow(
+    val userId: Long,
+    val repoId: Long,
+    val recordType: String,
+    val logicalId: String,
+    val eventId: String
+)
+@Entity(tableName = "sync_identity_decisions", primaryKeys = ["decisionId"], indices = [Index(value = ["userId", "repoId", "recordType", "logicalId"]), Index(value = ["decisionEventId"])])
+data class SyncIdentityDecisionRow(
+    val decisionId: String,
+    val userId: Long,
+    val repoId: Long,
+    val recordType: String,
+    val logicalId: String,
+    val originDeviceId: String,
+    val createdAt: Long,
+    val decisionEventId: String
+)
+@Entity(tableName = "sync_identity_members", primaryKeys = ["decisionId", "sourceRecordId", "reviewedHeadId"], indices = [Index(value = ["userId", "repoId", "recordType", "sourceRecordId"]), Index(value = ["userId", "repoId", "recordType", "logicalId"])])
+data class SyncIdentityMemberRow(
+    val decisionId: String,
+    val userId: Long,
+    val repoId: Long,
+    val recordType: String,
+    val sourceRecordId: String,
+    val logicalId: String,
+    val reviewedHeadId: String,
+    val reviewedPayloadJson: String
+)
+@Entity(tableName = "sync_projections", primaryKeys = ["userId", "repoId", "recordType", "logicalId"], indices = [Index(value = ["userId", "repoId", "recordType", "localRecordId"], unique = true)])
+data class SyncProjectionRow(
+    val userId: Long,
+    val repoId: Long,
+    val recordType: String,
+    val logicalId: String,
+    val localRecordId: String
+)
+@Entity(tableName = "sync_identity_proposals", primaryKeys = ["proposalId"], indices = [Index(value = ["userId", "repoId", "recordType", "status"]), Index(value = ["firstHeadId"]), Index(value = ["secondHeadId"])])
+data class SyncIdentityProposalRow(
+    val proposalId: String,
+    val userId: Long,
+    val repoId: Long,
+    val recordType: String,
+    val firstSourceId: String,
+    val secondSourceId: String,
+    val firstHeadId: String,
+    val secondHeadId: String,
+    val firstPayloadJson: String,
+    val secondPayloadJson: String,
+    val details: String,
+    val status: String,
+    val createdAt: Long,
+    val updatedAt: Long
+)
+@Entity(tableName = "sync_legacy_checkpoints", primaryKeys = ["userId", "repoId", "recordType", "sourceRecordId", "checkpointKind", "installationId"], indices = [Index(value = ["eventId"], unique = true)])
+data class SyncLegacyCheckpointRow(
+    val userId: Long,
+    val repoId: Long,
+    val recordType: String,
+    val sourceRecordId: String,
+    val checkpointKind: String,
+    val installationId: String,
+    val eventId: String
+)
+@Entity(tableName = "sync_import_receipts", primaryKeys = ["packageId"], indices = [Index(value = ["userId", "status"])])
+data class SyncImportReceiptRow(
+    val packageId: String,
+    val userId: Long,
+    val packageDigest: String?,
+    val status: String,
+    val details: String,
+    val updatedAt: Long
+)
+@Dao
+interface SyncEventDao {
+    @Insert suspend fun insertEvent(value: SyncEventRow)
+    @Insert suspend fun insertEventParent(value: SyncEventParentRow)
+    @Insert suspend fun insertLogicalIdentity(value: SyncLogicalIdentityRow)
+    @Insert suspend fun insertSourceIdentity(value: SyncSourceIdentityRow)
+    @Insert suspend fun insertEventHead(value: SyncEventHeadRow)
+    @Insert suspend fun insertIdentityDecision(value: SyncIdentityDecisionRow)
+    @Insert suspend fun insertIdentityMember(value: SyncIdentityMemberRow)
+    @Insert suspend fun insertProjection(value: SyncProjectionRow)
+    @Insert suspend fun insertIdentityProposal(value: SyncIdentityProposalRow)
+    @Insert suspend fun insertLegacyCheckpoint(value: SyncLegacyCheckpointRow)
+    @Insert suspend fun insertImportReceipt(value: SyncImportReceiptRow)
+
+    @Query("SELECT * FROM sync_events WHERE eventId = :id")
+    suspend fun event(id: String): SyncEventRow?
+    @Query("SELECT * FROM sync_event_parents WHERE eventId = :id ORDER BY parentEventId")
+    suspend fun parents(id: String): List<SyncEventParentRow>
+    @Query("SELECT * FROM sync_event_heads WHERE userId = :user AND repoId = :repo AND recordType = :type AND logicalId = :logical")
+    suspend fun heads(user: Long, repo: Long, type: String, logical: String): List<SyncEventHeadRow>
+    @Query("SELECT * FROM sync_source_identities WHERE userId = :user AND repoId = :repo AND recordType = :type AND sourceRecordId = :source")
+    suspend fun sources(user: Long, repo: Long, type: String, source: String): List<SyncSourceIdentityRow>
+    @Query("SELECT * FROM sync_legacy_checkpoints WHERE userId = :user AND repoId = :repo AND recordType = :type AND sourceRecordId = :source AND checkpointKind = :kind AND installationId = :installation")
+    suspend fun checkpoint(user: Long, repo: Long, type: String, source: String, kind: String, installation: String): SyncLegacyCheckpointRow?
+    @Query("SELECT * FROM sync_identity_members WHERE userId = :user AND repoId = :repo AND recordType = :type AND sourceRecordId = :source")
+    suspend fun membersForSource(user: Long, repo: Long, type: String, source: String): List<SyncIdentityMemberRow>
+    @Query("SELECT * FROM sync_projections WHERE userId = :user AND repoId = :repo AND recordType = :type AND logicalId = :logical")
+    suspend fun projection(user: Long, repo: Long, type: String, logical: String): SyncProjectionRow?
+    @Query("SELECT * FROM sync_identity_proposals WHERE proposalId = :id")
+    suspend fun proposal(id: String): SyncIdentityProposalRow?
+    @Query("SELECT * FROM sync_import_receipts WHERE packageId = :id")
+    suspend fun receipt(id: String): SyncImportReceiptRow?
+}
+
+/** Additive only; Room executes the upgrade in its migration transaction. */
+val MIGRATION_5_6 = object : Migration(5, 6) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("""CREATE TABLE IF NOT EXISTS `sync_events` (`eventId` TEXT NOT NULL, `userId` INTEGER NOT NULL, `repoId` INTEGER NOT NULL, `recordType` TEXT NOT NULL, `sourceRecordId` TEXT NOT NULL, `operation` TEXT NOT NULL, `payloadJson` TEXT NOT NULL, `payloadDigest` TEXT NOT NULL, `originDeviceId` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `ancestryUnknown` INTEGER NOT NULL, `legacyOrigin` INTEGER NOT NULL, PRIMARY KEY(`eventId`))""")
+        db.execSQL("""CREATE INDEX IF NOT EXISTS `index_sync_events_userId_repoId_recordType_sourceRecordId` ON `sync_events` (`userId`, `repoId`, `recordType`, `sourceRecordId`)""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS `sync_event_parents` (`eventId` TEXT NOT NULL, `parentEventId` TEXT NOT NULL, `userId` INTEGER NOT NULL, `repoId` INTEGER NOT NULL, `recordType` TEXT NOT NULL, PRIMARY KEY(`eventId`, `parentEventId`))""")
+        db.execSQL("""CREATE INDEX IF NOT EXISTS `index_sync_event_parents_parentEventId` ON `sync_event_parents` (`parentEventId`)""")
+        db.execSQL("""CREATE INDEX IF NOT EXISTS `index_sync_event_parents_userId_repoId_recordType_eventId` ON `sync_event_parents` (`userId`, `repoId`, `recordType`, `eventId`)""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS `sync_logical_identities` (`userId` INTEGER NOT NULL, `repoId` INTEGER NOT NULL, `recordType` TEXT NOT NULL, `logicalId` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, PRIMARY KEY(`userId`, `repoId`, `recordType`, `logicalId`))""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS `sync_source_identities` (`userId` INTEGER NOT NULL, `repoId` INTEGER NOT NULL, `recordType` TEXT NOT NULL, `sourceRecordId` TEXT NOT NULL, `logicalId` TEXT NOT NULL, PRIMARY KEY(`userId`, `repoId`, `recordType`, `sourceRecordId`, `logicalId`))""")
+        db.execSQL("""CREATE INDEX IF NOT EXISTS `index_sync_source_identities_userId_repoId_recordType_logicalId` ON `sync_source_identities` (`userId`, `repoId`, `recordType`, `logicalId`)""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS `sync_event_heads` (`userId` INTEGER NOT NULL, `repoId` INTEGER NOT NULL, `recordType` TEXT NOT NULL, `logicalId` TEXT NOT NULL, `eventId` TEXT NOT NULL, PRIMARY KEY(`userId`, `repoId`, `recordType`, `logicalId`, `eventId`))""")
+        db.execSQL("""CREATE INDEX IF NOT EXISTS `index_sync_event_heads_eventId` ON `sync_event_heads` (`eventId`)""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS `sync_identity_decisions` (`decisionId` TEXT NOT NULL, `userId` INTEGER NOT NULL, `repoId` INTEGER NOT NULL, `recordType` TEXT NOT NULL, `logicalId` TEXT NOT NULL, `originDeviceId` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `decisionEventId` TEXT NOT NULL, PRIMARY KEY(`decisionId`))""")
+        db.execSQL("""CREATE INDEX IF NOT EXISTS `index_sync_identity_decisions_userId_repoId_recordType_logicalId` ON `sync_identity_decisions` (`userId`, `repoId`, `recordType`, `logicalId`)""")
+        db.execSQL("""CREATE INDEX IF NOT EXISTS `index_sync_identity_decisions_decisionEventId` ON `sync_identity_decisions` (`decisionEventId`)""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS `sync_identity_members` (`decisionId` TEXT NOT NULL, `userId` INTEGER NOT NULL, `repoId` INTEGER NOT NULL, `recordType` TEXT NOT NULL, `sourceRecordId` TEXT NOT NULL, `logicalId` TEXT NOT NULL, `reviewedHeadId` TEXT NOT NULL, `reviewedPayloadJson` TEXT NOT NULL, PRIMARY KEY(`decisionId`, `sourceRecordId`, `reviewedHeadId`))""")
+        db.execSQL("""CREATE INDEX IF NOT EXISTS `index_sync_identity_members_userId_repoId_recordType_sourceRecordId` ON `sync_identity_members` (`userId`, `repoId`, `recordType`, `sourceRecordId`)""")
+        db.execSQL("""CREATE INDEX IF NOT EXISTS `index_sync_identity_members_userId_repoId_recordType_logicalId` ON `sync_identity_members` (`userId`, `repoId`, `recordType`, `logicalId`)""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS `sync_projections` (`userId` INTEGER NOT NULL, `repoId` INTEGER NOT NULL, `recordType` TEXT NOT NULL, `logicalId` TEXT NOT NULL, `localRecordId` TEXT NOT NULL, PRIMARY KEY(`userId`, `repoId`, `recordType`, `logicalId`))""")
+        db.execSQL("""CREATE UNIQUE INDEX IF NOT EXISTS `index_sync_projections_userId_repoId_recordType_localRecordId` ON `sync_projections` (`userId`, `repoId`, `recordType`, `localRecordId`)""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS `sync_identity_proposals` (`proposalId` TEXT NOT NULL, `userId` INTEGER NOT NULL, `repoId` INTEGER NOT NULL, `recordType` TEXT NOT NULL, `firstSourceId` TEXT NOT NULL, `secondSourceId` TEXT NOT NULL, `firstHeadId` TEXT NOT NULL, `secondHeadId` TEXT NOT NULL, `firstPayloadJson` TEXT NOT NULL, `secondPayloadJson` TEXT NOT NULL, `details` TEXT NOT NULL, `status` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`proposalId`))""")
+        db.execSQL("""CREATE INDEX IF NOT EXISTS `index_sync_identity_proposals_userId_repoId_recordType_status` ON `sync_identity_proposals` (`userId`, `repoId`, `recordType`, `status`)""")
+        db.execSQL("""CREATE INDEX IF NOT EXISTS `index_sync_identity_proposals_firstHeadId` ON `sync_identity_proposals` (`firstHeadId`)""")
+        db.execSQL("""CREATE INDEX IF NOT EXISTS `index_sync_identity_proposals_secondHeadId` ON `sync_identity_proposals` (`secondHeadId`)""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS `sync_legacy_checkpoints` (`userId` INTEGER NOT NULL, `repoId` INTEGER NOT NULL, `recordType` TEXT NOT NULL, `sourceRecordId` TEXT NOT NULL, `checkpointKind` TEXT NOT NULL, `installationId` TEXT NOT NULL, `eventId` TEXT NOT NULL, PRIMARY KEY(`userId`, `repoId`, `recordType`, `sourceRecordId`, `checkpointKind`, `installationId`))""")
+        db.execSQL("""CREATE UNIQUE INDEX IF NOT EXISTS `index_sync_legacy_checkpoints_eventId` ON `sync_legacy_checkpoints` (`eventId`)""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS `sync_import_receipts` (`packageId` TEXT NOT NULL, `userId` INTEGER NOT NULL, `packageDigest` TEXT, `status` TEXT NOT NULL, `details` TEXT NOT NULL, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`packageId`))""")
+        db.execSQL("""CREATE INDEX IF NOT EXISTS `index_sync_import_receipts_userId_status` ON `sync_import_receipts` (`userId`, `status`)""")
+    }
+}
