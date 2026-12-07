@@ -46,7 +46,8 @@ For the signed-in GitHub user, across all locally stored repositories:
 
 - GitHub credentials of any kind: access tokens, refresh tokens, personal access tokens, GitHub
   App client secrets (the app has none), encrypted credential storage, and pending sign-in state.
-  Packages containing credential-shaped material are rejected on import.
+  Packages containing some credential-shaped material are rejected on export and import. This
+  heuristic can reject harmless examples and cannot detect every secret; inspect notes before sharing.
 - The authentication method used on either device (GitHub App/Device Flow, browser, PAT, …).
 - Local UI preferences, DataStore settings, WorkManager schedules.
 - Sample workspace data (the sample account cannot be exported).

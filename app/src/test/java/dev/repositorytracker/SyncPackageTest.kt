@@ -39,6 +39,18 @@ class SyncPackageTest {
         assertEquals(category.id, decoded.records.single().recordId)
     }
 
+    @Test fun credentialShapedNotesAreRejectedOnExportValidationAsWellAsImport() {
+        // Synthetic placeholder, not a real credential.
+        val sensitive = feature.copy(notes = "ghp_" + "x".repeat(25))
+        val candidate = pkg(listOf(envelope(SYNC_FEATURE, sensitive.id, featurePayloadJson(sensitive))))
+        try {
+            SyncPackageCodec.validate(candidate)
+            fail("Export validation must not emit this token-shaped value")
+        } catch (_: SyncRejectException) {
+        }
+        rejects(SyncPackageCodec.encode(candidate))
+    }
+
     @Test fun supportedAddAndRemoveCategoryAndFeatureTypesAreAccepted() {
         val removalCategory = category.copy(
             id = "cat-remove", name = "Removal backlog", nameKey = "$REMOVE:${categoryKey("Removal backlog")}", type = REMOVE

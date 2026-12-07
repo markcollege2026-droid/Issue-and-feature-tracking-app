@@ -185,9 +185,9 @@ object SyncPackageCodec {
 
     private fun rejectCredentialMaterial(text: String) {
         val keyPattern = Regex("""(?i)"(access[_-]?token|refresh[_-]?token|password|client[_-]?secret|authorization|credential|api[_-]?key)"\s*:""")
-        val valuePattern = Regex("""(github_pat_[A-Za-z0-9_]{20,}|ghu_[A-Za-z0-9]{20,}|ghr_[A-Za-z0-9]{20,})""")
+        val valuePattern = Regex("""(github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,})""")
         if (keyPattern.containsMatchIn(text) || valuePattern.containsMatchIn(text)) {
-            throw SyncRejectException("This package appears to contain sign-in credentials and was rejected. Export a fresh package from Repo Ledger instead.")
+            throw SyncRejectException("This package appears to contain sign-in credentials. Remove sensitive text before exporting or importing it.")
         }
     }
 
@@ -255,9 +255,12 @@ object SyncPackageCodec {
             // Natural keys are unique among live rows only. Historical tombstones may
             // share a former category name or tracked issue with a later new identity.
         }
-        if (syncJson.encodeToString(pkg).toByteArray(Charsets.UTF_8).size > SYNC_MAX_PACKAGE_BYTES) {
+        val encoded = syncJson.encodeToString(pkg)
+        if (encoded.toByteArray(Charsets.UTF_8).size > SYNC_MAX_PACKAGE_BYTES) {
             throw SyncRejectException("This sync package is too large to export or import safely.")
         }
+        // Apply the same heuristic on export and on import; it is not a complete secret scanner.
+        rejectCredentialMaterial(encoded)
     }
 
     private fun validateEnvelope(envelope: SyncEnvelope, pkg: SyncPackage, repoIds: Set<Long>, deleted: Boolean) {
