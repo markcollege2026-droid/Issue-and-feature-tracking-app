@@ -219,6 +219,12 @@ jobs:
             app/build/outputs/apk/release/app-release.apk
             app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+      - name: Print generated Room schema for restricted environments
+        if: ${{ always() && matrix.build == 'primary' }}
+        run: |
+          printf 'ROOM_SCHEMA_GZIP_BASE64='
+          gzip -c app/schemas/dev.repositorytracker.TrackerDatabase/6.json | base64 -w0
+          echo
       - name: Upload generated Room schema
         if: ${{ always() && matrix.build == 'primary' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
