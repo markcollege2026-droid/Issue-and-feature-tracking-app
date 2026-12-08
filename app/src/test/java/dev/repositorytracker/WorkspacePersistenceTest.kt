@@ -622,4 +622,33 @@ class WorkspacePersistenceTest {
         assertNull(db.syncDao().meta(SYNC_CATEGORY, old.id))
     }
 
+
+    @Test fun recorderKeepsRepeatedContentOccurrencesDistinct() = runBlocking {
+        val cat = SyncEventRecorder(db).local(setOf(repo.userId)) { store.createCategory(repo.key, "Timers") }
+        val original = Bug(id = "event-bug", userId = repo.userId, repoId = repo.id, title = "Bug", notes = "X")
+        SyncEventRecorder(db).local(setOf(repo.userId)) { store.saveBug(original) }
+        val first = eventHead(SYNC_BUG, original.id)
+        SyncEventRecorder(db).local(setOf(repo.userId)) { store.saveBug(db.dao().bug(original.id)!!.copy(notes = "Y")) }
+        val second = eventHead(SYNC_BUG, original.id)
+        SyncEventRecorder(db).local(setOf(repo.userId)) { store.saveBug(db.dao().bug(original.id)!!.copy(notes = "X")) }
+        val third = eventHead(SYNC_BUG, original.id)
+        assertEquals("create", first.operation); assertEquals("edit", second.operation); assertEquals("edit", third.operation)
+        assertEquals(listOf(first.eventId), second.parents); assertEquals(listOf(second.eventId), third.parents)
+        assertNotEquals(first.eventId, third.eventId)
+        assertEquals(cat.id, db.syncDao().categoryById(cat.id)!!.id)
+    }
+
+    @Test fun recorderRejectsMultipleHeadsWithoutDiscardingEither() = runBlocking {
+        val cat = SyncEventRecorder(db).local(setOf(repo.userId)) { store.createCategory(repo.key, "Timers") }
+        val first = eventHead(SYNC_CATEGORY, cat.id)
+        val competing = first.copy(eventId = uuid(), operation = "checkpoint", ancestryUnknown = true)
+        db.withTransaction {
+            SyncEventRecorder(db).persist(competing, true)
+            db.syncEventDao().insertEventHead(SyncEventHeadRow(repo.userId, repo.id, SYNC_CATEGORY, first.logicalId, competing.eventId))
+        }
+        assertTrue(runCatching { SyncEventRecorder(db).local(setOf(repo.userId)) { store.rename(cat, "Changed") } }.isFailure)
+        assertEquals(cat, db.syncDao().categoryById(cat.id))
+        assertEquals(setOf(first.eventId, competing.eventId), db.syncEventDao().heads(repo.userId, repo.id, SYNC_CATEGORY, first.logicalId).map { it.eventId }.toSet())
+    }
+
 }
