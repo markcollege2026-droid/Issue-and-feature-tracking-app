@@ -144,6 +144,7 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
     private val dao get() = db.dao()
     private val syncDao get() = db.syncDao()
     private val recorder = SyncRecorder(db)
+    private val eventRecorder = SyncEventRecorder(db)
 
     suspend fun deviceId(): String = recorder.deviceId()
 
@@ -254,7 +255,7 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
         if (pkg.gitHubUserId != targetUserId) {
             throw SyncRejectException("This package belongs to a different GitHub account and cannot be imported into this workspace.")
         }
-        return db.withTransaction {
+        return eventRecorder.legacy(setOf(targetUserId)) {
             val previousImport = validateExistingImportLocked(pkg, targetUserId)
             validateGlobalOwnershipLocked(pkg)
             // Plan before repair, using the same in-memory synthesis as preview. Both steps
@@ -262,11 +263,11 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
             val plan = SyncMergePlanner.plan(pkg, loadLocalStateLocked(targetUserId))
             if (expectedPlan != null && plan != expectedPlan) throw SyncPreviewChangedException(plan)
             if (previousImport != null || plan.duplicatePackage)
-                return@withTransaction ImportSummary(pkg.packageId, duplicatePackage = true)
+                return@legacy ImportSummary(pkg.packageId, duplicatePackage = true)
             // Until individual outcomes can be recorded durably, never partially apply a
             // dependency-blocked package. The original file remains safe to retry later.
             if (plan.problems.isNotEmpty())
-                return@withTransaction ImportSummary(pkg.packageId, problems = plan.problems.size,
+                return@legacy ImportSummary(pkg.packageId, problems = plan.problems.size,
                     skipped = plan.skipped.size, blocked = true)
             repairMetasLocked(targetUserId, now())
             applyPlanLocked(pkg, plan, targetUserId, now())
@@ -278,7 +279,7 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
 
     /** Applies a previously computed plan transactionally. Used by tests to force a rollback. */
     internal suspend fun applyPlan(pkg: SyncPackage, plan: MergePlan, targetUserId: Long): ImportSummary =
-        db.withTransaction { applyPlanLocked(pkg, plan, targetUserId, now()) }
+        eventRecorder.legacy(setOf(targetUserId)) { applyPlanLocked(pkg, plan, targetUserId, now()) }
 
     suspend fun openConflicts(userId: Long): List<SyncConflict> =
         syncDao.conflictList(userId).filter { it.status == SyncConflict.OPEN }
@@ -310,6 +311,7 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
     suspend fun resolveConflict(conflictId: String, keepLocal: Boolean, at: Long = now()) {
         db.withTransaction {
             val conflict = syncDao.conflict(conflictId) ?: throw UserError("This conflict no longer exists.")
+            eventRecorder.legacy(setOf(conflict.userId)) {
             if (conflict.status != SyncConflict.OPEN) throw UserError("This conflict was already resolved.")
             repairMetasLocked(conflict.userId, at)
             val deviceId = recorder.deviceId()
@@ -411,6 +413,7 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
             }
             syncDao.saveConflictResolved(conflict.copy(status = SyncConflict.RESOLVED,
                 resolution = if (keepLocal) SyncConflict.KEPT_LOCAL else SyncConflict.ACCEPTED_REMOTE, resolvedAt = at))
+            }
         }
     }
 

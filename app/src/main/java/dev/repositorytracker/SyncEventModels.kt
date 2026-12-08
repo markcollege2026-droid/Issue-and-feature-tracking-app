@@ -145,6 +145,12 @@ interface SyncEventDao {
     suspend fun event(id: String): SyncEventRow?
     @Query("SELECT * FROM sync_event_parents WHERE eventId = :id ORDER BY parentEventId")
     suspend fun parents(id: String): List<SyncEventParentRow>
+    @Query("DELETE FROM sync_event_heads WHERE userId = :user AND repoId = :repo AND recordType = :type AND logicalId = :logical AND eventId = :event")
+    suspend fun deleteHead(user: Long, repo: Long, type: String, logical: String, event: String): Int
+    @Query("SELECT * FROM sync_projections WHERE userId = :user AND repoId = :repo AND recordType = :type AND localRecordId = :local")
+    suspend fun projectionForLocal(user: Long, repo: Long, type: String, local: String): SyncProjectionRow?
+    @Query("SELECT * FROM sync_source_identities WHERE userId = :user AND repoId = :repo AND recordType = :type AND logicalId = :logical")
+    suspend fun sourcesForLogical(user: Long, repo: Long, type: String, logical: String): List<SyncSourceIdentityRow>
     @Query("SELECT * FROM sync_event_heads WHERE userId = :user AND repoId = :repo AND recordType = :type AND logicalId = :logical")
     suspend fun heads(user: Long, repo: Long, type: String, logical: String): List<SyncEventHeadRow>
     @Query("SELECT * FROM sync_source_identities WHERE userId = :user AND repoId = :repo AND recordType = :type AND sourceRecordId = :source")
