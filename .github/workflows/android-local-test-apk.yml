@@ -5,11 +5,74 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      lint_ref:
+        description: Optional exact commit to evaluate with standalone lint
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 jobs:
+  standalone-lint:
+    name: Standalone Android release lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      REPO_LEDGER_OAUTH_HOST: ${{ vars.REPO_LEDGER_OAUTH_HOST }}
+      GITHUB_READ_CLIENT_ID: ${{ vars.GITHUB_READ_CLIENT_ID }}
+      GITHUB_WRITE_CLIENT_ID: ${{ vars.GITHUB_WRITE_CLIENT_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.lint_ref || github.sha }}
+          persist-credentials: false
+      - name: Identify lint source
+        run: echo "::notice::Standalone lint source commit $(git rev-parse HEAD)"
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-read-only: true
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
+      - name: Run standalone lint
+        id: lint
+        run: ./gradlew --no-daemon --no-build-cache :app:lintRelease
+      - name: Report lint findings
+        if: ${{ always() && steps.lint.outcome != 'skipped' }}
+        shell: bash
+        run: |
+          python3 - <<'PYTHON'
+          import collections
+          import pathlib
+          import xml.etree.ElementTree as ET
+          p = pathlib.Path('app/build/reports/lint-results-release.xml')
+          if not p.is_file():
+              raise SystemExit('Lint XML report unavailable; the result is inconclusive.')
+          issues = ET.parse(p).getroot().findall('issue')
+          counts = collections.Counter(issue.get('severity', 'unknown') for issue in issues)
+          print('::notice::Lint findings: ' + ', '.join(f'{key}={counts.get(key, 0)}' for key in ('Fatal', 'Error', 'Warning', 'Informational', 'Ignore')) + f'; total={len(issues)}')
+          for issue in issues:
+              loc = issue.find('location')
+              path = loc.get('file', '') if loc is not None else ''
+              line = loc.get('line', '') if loc is not None else ''
+              msg = f"{issue.get('severity')}: {issue.get('id')} {path}:{line} {issue.get('message', '')}"
+              print('::notice::' + msg.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A'))
+          PYTHON
+      - name: Upload standalone lint report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: standalone-lint-report
+          path: app/build/reports/lint-results-release.*
+          if-no-files-found: ignore
   broker:
     name: OAuth broker contract tests
     runs-on: ubuntu-latest
