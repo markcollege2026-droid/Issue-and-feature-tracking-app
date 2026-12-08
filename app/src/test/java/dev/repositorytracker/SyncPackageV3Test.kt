@@ -10,7 +10,9 @@ class SyncPackageV3Test {
     private val b = WireSource(10, 42, "category", "source-b")
     private fun payload(s: WireSource, title: String = "Timers") = JsonObject(linkedMapOf(
         "id" to JsonPrimitive(s.sourceId), "userId" to JsonPrimitive(s.userId),
-        "repoId" to JsonPrimitive(s.repoId), "name" to JsonPrimitive(title)))
+        "repoId" to JsonPrimitive(s.repoId), "name" to JsonPrimitive(title),
+        "nameKey" to JsonPrimitive("Add:" + title.lowercase()), "type" to JsonPrimitive("Add"),
+        "sortOrder" to JsonPrimitive(1), "createdAt" to JsonPrimitive(100)))
     private fun event(id: String, source: WireSource = a, logical: String = "logical-a",
         op: String = "create", parents: List<String> = emptyList(), deleted: Boolean = false,
         unknown: Boolean = false, name: String = "Timers"): WireEvent {
@@ -34,6 +36,19 @@ class SyncPackageV3Test {
         assertEquals(first, SyncPackageV3Codec.encode(pkg(listOf(one.copy(payload = reversed)))))
         assertEquals(pkg(listOf(one)), SyncPackageV3Codec.decode(first))
         assertEquals(first, SyncPackageV3Codec.encode(SyncPackageV3Codec.decode(first)))
+    }
+
+    @Test fun featureAndBugPayloadShapesAreAccepted() {
+        val featureSource = WireSource(10, 42, "feature", "feature-1")
+        val bugSource = WireSource(10, 42, "bug", "bug-1")
+        val feature = Feature(id = "feature-1", userId = 10, repoId = 42, categoryId = "source-a", title = "Feature")
+        val bug = Bug(id = "bug-1", userId = 10, repoId = 42, title = "Bug")
+        val fp = payloadJsonOf("feature", featurePayloadJson(feature.toPayload()))
+        val bp = payloadJsonOf("bug", bugPayloadJson(bug.toPayload()))
+        val fe = event("feature", featureSource).copy(payload = fp, payloadHash = SyncPackageV3Codec.payloadHash(fp))
+        val be = event("bug", bugSource).copy(payload = bp, payloadHash = SyncPackageV3Codec.payloadHash(bp))
+        val p = pkg(listOf(fe, be))
+        assertEquals(p, SyncPackageV3Codec.decode(SyncPackageV3Codec.encode(p)))
     }
 
     @Test fun repeatedPayloadsAreDistinctEventsAndTamperingFails() {
@@ -83,6 +98,10 @@ class SyncPackageV3Test {
         val remote = event("two", source = a.copy(repoId = 43))
         rejects(pkg(listOf(one.copy(operation = "edit", parents = listOf("two")), remote)).copy(repositoryIds = listOf(42, 43)))
         rejects(pkg(listOf(one.copy(payload = payload(a.copy(userId = 20)), payloadHash = SyncPackageV3Codec.payloadHash(payload(a.copy(userId = 20)))))))
+        val missing = JsonObject(one.payload.filterKeys { it != "name" })
+        rejects(pkg(listOf(one.copy(payload = missing, payloadHash = SyncPackageV3Codec.payloadHash(missing)))))
+        val wrongType = JsonObject(one.payload + ("sortOrder" to JsonPrimitive("not-a-number")))
+        rejects(pkg(listOf(one.copy(payload = wrongType, payloadHash = SyncPackageV3Codec.payloadHash(wrongType)))))
     }
 
     @Test fun reconciliationRequiresReviewedMembersAndMatchingHeadParents() {

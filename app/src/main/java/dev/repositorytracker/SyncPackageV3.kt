@@ -180,6 +180,15 @@ object SyncPackageV3Codec {
                 user == null || user.isString || user.content.toLongOrNull() != event.source.userId ||
                 repo == null || repo.isString || repo.content.toLongOrNull() != event.source.repoId)
                 reject("An event payload does not match its scoped source identity.")
+            // Require the actual schema-3 record shape, including all non-optional fields.
+            // Business rules and relationship ownership still belong to the receiving service.
+            try {
+                when (event.source.recordType) {
+                    "category" -> wireJson.decodeFromJsonElement(CategoryPayload.serializer(), p)
+                    "feature" -> wireJson.decodeFromJsonElement(FeaturePayload.serializer(), p)
+                    "bug" -> wireJson.decodeFromJsonElement(BugPayload.serializer(), p)
+                }
+            } catch (_: Exception) { reject("An event payload is missing or has invalid record fields.") }
             if (payloadHash(p) != event.payloadHash) reject("An event payload failed its integrity check.")
         }
         for (ref in pkg.externalParents) {
@@ -272,6 +281,8 @@ object SyncPackageV3Codec {
 /** Bounded lexical preflight rejects duplicate keys and large root arrays before object decoding. */
 private class JsonPreflight(private val text: String) {
     private var i = 0
+    private var parentEdges = 0L
+    private var reviewedHeads = 0L
     private fun bad(): Nothing = throw SyncRejectException("This sync package contains malformed or ambiguous JSON.")
     private fun ws() { while (i < text.length && text[i] in " \n\r\t") i++ }
     private fun string(): String {
@@ -298,7 +309,7 @@ private class JsonPreflight(private val text: String) {
                 while (true) {
                     ws(); val key = string(); if (!seen.add(key)) bad()
                     ws(); if (i >= text.length || text[i++] != ':') bad()
-                    value(depth + 1, if (depth == 0) key else null)
+                    value(depth + 1, if (depth == 0 || depth == 2) key else null)
                     ws(); if (i >= text.length) bad()
                     when (text[i++]) { '}' -> return; ',' -> Unit; else -> bad() }
                 }
@@ -314,6 +325,10 @@ private class JsonPreflight(private val text: String) {
                 }
                 while (true) {
                     if (++count > limit) throw SyncRejectException("This sync package has too many items.")
+                    if (depth == 3 && rootKey == "parents" && ++parentEdges > SYNC_V3_MAX_EDGES)
+                        throw SyncRejectException("This sync package has too many parent edges.")
+                    if (depth == 3 && rootKey == "reviewed" && ++reviewedHeads > SYNC_V3_MAX_EDGES)
+                        throw SyncRejectException("This sync package has too many reviewed heads.")
                     value(depth + 1, null)
                     ws(); if (i >= text.length) bad()
                     when (text[i++]) { ']' -> return; ',' -> Unit; else -> bad() }
