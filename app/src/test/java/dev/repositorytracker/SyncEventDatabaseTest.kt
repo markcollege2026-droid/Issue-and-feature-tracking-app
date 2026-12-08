@@ -8,6 +8,8 @@ import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.*
@@ -25,7 +27,7 @@ class SyncEventDatabaseTest {
     private fun open(name: String, migration: Migration = MIGRATION_5_6): TrackerDatabase {
         if (name !in names) names += name
         return Room.databaseBuilder(context, TrackerDatabase::class.java, name)
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, migration).build()
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, migration, MIGRATION_6_7).build()
     }
     @After fun cleanup() { names.forEach { context.deleteDatabase(it) } }
 
@@ -85,11 +87,11 @@ class SyncEventDatabaseTest {
         downgradeFixture(db); db.close()
         db = open(name)
         assertEquals(before, snapshot(db)) // Opening triggers the registered migration and Room schema validation.
-        assertEquals(6, db.openHelper.readableDatabase.version)
+        assertEquals(7, db.openHelper.readableDatabase.version)
         assertEquals("deleted snapshot", db.syncDao().tombstone("category", "deleted")!!.payloadJson)
         assertEquals(2, db.syncDao().conflictList(10).size)
         assertEquals("old summary without digest", db.syncDao().importById("old-package")!!.summary)
-        assertNull(db.syncEventDao().receipt("old-package"))
+        assertNull(db.syncEventDao().receipt(10, "old-package"))
         assertEquals("keep", db.dao().feature(feature.id)!!.title)
         assertEquals(1, db.dao().categories(20).first().size)
         // Existing category primary IDs remain globally unique; multiple scoped source IDs are tested separately.
@@ -123,8 +125,96 @@ class SyncEventDatabaseTest {
         }
         helper.close()
         db = open(name)
-        assertEquals(6, db.openHelper.writableDatabase.version)
+        assertEquals(7, db.openHelper.writableDatabase.version)
         assertTrue(snapshot(db).values.all { it.isEmpty() })
+        db.close()
+    }
+
+    // Reconstruct v6 from the current schema: all tables except receipts are unchanged.
+    // The original Room v6 identity hash comes from the checked-in compiler-generated 6.json.
+    private fun makeVersionSix(db: TrackerDatabase) {
+        val sql = db.openHelper.writableDatabase
+        sql.beginTransaction()
+        try {
+            sql.execSQL("DROP TABLE sync_import_receipts")
+            sql.execSQL("CREATE TABLE sync_import_receipts (packageId TEXT NOT NULL, userId INTEGER NOT NULL, packageDigest TEXT, status TEXT NOT NULL, details TEXT NOT NULL, updatedAt INTEGER NOT NULL, PRIMARY KEY(packageId))")
+            sql.execSQL("CREATE INDEX index_sync_import_receipts_userId_status ON sync_import_receipts (userId, status)")
+            sql.execSQL("UPDATE room_master_table SET identity_hash='7375284d441c32e60f1a864733a3d9ac' WHERE id=42")
+            sql.version = 6
+            sql.setTransactionSuccessful()
+        } finally { sql.endTransaction() }
+    }
+
+    @Test fun versionSixReceiptsAndOtherDataSurviveUpgradeAndRollback() = runBlocking {
+        val name = "event-v6-receipts.db"
+        var db = open(name)
+        db.dao().saveUser(User(10, "one", null, 1))
+        db.syncDao().saveTombstone(SyncTombstone("feature", "old", 10, 42, 1, 0, null, 1, "device", "snapshot"))
+        val event = SyncEventRow("event", 10, 42, "feature", "old", "checkpoint", "snapshot", "hash", "device", 1, true, true)
+        db.syncEventDao().insertEvent(event)
+        makeVersionSix(db)
+        db.openHelper.writableDatabase.execSQL("INSERT INTO sync_import_receipts VALUES ('package',10,'digest','applied','details',9)")
+        db.openHelper.writableDatabase.execSQL("INSERT INTO sync_import_receipts VALUES ('unknown',20,NULL,'legacy','old',10)")
+        db.close()
+        val fail = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) { MIGRATION_6_7.migrate(db); error("injected") }
+        }
+        db = Room.databaseBuilder(context, TrackerDatabase::class.java, name).addMigrations(fail).build()
+        assertTrue(runCatching { db.openHelper.writableDatabase }.isFailure)
+        db.close()
+        val helper = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(context).name(name)
+                .callback(object : SupportSQLiteOpenHelper.Callback(6) {
+                    override fun onCreate(db: SupportSQLiteDatabase) = Unit
+                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                }).build()
+        )
+        assertEquals(6, helper.writableDatabase.version)
+        helper.writableDatabase.query("SELECT count(*) FROM sync_import_receipts").use { c ->
+            assertTrue(c.moveToFirst()); assertEquals(2, c.getInt(0))
+        }
+        helper.close()
+        db = open(name)
+        assertEquals(event, db.syncEventDao().event("event"))
+        assertEquals("snapshot", db.syncDao().tombstone("feature", "old")!!.payloadJson)
+        assertEquals(SyncImportReceiptRow("package", 10, "digest", "applied", "details", 9), db.syncEventDao().receipt(10, "package"))
+        assertNull(db.syncEventDao().receipt(20, "package"))
+        assertNull(db.syncEventDao().receipt(20, "unknown")!!.packageDigest)
+        assertEquals(ReceiptRecordResult.UNVERIFIABLE, db.syncEventDao().recordReceipt(SyncImportReceiptRow("unknown", 20, "new-digest", "applied", "", 11)))
+        db.close()
+    }
+
+    @Test fun emptyVersionSixMigrates() {
+        val name = "empty-v6-receipts.db"
+        var db = open(name); makeVersionSix(db); db.close()
+        db = open(name)
+        assertEquals(7, db.openHelper.writableDatabase.version)
+        db.openHelper.readableDatabase.query("SELECT count(*) FROM sync_import_receipts").use { c ->
+            assertTrue(c.moveToFirst()); assertEquals(0, c.getInt(0))
+        }
+        db.close()
+    }
+
+    @Test fun accountScopedReceiptIdentityIsAtomicAndDoesNotOverwrite() = runBlocking {
+        val name = "receipt-account-scope.db"
+        var db = open(name)
+        val dao = db.syncEventDao()
+        val a = SyncImportReceiptRow("shared", 10, "digest-a", "applied", "original", 1)
+        val b = SyncImportReceiptRow("shared", 20, "digest-b", "applied", "other", 2)
+        assertEquals(ReceiptRecordResult.INSERTED, dao.recordReceipt(a))
+        assertEquals(ReceiptRecordResult.INSERTED, dao.recordReceipt(b))
+        assertEquals(ReceiptRecordResult.ALREADY_RECORDED, dao.recordReceipt(a.copy(status = "changed", details = "changed", updatedAt = 9)))
+        assertEquals(ReceiptRecordResult.DIGEST_MISMATCH, dao.recordReceipt(a.copy(packageDigest = "digest-b")))
+        assertEquals(a, dao.receipt(10, "shared")); assertEquals(b, dao.receipt(20, "shared"))
+        assertNull(dao.receipt(30, "shared"))
+        assertTrue(runCatching { dao.recordReceipt(a.copy(packageId = "unverified", packageDigest = null)) }.isFailure)
+        assertTrue(runCatching { dao.recordReceipt(a.copy(packageId = "sample", userId = -1)) }.isFailure)
+        assertTrue(runCatching { dao.insertImportReceipt(a.copy(packageDigest = "different")) }.isFailure)
+        val racing = a.copy(packageId = "racing")
+        val results = listOf(async { dao.recordReceipt(racing) }, async { dao.recordReceipt(racing) }).awaitAll()
+        assertEquals(setOf(ReceiptRecordResult.INSERTED, ReceiptRecordResult.ALREADY_RECORDED), results.toSet())
+        db.close(); db = open(name)
+        assertEquals(a, db.syncEventDao().receipt(10, "shared")); assertEquals(b, db.syncEventDao().receipt(20, "shared"))
         db.close()
     }
 
@@ -139,11 +229,14 @@ class SyncEventDatabaseTest {
         x.insertLegacyCheckpoint(checkpoint)
         assertTrue(runCatching { x.insertLegacyCheckpoint(checkpoint.copy(eventId = "another")) }.isFailure)
         assertTrue(runCatching { x.insertEvent(legacy.copy(payloadJson = "different")) }.isFailure)
+        x.insertEvent(legacy.copy(eventId = "event-b", sourceRecordId = "source-b", legacyOrigin = false))
+        x.insertEvent(legacy.copy(eventId = "resolve", operation = "resolve", legacyOrigin = false, ancestryUnknown = false))
         val edge1 = SyncEventParentRow("resolve", "event-a", 10, 42, "category")
-        val edge2 = edge1.copy(parentEventId = "not-yet-present")
-        x.insertEventParent(edge1); x.insertEventParent(edge2)
+        val edge2 = edge1.copy(parentEventId = "event-b")
+        val edge3 = edge1.copy(parentEventId = "not-yet-present")
+        x.insertEventParent(edge1); x.insertEventParent(edge2); x.insertEventParent(edge3)
         assertTrue(runCatching { x.insertEventParent(edge1) }.isFailure)
-        assertEquals(2, x.parents("resolve").size)
+        assertEquals(3, x.parents("resolve").size)
         val logical = SyncLogicalIdentityRow(10, 42, "category", "logical-1", 1)
         x.insertLogicalIdentity(logical); y.insertLogicalIdentity(logical)
         x.insertSourceIdentity(SyncSourceIdentityRow(10, 42, "category", "source-a", "logical-1"))
@@ -171,19 +264,19 @@ class SyncEventDatabaseTest {
         val proposal = SyncIdentityProposalRow("proposal", 10, 42, "category", "source-a", "source-b", "head-a", "head-b", "snapshot-a", "snapshot-b", "collision", "open", 1, 1)
         x.insertIdentityProposal(proposal)
         x.insertImportReceipt(SyncImportReceiptRow("receipt", 10, "digest", "applied", "", 3))
-        assertNull(x.receipt("proposal"))
+        assertNull(x.receipt(10, "proposal"))
         a.close(); b.close()
         a = open(aName); b = open(bName)
         assertEquals(legacy, a.syncEventDao().event("event-a"))
         assertTrue(a.syncEventDao().event("event-a")!!.ancestryUnknown)
         assertEquals(checkpoint, a.syncEventDao().checkpoint(10, 42, "category", "source-a", "live", "device-a"))
-        assertEquals(2, a.syncEventDao().parents("resolve").size)
+        assertEquals(3, a.syncEventDao().parents("resolve").size)
         assertEquals(2, a.syncEventDao().heads(10, 42, "category", "logical-1").size)
         assertEquals("local-a", a.syncEventDao().projection(10, 42, "category", "logical-1")!!.localRecordId)
         assertEquals("local-b", b.syncEventDao().projection(10, 42, "category", "logical-1")!!.localRecordId)
         assertEquals(proposal, a.syncEventDao().proposal("proposal"))
-        assertNull(a.syncEventDao().receipt("proposal"))
-        assertEquals("digest", a.syncEventDao().receipt("receipt")!!.packageDigest)
+        assertNull(a.syncEventDao().receipt(10, "proposal"))
+        assertEquals("digest", a.syncEventDao().receipt(10, "receipt")!!.packageDigest)
         assertEquals(2, a.syncEventDao().membersForSource(10, 42, "category", "source-a").size)
         a.close(); b.close()
     }

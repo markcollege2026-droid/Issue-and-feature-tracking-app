@@ -55,7 +55,7 @@ class TrackerApp : Application(), Configuration.Provider {
 @Module @InstallIn(SingletonComponent::class)
 object TrackerModule {
     @Provides @Singleton fun database(@ApplicationContext context: Context): TrackerDatabase =
-        Room.databaseBuilder(context, TrackerDatabase::class.java, "repo-ledger.db").addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6).build()
+        Room.databaseBuilder(context, TrackerDatabase::class.java, "repo-ledger.db").addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7).build()
 
     private fun client(base: String, api: Boolean): Retrofit {
         val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)

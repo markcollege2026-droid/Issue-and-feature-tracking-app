@@ -16,7 +16,7 @@ class SyncMigrationInstrumentationTest {
         val name = "instrumented-sync-v5.db"
         context.deleteDatabase(name)
         fun open() = Room.databaseBuilder(context, TrackerDatabase::class.java, name)
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6).build()
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7).build()
         var db = open()
         try {
             val category = Category(id = "cat", userId = 10, repoId = 42, name = "Timers", nameKey = "Add:timers")
@@ -36,7 +36,7 @@ class SyncMigrationInstrumentationTest {
             db = open()
             assertEquals("kept", db.dao().feature("feature")!!.title)
             assertEquals("snapshot", db.syncDao().tombstone("category", "deleted")!!.payloadJson)
-            assertEquals(6, db.openHelper.readableDatabase.version)
+            assertEquals(7, db.openHelper.readableDatabase.version)
             db.syncEventDao().insertEvent(SyncEventRow("legacy", 10, 42, "category", "cat", "checkpoint", "snapshot", "digest", "device", 1, true, true))
             db.close()
             db = open()

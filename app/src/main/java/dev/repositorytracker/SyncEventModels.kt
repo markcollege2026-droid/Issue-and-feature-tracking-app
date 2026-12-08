@@ -5,6 +5,7 @@ import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.Insert
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
@@ -114,7 +115,7 @@ data class SyncLegacyCheckpointRow(
     val installationId: String,
     val eventId: String
 )
-@Entity(tableName = "sync_import_receipts", primaryKeys = ["packageId"], indices = [Index(value = ["userId", "status"])])
+@Entity(tableName = "sync_import_receipts", primaryKeys = ["userId", "packageId"], indices = [Index(value = ["userId", "status"])])
 data class SyncImportReceiptRow(
     val packageId: String,
     val userId: Long,
@@ -123,6 +124,9 @@ data class SyncImportReceiptRow(
     val details: String,
     val updatedAt: Long
 )
+/** A receipt is not by itself a successful import; callers must inspect its stored status. */
+enum class ReceiptRecordResult { INSERTED, ALREADY_RECORDED, DIGEST_MISMATCH, UNVERIFIABLE }
+
 @Dao
 interface SyncEventDao {
     @Insert suspend fun insertEvent(value: SyncEventRow)
@@ -153,8 +157,22 @@ interface SyncEventDao {
     suspend fun projection(user: Long, repo: Long, type: String, logical: String): SyncProjectionRow?
     @Query("SELECT * FROM sync_identity_proposals WHERE proposalId = :id")
     suspend fun proposal(id: String): SyncIdentityProposalRow?
-    @Query("SELECT * FROM sync_import_receipts WHERE packageId = :id")
-    suspend fun receipt(id: String): SyncImportReceiptRow?
+    @Query("SELECT * FROM sync_import_receipts WHERE userId = :user AND packageId = :id")
+    suspend fun receipt(user: Long, id: String): SyncImportReceiptRow?
+
+    /** Atomic identity/digest check; never replace or change an existing outcome. */
+    @Transaction
+    suspend fun recordReceipt(value: SyncImportReceiptRow): ReceiptRecordResult {
+        require(value.userId > 0 && !value.packageDigest.isNullOrBlank()) { "A verified account and digest are required." }
+        val previous = receipt(value.userId, value.packageId)
+        if (previous == null) {
+            insertImportReceipt(value)
+            return ReceiptRecordResult.INSERTED
+        }
+        if (previous.packageDigest.isNullOrBlank()) return ReceiptRecordResult.UNVERIFIABLE
+        return if (previous.packageDigest == value.packageDigest) ReceiptRecordResult.ALREADY_RECORDED
+            else ReceiptRecordResult.DIGEST_MISMATCH
+    }
 }
 
 /** Additive only; Room executes the upgrade in its migration transaction. */
@@ -186,5 +204,16 @@ val MIGRATION_5_6 = object : Migration(5, 6) {
         db.execSQL("""CREATE UNIQUE INDEX IF NOT EXISTS `index_sync_legacy_checkpoints_eventId` ON `sync_legacy_checkpoints` (`eventId`)""")
         db.execSQL("""CREATE TABLE IF NOT EXISTS `sync_import_receipts` (`packageId` TEXT NOT NULL, `userId` INTEGER NOT NULL, `packageDigest` TEXT, `status` TEXT NOT NULL, `details` TEXT NOT NULL, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`packageId`))""")
         db.execSQL("""CREATE INDEX IF NOT EXISTS `index_sync_import_receipts_userId_status` ON `sync_import_receipts` (`userId`, `status`)""")
+    }
+}
+
+/** Preserve all v6 receipt rows, including historic null digests, while isolating accounts. */
+val MIGRATION_6_7 = object : Migration(6, 7) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("""CREATE TABLE `sync_import_receipts_new` (`packageId` TEXT NOT NULL, `userId` INTEGER NOT NULL, `packageDigest` TEXT, `status` TEXT NOT NULL, `details` TEXT NOT NULL, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`userId`, `packageId`))""")
+        db.execSQL("""INSERT INTO `sync_import_receipts_new` (`packageId`, `userId`, `packageDigest`, `status`, `details`, `updatedAt`) SELECT `packageId`, `userId`, `packageDigest`, `status`, `details`, `updatedAt` FROM `sync_import_receipts`""")
+        db.execSQL("DROP TABLE `sync_import_receipts`")
+        db.execSQL("ALTER TABLE `sync_import_receipts_new` RENAME TO `sync_import_receipts`")
+        db.execSQL("CREATE INDEX `index_sync_import_receipts_userId_status` ON `sync_import_receipts` (`userId`, `status`)")
     }
 }

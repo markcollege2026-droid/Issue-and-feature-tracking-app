@@ -59,7 +59,7 @@ class WorkspacePersistenceTest {
         }
     }
     private fun open() {
-        db = Room.databaseBuilder(context, TrackerDatabase::class.java, name).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6).build()
+        db = Room.databaseBuilder(context, TrackerDatabase::class.java, name).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7).build()
         val client = Retrofit.Builder().baseUrl(server.url("/"))
             .client(OkHttpClient.Builder().retryOnConnectionFailure(false).addInterceptor { chain ->
                 if (offline) throw java.io.IOException("Offline fixture")

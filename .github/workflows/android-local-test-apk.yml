@@ -222,12 +222,22 @@ jobs:
       - name: Verify checked-in Room schema is current
         if: ${{ !cancelled() && matrix.build == 'primary' && steps.assemble_apks.outcome == 'success' }}
         run: git diff --exit-code -- app/schemas/dev.repositorytracker.TrackerDatabase/6.json
+      - name: Expose compiler-generated schema for retrieval
+        if: ${{ always() && matrix.build == 'primary' }}
+        run: |
+          schema="$(gzip -c app/schemas/dev.repositorytracker.TrackerDatabase/7.json | base64 -w0)"
+          part=0
+          while [[ -n "$schema" ]]; do
+            part=$((part + 1))
+            echo "::notice title=Room schema $part::ROOM_SCHEMA_PART_${part}=${schema:0:2500}"
+            schema="${schema:2500}"
+          done
       - name: Upload generated Room schema
         if: ${{ always() && matrix.build == 'primary' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: generated-room-schema
-          path: app/schemas/dev.repositorytracker.TrackerDatabase/6.json
+          path: app/schemas/dev.repositorytracker.TrackerDatabase/7.json
           if-no-files-found: error
       - name: Upload unit test and lint reports
         if: ${{ always() && matrix.build == 'primary' }}

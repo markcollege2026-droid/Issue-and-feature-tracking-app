@@ -125,7 +125,7 @@ class DeviceSyncTest {
         val name = "sync-test-$label.db"
         context.deleteDatabase(name)
         val db = Room.databaseBuilder(context, TrackerDatabase::class.java, name)
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6).build()
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7).build()
         val device = Device(label, db, FakeVault(credential))
         devices += device
         runBlocking {
@@ -527,7 +527,7 @@ class DeviceSyncTest {
         val name = "sync-migration.db"
         context.deleteDatabase(name)
         var db = Room.databaseBuilder(context, TrackerDatabase::class.java, name)
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6).build()
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7).build()
         val category = Category(userId = USER, repoId = REPO, name = "Timers", nameKey = "Add:timers")
         val feature = Feature(userId = USER, repoId = REPO, categoryId = category.id, title = "Keep me", notes = "sentinel")
         val bug = Bug(userId = USER, repoId = REPO, title = "Keep bug", severity = "High")
@@ -540,7 +540,7 @@ class DeviceSyncTest {
         sqlite.version = 2
         db.close()
         db = Room.databaseBuilder(context, TrackerDatabase::class.java, name)
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6).build()
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7).build()
         assertEquals(feature, db.dao().feature(feature.id))
         assertEquals(bug, db.dao().bug(bug.id))
         assertEquals(category, db.syncDao().categoryById(category.id))
