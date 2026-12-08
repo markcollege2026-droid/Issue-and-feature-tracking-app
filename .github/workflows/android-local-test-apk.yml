@@ -51,6 +51,9 @@ jobs:
         run: |
           python3 - <<'PYTHON'
           import collections
+          import base64
+          import gzip
+          import json
           import pathlib
           import xml.etree.ElementTree as ET
           p = pathlib.Path('app/build/reports/lint-results-release.xml')
@@ -59,12 +62,19 @@ jobs:
           issues = ET.parse(p).getroot().findall('issue')
           counts = collections.Counter(issue.get('severity', 'unknown') for issue in issues)
           print('::notice::Lint findings: ' + ', '.join(f'{key}={counts.get(key, 0)}' for key in ('Fatal', 'Error', 'Warning', 'Informational', 'Ignore')) + f'; total={len(issues)}')
+          findings = []
           for issue in issues:
               loc = issue.find('location')
               path = loc.get('file', '') if loc is not None else ''
-              line = loc.get('line', '') if loc is not None else ''
-              msg = f"{issue.get('severity')}: {issue.get('id')} {path}:{line} {issue.get('message', '')}"
-              print('::notice::' + msg.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A'))
+              if '/app/' in path:
+                  path = 'app/' + path.split('/app/', 1)[1]
+              findings.append({'severity': issue.get('severity'), 'id': issue.get('id'),
+                               'file': path, 'line': loc.get('line', '') if loc is not None else '',
+                               'message': issue.get('message', '')})
+          data = base64.b64encode(gzip.compress(json.dumps(findings, sort_keys=True).encode())).decode()
+          for start in range(0, len(data), 2500):
+              number = start // 2500 + 1
+              print(f'::notice title=Lint findings {number}::LINT_FINDINGS_PART_{number}={data[start:start + 2500]}')
           PYTHON
       - name: Upload standalone lint report
         if: ${{ always() }}
