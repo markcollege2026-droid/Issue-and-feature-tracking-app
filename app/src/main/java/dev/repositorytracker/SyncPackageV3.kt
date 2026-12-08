@@ -17,6 +17,8 @@ const val SYNC_V3_MAX_EVENTS = 10_000
 const val SYNC_V3_MAX_EDGES = 50_000
 const val SYNC_V3_MAX_REFERENCES = 10_000
 const val SYNC_V3_MAX_DEPTH = 64
+// Bound total backwards graph work across all reconciliation decisions.
+const val SYNC_V3_MAX_REVIEW_TRAVERSAL = 2_000_000
 private val wireJson = Json { encodeDefaults = true; ignoreUnknownKeys = false }
 
 @Serializable
@@ -79,7 +81,10 @@ object SyncPackageV3Codec {
         is JsonArray -> JsonArray(value.map(::canonical))
         else -> value
     }
-    fun canonicalPayload(payload: JsonObject): String = wireJson.encodeToString(JsonElement.serializer(), canonical(payload))
+    fun canonicalPayload(payload: JsonObject): String {
+        validatePayloadBounds(payload)
+        return wireJson.encodeToString(JsonElement.serializer(), canonical(payload))
+    }
     fun payloadHash(payload: JsonObject): String = MessageDigest.getInstance("SHA-256")
         .digest(canonicalPayload(payload).toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
 
@@ -105,6 +110,8 @@ object SyncPackageV3Codec {
         val result = try { wireJson.decodeFromString<SyncPackageV3>(text) }
             catch (_: Exception) { reject("This is not a valid schema-3 sync package.") }
         validate(result)
+        // JSON escapes can hide credential-shaped text from the raw-input heuristic.
+        secrets(wireJson.encodeToString(JsonElement.serializer(), canonical(wireJson.encodeToJsonElement(SyncPackageV3.serializer(), result))))
         return result
     }
 
@@ -230,8 +237,14 @@ object SyncPackageV3Codec {
             if (parent.source.userId != event.source.userId || parent.source.repoId != event.source.repoId ||
                 parent.source.recordType != event.source.recordType)
                 reject("An event parent crosses account, repository or record type.")
-            if (parent.source != event.source && event.operation != "reconcile" && parent.logicalId != event.logicalId)
-                reject("A cross-source parent has a different logical identity.")
+            if (event.operation != "reconcile" && parent.logicalId != event.logicalId)
+                reject("An event parent has a different logical identity.")
+            // A boundary has no payload/state: never infer its deleted state.
+            val includedParent = events[parentId]
+            if (includedParent != null && (
+                    (event.operation in setOf("edit", "delete") && includedParent.deleted) ||
+                    (event.operation == "restore" && !includedParent.deleted)))
+                reject("An event operation is inconsistent with its included parent state.")
         }
         if (pkg.externalParents.any { it.eventId !in usedExternal }) reject("This sync package has an unused history boundary.")
         // Iterative Kahn traversal, bounded by event and edge limits; external parents are unknown leaves.
@@ -249,11 +262,37 @@ object SyncPackageV3Codec {
             }
         }
         if (visited != events.size) reject("This sync package contains a cyclic event graph.")
+
+        // Reviewed heads are snapshots at decision time, not necessarily current heads. A
+        // later concurrent branch is legitimate. But if one reviewed head descends from
+        // another, the decision itself necessarily knows the older one was superseded.
+        var reviewWork = 0L
+        for (decision in pkg.reconciliations) {
+            val reviewedIds = decision.reviewed.map { it.eventId }.toSet()
+            val pending = java.util.ArrayDeque<String>()
+            val seen = mutableSetOf<String>()
+            reviewedIds.forEach { pending.add(it) }
+            while (pending.isNotEmpty()) {
+                val current = pending.removeFirst()
+                if (!seen.add(current)) continue
+                if (++reviewWork > SYNC_V3_MAX_REVIEW_TRAVERSAL)
+                    reject("This sync package has too much reconciliation history to validate safely.")
+                for (parent in events[current]?.parents.orEmpty()) {
+                    if (++reviewWork > SYNC_V3_MAX_REVIEW_TRAVERSAL)
+                        reject("This sync package has too much reconciliation history to validate safely.")
+                    if (parent in reviewedIds)
+                        reject("A reconciliation reviews a head already superseded by another reviewed head.")
+                    if (parent in events) pending.add(parent)
+                }
+            }
+        }
         val seenHeads = mutableSetOf<Pair<String, String>>()
         for (head in pkg.heads) {
             val event = events[head.eventId] ?: reject("A package head does not refer to an included event.")
             if (head.logicalId != event.logicalId || !seenHeads.add(head.logicalId to head.eventId))
                 reject("This sync package has an invalid or duplicate head.")
+            if (!children[head.eventId].isNullOrEmpty())
+                reject("A declared package head has an included descendant.")
         }
     }
 
@@ -267,11 +306,13 @@ object SyncPackageV3Codec {
                 reject("An event payload is too complex.")
             when (value) {
                 is JsonObject -> {
-                    if (value.keys.any { it.length > SYNC_MAX_TEXT }) reject("An event payload field is too large.")
+                    if (value.keys.any { it.length > SYNC_MAX_TEXT || !wellFormedUnicode(it) })
+                        reject("An event payload field is too large or contains invalid Unicode.")
                     value.values.forEach { pending.add(it to depth + 1) }
                 }
                 is JsonArray -> value.forEach { pending.add(it to depth + 1) }
-                is JsonPrimitive -> if (value.content.length > SYNC_MAX_TEXT) reject("An event payload field is too large.")
+                is JsonPrimitive -> if (value.content.length > SYNC_MAX_TEXT || !wellFormedUnicode(value.content))
+                    reject("An event payload field is too large or contains invalid Unicode.")
             }
         }
     }
@@ -291,7 +332,9 @@ private class JsonPreflight(private val text: String) {
         while (i < text.length) {
             val ch = text[i++]
             if (ch == '"') {
-                return try { Json.decodeFromString<String>(text.substring(start, i)) } catch (_: Exception) { bad() }
+                val decoded = try { Json.decodeFromString<String>(text.substring(start, i)) } catch (_: Exception) { bad() }
+                if (!wellFormedUnicode(decoded)) bad()
+                return decoded
             }
             if (ch == '\\') { if (i >= text.length) bad(); i++ }
             else if (ch.code < 0x20) bad()
@@ -343,4 +386,16 @@ private class JsonPreflight(private val text: String) {
             }
         }
     }
+}
+
+/** Reject unpaired UTF-16 surrogates before UTF-8 hashing can replace them with '?'. */
+private fun wellFormedUnicode(value: String): Boolean {
+    var i = 0
+    while (i < value.length) {
+        val c = value[i++]
+        if (Character.isHighSurrogate(c)) {
+            if (i >= value.length || !Character.isLowSurrogate(value[i++])) return false
+        } else if (Character.isLowSurrogate(c)) return false
+    }
+    return true
 }

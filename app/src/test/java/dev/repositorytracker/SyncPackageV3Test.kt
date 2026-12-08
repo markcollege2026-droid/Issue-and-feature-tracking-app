@@ -72,8 +72,10 @@ class SyncPackageV3Test {
         val left = event("left", op = "edit", parents = listOf("one"))
         val right = event("right", op = "edit", parents = listOf("one"))
         val resolved = event("resolved", op = "resolve", parents = listOf("left", "right"))
-        val p = pkg(listOf(one, left, right, resolved), heads = listOf(WireHead("logical-a", "left"), WireHead("logical-a", "right")))
+        val p = pkg(listOf(one, left, right), heads = listOf(WireHead("logical-a", "left"), WireHead("logical-a", "right")))
         assertEquals(p, SyncPackageV3Codec.decode(SyncPackageV3Codec.encode(p)))
+        val joined = pkg(listOf(one, left, right, resolved), heads = listOf(WireHead("logical-a", "resolved")))
+        assertEquals(joined, SyncPackageV3Codec.decode(SyncPackageV3Codec.encode(joined)))
         rejects(pkg(listOf(resolved.copy(parents = listOf("left", "left")))))
         rejects(pkg(listOf(event("self", op = "edit", parents = listOf("self")))))
     }
@@ -87,6 +89,7 @@ class SyncPackageV3Test {
         val p = pkg(listOf(one), listOf(boundary))
         assertEquals(p, SyncPackageV3Codec.decode(SyncPackageV3Codec.encode(p)))
         rejects(pkg(listOf(one), listOf(boundary, boundary)))
+        rejects(pkg(listOf(one), listOf(boundary.copy(source = a.copy(repoId = 43)))).copy(repositoryIds = listOf(42, 43)))
         rejects(pkg(listOf(event("one")), listOf(boundary)))
     }
 
@@ -163,6 +166,103 @@ class SyncPackageV3Test {
         assertThrows(SyncRejectException::class.java) { SyncPackageV3Codec.decodeBytes(byteArrayOf(0xC3.toByte(), 0x28)) }
     }
 
+    @Test fun ordinaryParentsMustKeepLogicalIdentityIncludingExternalBoundaries() {
+        val one = event("one")
+        for (op in listOf("edit", "delete", "restore")) {
+            val child = event("child", logical = "different", op = op, parents = listOf("one"), deleted = op == "delete")
+            val parent = if (op == "restore") one.copy(operation = "checkpoint", deleted = true, ancestryUnknown = true) else one
+            rejects(pkg(listOf(parent, child)))
+            rejects(pkg(listOf(child), listOf(WireExternalEvent("one", a, "logical-a"))))
+        }
+        val oneOther = event("other")
+        val resolution = event("resolution", logical = "different", op = "resolve", parents = listOf("one", "other"))
+        rejects(pkg(listOf(one, oneOther, resolution)))
+        rejects(pkg(listOf(resolution), listOf(WireExternalEvent("one", a, "logical-a"), WireExternalEvent("other", a, "logical-a"))))
+        val valid = event("child", op = "edit", parents = listOf("one"))
+        assertEquals(pkg(listOf(one, valid)), SyncPackageV3Codec.decode(SyncPackageV3Codec.encode(pkg(listOf(one, valid)))))
+        val external = pkg(listOf(valid), listOf(WireExternalEvent("one", a, "logical-a")))
+        assertEquals(external, SyncPackageV3Codec.decode(SyncPackageV3Codec.encode(external)))
+    }
+
+    @Test fun onlyTerminalIncludedEventsCanBeDeclaredHeads() {
+        val one = event("one")
+        val middle = event("middle", op = "edit", parents = listOf("one"))
+        val end = event("end", op = "edit", parents = listOf("middle"))
+        rejects(pkg(listOf(one, middle, end), heads = listOf(WireHead("logical-a", "one"))))
+        rejects(pkg(listOf(one, middle, end), heads = listOf(WireHead("logical-a", "middle"))))
+        SyncPackageV3Codec.validate(pkg(listOf(one, middle, end), heads = listOf(WireHead("logical-a", "end"))))
+        // Head declarations may be incomplete; only listed heads are checked.
+        SyncPackageV3Codec.validate(pkg(listOf(one, middle, end)))
+    }
+
+    @Test fun staleReviewedHeadsAreRejectedOnlyWhenDecisionKnewTheirDescendant() {
+        val old = event("old", logical = "shared-old")
+        val newer = event("newer", logical = "shared-old", op = "edit", parents = listOf("old"))
+        val other = event("other", b, "shared-old", "edit", listOf("newer"))
+        val join = event("join", a, "new-logical", "reconcile", listOf("old", "other"))
+        val decision = WireReconciliation("join", "new-logical", listOf(WireReviewedHead(a, "old"), WireReviewedHead(b, "other")))
+        rejects(pkg(listOf(old, newer, other, join), decisions = listOf(decision)))
+        // A branch unknown to the decision is concurrent, not proof the decision lied.
+        val independent = event("other", b, "logical-b")
+        val concurrent = pkg(listOf(old, newer, independent, join), decisions = listOf(decision),
+            heads = listOf(WireHead("shared-old", "newer"), WireHead("new-logical", "join")))
+        assertEquals(concurrent, SyncPackageV3Codec.decode(SyncPackageV3Codec.encode(concurrent)))
+        // Reviewed external ancestry cannot be guessed when the boundary is absent.
+        val boundary = WireExternalEvent("old", a, "shared-old")
+        val external = pkg(listOf(independent, join), listOf(boundary), decisions = listOf(decision))
+        assertEquals(external, SyncPackageV3Codec.decode(SyncPackageV3Codec.encode(external)))
+    }
+
+    @Test fun knownParentStateMustMatchOrdinaryOperationButBoundaryStateIsUnknown() {
+        val live = event("live")
+        val deleted = event("deleted", op = "delete", parents = listOf("live"), deleted = true)
+        rejects(pkg(listOf(live, event("restore", op = "restore", parents = listOf("live")))))
+        rejects(pkg(listOf(live, deleted, event("edit", op = "edit", parents = listOf("deleted")))))
+        rejects(pkg(listOf(live, deleted, event("delete-again", op = "delete", parents = listOf("deleted"), deleted = true))))
+        val restore = event("restore", op = "restore", parents = listOf("deleted"))
+        SyncPackageV3Codec.validate(pkg(listOf(live, deleted, restore)))
+        SyncPackageV3Codec.validate(pkg(listOf(restore), listOf(WireExternalEvent("deleted", a, "logical-a"))))
+    }
+
+    @Test fun reconciliationReviewTraversalHasAnExplicitBudget() {
+        val events = mutableListOf<WireEvent>()
+        var lastA = "a-0"; var lastB = "b-0"
+        events += event(lastA)
+        events += event(lastB, b, "logical-b")
+        for (i in 1..1100) {
+            val nextA = "a-$i"; val nextB = "b-$i"
+            events += event(nextA, op = "edit", parents = listOf(lastA))
+            events += event(nextB, b, "logical-b", "edit", listOf(lastB))
+            lastA = nextA; lastB = nextB
+        }
+        val decisions = (0 until 500).map { i ->
+            val id = "join-$i"; val logical = "joined-$i"
+            events += event(id, a, logical, "reconcile", listOf(lastA, lastB))
+            WireReconciliation(id, logical, listOf(WireReviewedHead(a, lastA), WireReviewedHead(b, lastB)))
+        }
+        val error = assertThrows(SyncRejectException::class.java) { SyncPackageV3Codec.validate(pkg(events, decisions = decisions)) }
+        assertTrue(error.message!!.contains("too much reconciliation history"))
+    }
+
+    @Test fun malformedUnicodeCannotCollapseDistinctPayloadHashes() {
+        val malformed = payload(a, "broken" + '\uD800')
+        assertThrows(SyncRejectException::class.java) { SyncPackageV3Codec.payloadHash(malformed) }
+        val malformedKey = JsonObject(payload(a) + ("key" + '\uDC00' to JsonPrimitive("value")))
+        assertThrows(SyncRejectException::class.java) { SyncPackageV3Codec.payloadHash(malformedKey) }
+        val valid = event("one", name = "Clock \uD83D\uDD52")
+        assertEquals(pkg(listOf(valid)), SyncPackageV3Codec.decode(SyncPackageV3Codec.encode(pkg(listOf(valid)))))
+        val encoded = SyncPackageV3Codec.encode(pkg()).replace("Timers", "\\uD800")
+        rejectsText(encoded)
+    }
+
+    @Test fun escapedCredentialsCannotEvadeSchemaThreeHeuristic() {
+        val token = "ghp_" + "x".repeat(25) // synthetic token-shaped text
+        val sensitive = pkg(listOf(event("one", name = token)))
+        val raw = syncJson.encodeToString(SyncPackageV3.serializer(), sensitive).replace("ghp_", "gh\\u0070_")
+        val error = assertThrows(SyncRejectException::class.java) { SyncPackageV3Codec.decode(raw) }
+        assertTrue(error.message!!.contains("credentials"))
+    }
+
     @Test fun legacyVersionsDecodeWithoutFabricatingEventAncestry() {
         for (version in listOf(1, 2)) {
             val old = SyncPackage(SYNC_FORMAT, "package-$version", version, 1, "device", 10)
@@ -172,6 +272,18 @@ class SyncPackageV3Test {
             assertEquals(old, result.value)
             assertFalse(result.eventAncestryKnown)
         }
+        val oldPayload = CategoryPayload("cat", 10, 42, "Timers", "Add:timers", ADD, 1, 2)
+        val payloadJson = categoryPayloadJson(oldPayload)
+        val ancestor = syncContentHash("legacy-previous")
+        val envelope = SyncEnvelope(2, "category", "cat", 10, 42, 2, 1, ancestor,
+            syncContentHash(payloadJson), 3, "device", payload = payloadJsonOf("category", payloadJson),
+            previousHash = ancestor, previousRevision = 1, ancestorHashes = listOf(ancestor))
+        val oldPackage = SyncPackage(SYNC_FORMAT, "legacy-record", 2, 3, "device", 10,
+            repositories = listOf(SyncRepoRef(42)), records = listOf(envelope))
+        val decoded = SyncPackageV3Codec.decodeAny(SyncPackageCodec.encode(oldPackage).toByteArray()) as DecodedSyncPackage.Legacy
+        assertEquals(oldPackage, decoded.value)
+        assertEquals(listOf(ancestor), decoded.value.records.single().ancestorHashes)
+        assertFalse(decoded.eventAncestryKnown)
         assertTrue(SyncPackageV3Codec.decodeAny(SyncPackageV3Codec.encode(pkg()).toByteArray()) is DecodedSyncPackage.Events)
     }
 }
