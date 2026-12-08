@@ -1,6 +1,6 @@
 # Stage 3 mutation inventory and boundary analysis
 
-Status at `af07cb2332115969b6c256f2e2f90cc51417b9cb`: **analysis and proposed design, not implemented**. Production sync remains schema 1/2; no production event recording, event merge, or schema-3 import/export exists. `StoredWireEventCodec` supplies only the versioned, lossless v7 event representation described in `sync-event-storage-contract.md`.
+Status at `af07cb2332115969b6c256f2e2f90cc51417b9cb`: **historical inventory, not an implemented recorder**. Production sync remains schema 1/2; no production event recording, event merge, or schema-3 import/export exists. `StoredWireEventCodec` supplies only the versioned, lossless v7 event representation described in `sync-event-storage-contract.md`.
 
 ## Production mutation inventory
 
@@ -28,25 +28,16 @@ The event wire model covers categories, features, and bugs, scoped to positive G
 
 There is no separate local bug-delete entry point in the inspected `TrackerStore`; schema-2 import/conflict paths can delete bugs. Restores can arise from legacy import/conflict application; UI archive/unarchive changes a live row's archive field rather than restoring a sync tombstone. Direct DAO access remains possible internally; integration must audit every production caller, not merely add a wrapper to the obvious UI paths.
 
-## Required semantics
+## Checkpoints and unknown history
 
-A known local event head is proof only of transitions actually recorded atomically after a known baseline. A checkpoint has no parent and `ancestryUnknown = true`; it records a snapshot, not earlier history. The fixed legacy checkpoint key `(userId, repoId, recordType, sourceRecordId, checkpointKind, installationId)` is an immutable once-only binding, not a reusable slot for subsequent changes. An equivalent retry must reuse the original event; different content for an existing key is a conflict.
+The approved plan treats each legacy checkpoint as an immutable installation-specific observation, not as a mutable frontier pointer. The checkpoint retains the scoped source snapshot, has no parent, and explicitly marks ancestry unknown. Equal content on another installation does not make the two checkpoints the same event. The v7 key includes scope, source, kind and installation; existing keys must never be repurposed as cursor records.
 
-A later applied legacy mutation or conflict choice must not become a child of the previous event merely because its resulting payload, hash, revision or timestamp matches. A candidate conservative policy is to record a **new**, parentless, unknown-ancestry boundary for each distinct legacy application that actually needs a boundary, in the same transaction as the application. Keep earlier terminal heads rather than falsely resolving them. A duplicate package that returns before application creates no additional boundary; a failed or blocked operation commits no boundary. What counts as an application must be tied to the actual planner/write/decision outcome, not a payload-equality ancestry guess. For indirect effects, every affected tracked source must be handled. Each new boundary is a separate event; it does not replace the initial once-only checkpoint.
+A later local event may explicitly parent its installation's validated checkpoint or a genuinely recorded local successor. A schema-1/2 package does not prove event ancestry; unknown relationships must be preserved for review rather than inferred from hashes, timestamps or revisions. Existing terminal heads must not be discarded merely to make a graph linear. A legacy import that changes a record after local event recording requires careful integration with those rules; this inventory does not establish that the current schema-2 importer provides it.
 
-After such a boundary, a local edit can have that boundary as an explicit parent, while other unresolved terminal heads remain. The parent choice must be based on a persisted local materialization pointer written in the same transaction as the corresponding workspace state, not on the newest timestamp, highest revision, or matching content. If no trustworthy pointer exists and more than one head is possible, fail closed rather than selecting an arbitrary head. This also avoids falsely resolving concurrent heads. Reopen must retain the pointer, state and event graph; rollback must retain none of a failed transition.
+The earlier mutable frontier-pointer idea was an **unapproved, unverified hypothesis**, not a requirement or an architectural decision. It is withdrawn. No structural deficiency requiring Room v8 has been established. The v7 event tables and versioned event envelope are storage primitives; they do not by themselves validate scope or provide atomic recording.
 
-## Open representation decision — no migration conclusion yet
+## Work remaining
 
-The current v7 `sync_event_heads` stores a set of graph heads, not which head represents the current local projection. `sync_projections` maps logical IDs to physical IDs but has no frontier pointer. The fixed checkpoint row cannot simply be overwritten after another legacy mutation: that would destroy its exactly-once meaning. A second unknown boundary creates a second head, and choosing a parent from that set by content or time is unsafe.
-
-One *candidate*, not yet verified or adopted, is an explicitly reserved, versioned `checkpointKind` for a mutable local frontier pointer in `sync_legacy_checkpoints`, distinct from the immutable live/deleted checkpoint keys. Its `eventId` would reference the current event, and services would distinguish pointer rows from actual checkpoints. The table's unique `eventId` index makes a pointer to the initial checkpoint collide with its immutable checkpoint row: a design might use no pointer while the sole validated head is current, and create a pointer only after a distinct later boundary, advancing it thereafter. This convention would require strict validation, a documented reserved namespace, conflict handling for pre-existing rows, transactional updates, and proof for concurrency, multiple sources/claims, reopen and future schema-3 integration. It must not silently reinterpret existing data or weaken fixed-checkpoint idempotency. It is not established here that this is the best or a safe production contract.
-
-An alternative, **only if existing v7 representations cannot be made safe without semantic overloading**, is a small additive local-frontier table keyed by scope, source and installation with the logical ID and current event ID. That would require a Room version migration, compiler-generated schema, preservation of v7 data and migration/rollback/reopen tests. This analysis does not prove a migration necessary and does not authorize one.
-
-## Work still required before GO
-
-1. Decide and validate the frontier representation and its lifecycle, including unique-index collisions and unknown pre-existing rows. Test two successive legacy applications, unchanged-content cycles, local edits, competing heads and restart before production use.
-2. Implement a validated transactional recording service using `StoredWireEventCodec`, immutable ID collision checks, source/logical/projection validation, parent scope and graph validation, and bounded traversal.
-3. Integrate every applicable path in the table above, preserving the network boundary and existing schema-2 merge decisions. Add failure-injection and production-path behavioral tests, including imports, conflict choices, dependent changes and publish acknowledgements.
-4. Verify exact-HEAD CI and keep the three existing convergence tests unchanged. None of the proposed recording or boundary guarantees is established by this document.
+- Implement and test atomic local event recording using `StoredWireEventCodec`, explicit parents, immutable ID collision checks, scope and projection validation, and unknown-ancestry checkpoints.
+- Integrate all applicable store, legacy import/conflict and publish-related paths without holding a database transaction over a network request or changing schema-2 merge behavior opportunistically.
+- Test rollback, reopen, installation isolation and the unchanged regression tests. Neither the inventory nor storage-only tests establish production recording coverage.
