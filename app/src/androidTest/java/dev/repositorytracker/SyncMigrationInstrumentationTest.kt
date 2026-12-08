@@ -43,4 +43,35 @@ class SyncMigrationInstrumentationTest {
             assertTrue(db.syncEventDao().event("legacy")!!.ancestryUnknown)
         } finally { db.close(); context.deleteDatabase(name) }
     }
+    @Test fun androidRoomPreservesVersionSixReceiptsAcrossAccountScopedMigration() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "instrumented-sync-v6.db"
+        context.deleteDatabase(name)
+        fun open() = Room.databaseBuilder(context, TrackerDatabase::class.java, name)
+            .addMigrations(MIGRATION_6_7).build()
+        var db = open()
+        try {
+            db.dao().saveUser(User(10, "account", null, 1))
+            val sql = db.openHelper.writableDatabase
+            sql.beginTransaction()
+            try {
+                sql.execSQL("DROP TABLE sync_import_receipts")
+                sql.execSQL("CREATE TABLE sync_import_receipts (packageId TEXT NOT NULL, userId INTEGER NOT NULL, packageDigest TEXT, status TEXT NOT NULL, details TEXT NOT NULL, updatedAt INTEGER NOT NULL, PRIMARY KEY(packageId))")
+                sql.execSQL("CREATE INDEX index_sync_import_receipts_userId_status ON sync_import_receipts (userId, status)")
+                sql.execSQL("INSERT INTO sync_import_receipts VALUES ('shared',10,'old-digest','applied','preserved',4)")
+                sql.execSQL("UPDATE room_master_table SET identity_hash='7375284d441c32e60f1a864733a3d9ac' WHERE id=42")
+                sql.version = 6
+                sql.setTransactionSuccessful()
+            } finally { sql.endTransaction() }
+            db.close(); db = open()
+            val dao = db.syncEventDao()
+            assertEquals("old-digest", dao.receipt(10, "shared")!!.packageDigest)
+            assertEquals(ReceiptRecordResult.INSERTED, dao.recordReceipt(SyncImportReceiptRow("shared", 20, "other-digest", "applied", "", 5)))
+            assertEquals(ReceiptRecordResult.DIGEST_MISMATCH, dao.recordReceipt(SyncImportReceiptRow("shared", 10, "other-digest", "applied", "", 5)))
+            db.close(); db = open()
+            assertEquals("preserved", db.syncEventDao().receipt(10, "shared")!!.details)
+            assertEquals("other-digest", db.syncEventDao().receipt(20, "shared")!!.packageDigest)
+        } finally { db.close(); context.deleteDatabase(name) }
+    }
+
 }
