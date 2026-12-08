@@ -533,10 +533,10 @@ class WorkspacePersistenceTest {
     }
 
     @Test fun categoryRecorderPreservesIdentityAndParentsAcrossReopen() = runBlocking {
-        val cat = store.createCategory(repo.key, "Timers")
+        val cat = SyncEventRecorder(db).local(setOf(repo.userId)) { store.createCategory(repo.key, "Timers") }
         val first = eventHead(SYNC_CATEGORY, cat.id)
         assertEquals("create", first.operation); assertTrue(first.parents.isEmpty())
-        store.rename(cat, "Timing")
+        SyncEventRecorder(db).local(setOf(repo.userId)) { store.rename(cat, "Timing") }
         val edited = eventHead(SYNC_CATEGORY, cat.id)
         assertEquals("edit", edited.operation); assertEquals(first.source, edited.source)
         assertEquals(first.logicalId, edited.logicalId); assertEquals(listOf(first.eventId), edited.parents)
@@ -548,32 +548,32 @@ class WorkspacePersistenceTest {
     @Test fun preexistingCategoryBecomesImmutableCheckpointBeforeRename() = runBlocking {
         val cat = Category(id = "old-cat", userId = repo.userId, repoId = repo.id, name = "Old", nameKey = "Add:old")
         db.dao().saveCategory(cat)
-        store.rename(cat, "New")
+        SyncEventRecorder(db).local(setOf(repo.userId)) { store.rename(cat, "New") }
         val head = eventHead(SYNC_CATEGORY, cat.id)
         val checkpoint = StoredWireEventCodec.load(db.syncEventDao().event(head.parents.single())!!, db.syncEventDao().parents(head.parents.single()))
         assertEquals("checkpoint", checkpoint.operation); assertTrue(checkpoint.ancestryUnknown)
         assertTrue(db.syncEventDao().event(checkpoint.eventId)!!.legacyOrigin)
         val device = db.syncDao().device()!!.deviceId
         assertEquals(checkpoint.eventId, db.syncEventDao().checkpoint(repo.userId, repo.id, SYNC_CATEGORY, cat.id, "live", device)!!.eventId)
-        store.rename(cat, "Newer")
+        SyncEventRecorder(db).local(setOf(repo.userId)) { store.rename(cat, "Newer") }
         assertEquals(head.eventId, eventHead(SYNC_CATEGORY, cat.id).parents.single())
         assertEquals(checkpoint.eventId, db.syncEventDao().checkpoint(repo.userId, repo.id, SYNC_CATEGORY, cat.id, "live", device)!!.eventId)
     }
 
     @Test fun featureDeletionAndDependentUnlinkAreOneAtomicRecordedOperation() = runBlocking {
-        val cat = store.createCategory(repo.key, "Timers")
+        val cat = SyncEventRecorder(db).local(setOf(repo.userId)) { store.createCategory(repo.key, "Timers") }
         val f = Feature(userId = repo.userId, repoId = repo.id, categoryId = cat.id, title = "Target")
-        store.save(f, cat.name)
+        SyncEventRecorder(db).local(setOf(repo.userId)) { store.save(f, cat.name) }
         val bug = Bug(userId = repo.userId, repoId = repo.id, title = "Dependent", linkedItemId = f.id)
-        store.saveBug(bug)
+        SyncEventRecorder(db).local(setOf(repo.userId)) { store.saveBug(bug) }
         val oldF = db.dao().feature(f.id)!!; val oldBug = db.dao().bug(bug.id)!!
         val fHead = eventHead(SYNC_FEATURE, f.id); val bugHead = eventHead(SYNC_BUG, bug.id)
         db.openHelper.writableDatabase.execSQL("CREATE TRIGGER fail_record_head BEFORE INSERT ON sync_event_heads BEGIN SELECT RAISE(ABORT, 'injected'); END")
-        assertTrue(runCatching { store.delete(listOf(oldF)) }.isFailure)
+        assertTrue(runCatching { SyncEventRecorder(db).local(setOf(repo.userId)) { store.delete(listOf(oldF)) } }.isFailure)
         db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_record_head")
         assertEquals(oldF, db.dao().feature(f.id)); assertEquals(oldBug, db.dao().bug(bug.id))
         assertEquals(fHead, eventHead(SYNC_FEATURE, f.id)); assertEquals(bugHead, eventHead(SYNC_BUG, bug.id))
-        store.delete(listOf(oldF))
+        SyncEventRecorder(db).local(setOf(repo.userId)) { store.delete(listOf(oldF)) }
         val deleted = eventHead(SYNC_FEATURE, f.id); val unlinked = eventHead(SYNC_BUG, bug.id)
         assertEquals("delete", deleted.operation); assertEquals(listOf(fHead.eventId), deleted.parents)
         assertEquals("edit", unlinked.operation); assertEquals(listOf(bugHead.eventId), unlinked.parents)
@@ -583,13 +583,43 @@ class WorkspacePersistenceTest {
     }
 
     @Test fun eventPersistenceRejectsCollisionAndAcceptsExactRetry() = runBlocking {
-        val cat = store.createCategory(repo.key, "Timers")
+        val cat = SyncEventRecorder(db).local(setOf(repo.userId)) { store.createCategory(repo.key, "Timers") }
         val event = eventHead(SYNC_CATEGORY, cat.id)
         val recorder = SyncEventRecorder(db)
         db.withTransaction { recorder.persist(event, false); recorder.persist(event, false) }
         val different = event.copy(createdAt = event.createdAt + 1)
         assertTrue(runCatching { db.withTransaction { recorder.persist(different, false) } }.isFailure)
         assertEquals(event, eventHead(SYNC_CATEGORY, cat.id))
+    }
+
+
+    @Test fun recorderRestoresLegacyFeatureFromDeletedCheckpoint() = runBlocking {
+        val cat = Category(id = "restore-category", userId = repo.userId, repoId = repo.id, name = "Old", nameKey = "Add:old")
+        val feature = Feature(id = "restore-feature", userId = repo.userId, repoId = repo.id, categoryId = cat.id, title = "Restore")
+        db.dao().saveCategory(cat)
+        val json = canonicalPayloadJson(SYNC_FEATURE, feature)
+        db.syncDao().saveTombstone(SyncTombstone(SYNC_FEATURE, feature.id, repo.userId, repo.id, 1, 0, null, 1, "legacy", json))
+        SyncEventRecorder(db).local(setOf(repo.userId)) { store.save(feature, cat.name) }
+        val restored = eventHead(SYNC_FEATURE, feature.id)
+        val checkpoint = StoredWireEventCodec.load(db.syncEventDao().event(restored.parents.single())!!, db.syncEventDao().parents(restored.parents.single()))
+        assertEquals("restore", restored.operation); assertFalse(restored.deleted)
+        assertEquals("checkpoint", checkpoint.operation); assertTrue(checkpoint.deleted && checkpoint.ancestryUnknown)
+        assertEquals(payloadJsonOf(SYNC_FEATURE, json), checkpoint.payload)
+        assertNull(db.syncDao().tombstone(SYNC_FEATURE, feature.id))
+        db.close(); open()
+        assertEquals(restored, eventHead(SYNC_FEATURE, feature.id))
+    }
+
+    @Test fun recorderRollsBackOnParentEdgeFailure() = runBlocking {
+        val old = Category(id = "old-edge", userId = repo.userId, repoId = repo.id, name = "Old", nameKey = "Add:old")
+        db.dao().saveCategory(old)
+        db.openHelper.writableDatabase.execSQL("CREATE TRIGGER fail_record_edge BEFORE INSERT ON sync_event_parents BEGIN SELECT RAISE(ABORT, 'injected'); END")
+        assertTrue(runCatching { SyncEventRecorder(db).local(setOf(repo.userId)) { store.rename(old, "New") } }.isFailure)
+        db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_record_edge")
+        assertEquals(old, db.syncDao().categoryById(old.id))
+        assertTrue(db.syncEventDao().sources(repo.userId, repo.id, SYNC_CATEGORY, old.id).isEmpty())
+        db.openHelper.readableDatabase.query("SELECT COUNT(*) FROM sync_events").use { it.moveToFirst(); assertEquals(0, it.getInt(0)) }
+        assertNull(db.syncDao().meta(SYNC_CATEGORY, old.id))
     }
 
 }

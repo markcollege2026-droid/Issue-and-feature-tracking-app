@@ -3,7 +3,10 @@ package dev.repositorytracker
 import androidx.room.withTransaction
 import kotlinx.coroutines.flow.first
 
-/** Local-only recorder. It does not merge legacy packages or infer remote ancestry. */
+/**
+ * Local transaction primitive, not yet wired to app mutation entry points. Legacy import must
+ * first preserve unknown ancestry; otherwise enabling this can make later parent selection unsafe.
+ */
 internal class SyncEventRecorder(private val db: TrackerDatabase) {
     private data class Key(val user: Long, val repo: Long, val type: String, val local: String)
     private data class State(val json: String, val deleted: Boolean)
@@ -35,18 +38,6 @@ internal class SyncEventRecorder(private val db: TrackerDatabase) {
         if (changed.isNotEmpty()) {
             val device = SyncRecorder(db).deviceId()
             for (key in changed) transition(key, before[key], after[key], device)
-        }
-        result
-    }
-
-    /** A legacy apply is allowed only where no previously recorded projection is changed. */
-    suspend fun <T> legacy(users: Set<Long>, block: suspend () -> T): T = db.withTransaction {
-        val before = snapshot(users)
-        val result = block()
-        val after = snapshot(users)
-        for (key in before.keys + after.keys) {
-            if (before[key] != after[key] && events.projectionForLocal(key.user, key.repo, key.type, key.local) != null)
-                throw UserError("A legacy import or conflict choice changes a record with event history. Preserve the file and review this record before applying it.")
         }
         result
     }
@@ -110,6 +101,8 @@ internal class SyncEventRecorder(private val db: TrackerDatabase) {
 
     /** Same ID with the same canonical storage bytes is idempotent; a collision fails closed. */
     internal suspend fun persist(event: WireEvent, legacy: Boolean, parent: WireEvent? = null) {
+        check(db.inTransaction()) { "Event persistence requires a Room transaction." }
+        require(legacy == (event.operation == "checkpoint")) { "Invalid legacy event marker." }
         val refs = parent?.let { listOf(WireExternalEvent(it.eventId, it.source, it.logicalId)) } ?: emptyList()
         SyncPackageV3Codec.validate(SyncPackageV3(SYNC_FORMAT, SYNC_EVENT_SCHEMA_VERSION, "local-validation", event.originDeviceId,
             event.source.userId, event.createdAt, listOf(event.source.repoId), listOf(event), refs, emptyList(), emptyList()))

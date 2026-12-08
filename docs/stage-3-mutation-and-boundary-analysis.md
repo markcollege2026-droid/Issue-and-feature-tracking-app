@@ -41,3 +41,30 @@ The earlier mutable frontier-pointer idea was an **unapproved, unverified hypoth
 - Implement and test atomic local event recording using `StoredWireEventCodec`, explicit parents, immutable ID collision checks, scope and projection validation, and unknown-ancestry checkpoints.
 - Integrate all applicable store, legacy import/conflict and publish-related paths without holding a database transaction over a network request or changing schema-2 merge behavior opportunistically.
 - Test rollback, reopen, installation isolation and the unchanged regression tests. Neither the inventory nor storage-only tests establish production recording coverage.
+
+## Recorder prototype and activation status
+
+`SyncEventRecorder` is a transaction primitive exercised explicitly by Room-backed tests. It is **not wired into the application's mutation paths**. It captures scoped before/after states in one Room transaction, creates a legacy checkpoint on first observed mutation, inserts validated events and edges, and advances a single proven local head. It rejects ambiguous claims, multiple heads and mismatched preimages rather than choosing a parent by timestamp or hash. It is not a complete checkpoint initializer, importer, identity-reconciliation service or authorization layer. In particular, it cannot safely be activated while another path can change a projection without recording that change.
+
+An attempted activation guarded legacy applies by rejecting a changed projection with event history. Exact-commit CI at `a15a538` found five additional schema-2 test failures. For example, `DeviceSyncTest.oneSidedUpdatesPropagateInBothDirections` expects a schema-2 update to replace the earlier local projection on the return exchange; the guard rejects that update. The prior schema-2 planner's content/revision lineage is not proof of immutable-event ancestry. Removing the guard while activating the recorder would permit a legacy import to change the projection outside event history; subsequent equal content cannot prove that no intervening mutation occurred. The temporary guard was therefore removed along with automatic activation; the old schema-2 behavior is preserved, with its documented limitations.
+
+This is a compatibility/implementation gap, not evidence that Room v7 cannot represent the required model. A safe integration must preserve the imported observation and existing heads, make review actionable, handle preview/apply atomically, and reconcile that behavior with the unchanged schema-2 compatibility expectations. No mutable checkpoint cursor or v8 migration is proposed.
+
+### Activation matrix
+
+All synchronized paths below are currently **not integrated** with `SyncEventRecorder`. The tests listed exercise the recorder explicitly around the real store call; they do not establish automatic production coverage.
+
+| Path / canonical state | Boundary and present status | Evidence / remaining work |
+| --- | --- | --- |
+| Category create, rename | Store transaction; automatic event recording absent | `categoryRecorderPreservesIdentityAndParentsAcrossReopen`, `preexistingCategoryBecomesImmutableCheckpointBeforeRename` exercise the primitive explicitly. |
+| Category merge/delete/reorder and dependent feature moves | Store transaction; automatic recording absent | Multi-record category tests needed. |
+| Feature create/edit/move/reorder/bulk/delete, dependent feature/bug unlinking | Store transaction; automatic recording absent | `featureDeletionAndDependentUnlinkAreOneAtomicRecordedOperation` explicitly exercises the primitive and head-failure rollback; other paths need coverage. |
+| Bug mark/create/edit/archive/unarchive | Store transaction; automatic recording absent | Dependent unlink test exercises a bug edit; direct bug and archive tests needed. No local bug-delete entry point exists. |
+| Legacy import, tombstone apply, conflict choices and dependent moves | DeviceSync transaction; automatic recording absent | Guard experiment regressed schema-2; unknown-ancestry review and preservation are unfinished. Restore test exercises the primitive explicitly, not legacy import. |
+| Publication guard/rejection/reset | Separate current DAO writes; automatic recording absent | Requires small per-write transactions, with network outside Room, and failure/acknowledgement tests. |
+| Publication acknowledgement and issue-refresh attachment | Transaction after network; automatic recording absent | Track changed bug payload, not cached issue rows; tests needed. |
+| Sample data | Excluded: negative account/repository IDs | No event intended. |
+| Repositories, users, auth, preferences, issue cache, derived links, sync metadata repair | Excluded as independent event types | Tracked record changes accompanying these operations still require recording. |
+| Room migrations | Excluded as events | Existing live/tombstone state needs checkpoint initialization before a subsequent local event. |
+
+The primitive has not been reviewed for production activation: in particular full-account snapshots, uncheckpointed records, projection remapping, multiple heads, and legacy changes need further design and tests. The event and checkpoint tables remain raw storage for all ordinary application calls.
