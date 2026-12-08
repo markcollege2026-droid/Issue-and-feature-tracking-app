@@ -81,7 +81,7 @@ class SyncPackageV3Test {
         rejects(pkg(listOf(one.copy(source = a.copy(repoId = 43)))))
         rejects(pkg(listOf(one.copy(source = a.copy(recordType = "other")))))
         val remote = event("two", source = a.copy(repoId = 43))
-        rejects(pkg(listOf(one.copy(op = "edit", parents = listOf("two")), remote)).copy(repositoryIds = listOf(42, 43)))
+        rejects(pkg(listOf(one.copy(operation = "edit", parents = listOf("two")), remote)).copy(repositoryIds = listOf(42, 43)))
         rejects(pkg(listOf(one.copy(payload = payload(a.copy(userId = 20)), payloadHash = SyncPackageV3Codec.payloadHash(payload(a.copy(userId = 20)))))))
     }
 
