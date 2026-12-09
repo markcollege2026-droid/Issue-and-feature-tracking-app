@@ -195,10 +195,12 @@ jobs:
           if ./gradlew --no-daemon --continue :app:testReleaseUnitTest :app:lintRelease 2>&1 | tee "$out"; then
             python3 .github/scripts/report-unit-tests.py "$reports"
           else
+            # GitHub limits error annotations per step. Report test failure details first so
+            # a Gradle task summary cannot hide the actual cause of a broad runner failure.
+            python3 .github/scripts/report-unit-tests.py "$reports" || true
             grep -E '^e: |^> Task .* FAILED| > .* FAILED|^ERROR' "$out" | head -15 | while IFS= read -r line; do
               echo "::error::${line//%/%25}"
             done || true
-            python3 .github/scripts/report-unit-tests.py "$reports" || true
             exit 1
           fi
       - name: Assemble with the persistent public test key
