@@ -1003,6 +1003,48 @@ class DeviceSyncTest {
         assertEquals(heads, b.db.syncEventDao().heads(USER, REPO, SYNC_CATEGORY, claim.logicalId))
     }
 
+    @Test fun protectedEventHistoryStillBlocksLegacyImportAfterDatabaseReopen() = runBlocking {
+        val (feature, category) = a.syncedFeature()
+        a.exportTo(b)
+        SyncEventRecorder(b.db).local(setOf(USER)) {
+            b.store.save(b.dao.feature(feature.id)!!.copy(notes = "persisted local"), category.name)
+        }
+        val saved = b.dao.feature(feature.id)!!
+        val claim = b.db.syncEventDao().sources(USER, REPO, SYNC_FEATURE, feature.id).single()
+        val heads = b.db.syncEventDao().heads(USER, REPO, SYNC_FEATURE, claim.logicalId)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "remote"), category.name)
+        val pkg = a.sync.exportPackage(USER)
+        b.db.close()
+        val reopened = Room.databaseBuilder(context, TrackerDatabase::class.java, "sync-test-${b.label}.db")
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7).build()
+        try {
+            val service = DeviceSyncService(reopened)
+            val plan = service.preview(pkg, USER)
+            assertTrue(plan.problems.any { it.recordId == feature.id })
+            assertTrue(service.importPackage(pkg, USER, plan).blocked)
+            assertEquals(saved, reopened.dao().feature(feature.id))
+            assertEquals(heads, reopened.syncEventDao().heads(USER, REPO, SYNC_FEATURE, claim.logicalId))
+            assertNull(reopened.syncDao().importById(pkg.packageId))
+        } finally { reopened.close() }
+    }
+
+    @Test fun legacyBugIdentityRemapCannotOverwriteEventTrackedProjection() = runBlocking {
+        val local = b.addBug("Local bug", issueId = 4242, issueNumber = 7)
+        SyncEventRecorder(b.db).local(setOf(USER)) {
+            b.store.saveBug(b.dao.bug(local.id)!!.copy(notes = "recorded notes"))
+        }
+        val before = b.dao.bug(local.id)!!
+        val foreign = a.addBug("Foreign bug", issueId = 4242, issueNumber = 7)
+        assertTrue(local.id != foreign.id)
+        val pkg = a.sync.exportPackage(USER)
+        val plan = b.sync.preview(pkg, USER)
+        assertTrue(plan.problems.any { it.recordType == SYNC_BUG && it.recordId == local.id })
+        assertTrue(b.sync.importPackage(pkg, USER, plan).blocked)
+        assertEquals(before, b.dao.bug(local.id))
+        assertNull(b.dao.bug(foreign.id))
+        assertNull(b.db.syncDao().importById(pkg.packageId))
+    }
+
     companion object {
         const val USER = 10L
         const val REPO = 42L
