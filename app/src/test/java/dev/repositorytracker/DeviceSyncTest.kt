@@ -906,6 +906,103 @@ class DeviceSyncTest {
         assertTrue(linkSet(a).any { it.second == "https://github.com/team/test/issues/8" })
     }
 
+    @Test fun legacyImportOfEventTrackedRecordIsPreviewBlockedAndRetryable() = runBlocking {
+        val (feature, category) = a.syncedFeature()
+        a.exportTo(b)
+        SyncEventRecorder(b.db).local(setOf(USER)) {
+            b.store.save(b.dao.feature(feature.id)!!.copy(notes = "local recorded"), category.name)
+        }
+        val local = b.dao.feature(feature.id)!!
+        val claim = b.db.syncEventDao().sources(USER, REPO, SYNC_FEATURE, feature.id).single()
+        val heads = b.db.syncEventDao().heads(USER, REPO, SYNC_FEATURE, claim.logicalId)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "imported legacy"), category.name)
+        val pkg = a.sync.exportPackage(USER)
+        val plan = b.sync.preview(pkg, USER)
+        assertTrue(plan.problems.any { it.recordType == SYNC_FEATURE && it.recordId == feature.id })
+        assertEquals(local, b.dao.feature(feature.id))
+        assertNull(b.db.syncDao().importById(pkg.packageId))
+        val result = b.sync.importPackage(pkg, USER, plan)
+        assertTrue(result.blocked)
+        assertEquals(local, b.dao.feature(feature.id))
+        assertEquals(heads, b.db.syncEventDao().heads(USER, REPO, SYNC_FEATURE, claim.logicalId))
+        assertNull(b.db.syncDao().importById(pkg.packageId))
+        assertTrue(b.sync.importPackage(pkg, USER).blocked)
+    }
+
+    @Test fun equalLegacyContentDoesNotEstablishEventAncestry() = runBlocking {
+        val (feature, category) = a.syncedFeature()
+        a.exportTo(b)
+        SyncEventRecorder(b.db).local(setOf(USER)) {
+            b.store.save(b.dao.feature(feature.id)!!.copy(notes = "recorded"), category.name)
+        }
+        val sameContent = b.sync.exportPackage(USER)
+        val plan = b.sync.preview(sameContent, USER)
+        assertTrue(plan.problems.any { it.recordType == SYNC_FEATURE && it.recordId == feature.id })
+        assertTrue(b.sync.importPackage(sameContent, USER, plan).blocked)
+        assertNull(b.db.syncDao().importById(sameContent.packageId))
+    }
+
+    @Test fun unrelatedLegacyRecordCanStillImportWhenAnotherRecordHasEventHistory() = runBlocking {
+        val category = b.addCategory("Tracked")
+        SyncEventRecorder(b.db).local(setOf(USER)) { b.store.rename(category, "Recorded") }
+        val other = a.addCategory("Other repository", repoId = REPO2)
+        val complete = a.sync.exportPackage(USER)
+        val pkg = complete.copy(records = complete.records.filter { it.recordId == other.id }, tombstones = emptyList())
+        val result = b.sync.importPackage(pkg, USER)
+        assertFalse(result.blocked)
+        assertEquals(other.id, b.categoryById(other.id)!!.id)
+    }
+
+    @Test fun eventHistoryAppearingAfterPreviewInvalidatesConfirmation() = runBlocking {
+        val (feature, category) = a.syncedFeature()
+        a.exportTo(b)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "incoming"), category.name)
+        val pkg = a.sync.exportPackage(USER)
+        val preview = b.sync.preview(pkg, USER)
+        assertTrue(preview.problems.isEmpty())
+        SyncEventRecorder(b.db).local(setOf(USER)) {
+            b.store.save(b.dao.feature(feature.id)!!.copy(notes = "recorded"), category.name)
+        }
+        val after = b.dao.feature(feature.id)
+        try {
+            b.sync.importPackage(pkg, USER, preview)
+            throw AssertionError("A stale preview must not authorize an import")
+        } catch (expected: SyncPreviewChangedException) {
+            assertTrue(expected.updatedPlan.problems.any { it.recordId == feature.id })
+        }
+        assertEquals(after, b.dao.feature(feature.id))
+        assertNull(b.db.syncDao().importById(pkg.packageId))
+    }
+
+    @Test fun trackedLegacyConflictCanKeepLocalButCannotApplyUnrecordedRemote() = runBlocking {
+        val category = b.addCategory("Before")
+        SyncEventRecorder(b.db).local(setOf(USER)) { b.store.rename(category, "Local") }
+        val local = b.categoryById(category.id)!!
+        val remote = local.copy(name = "Remote", nameKey = "Add:remote")
+        val meta = b.db.syncDao().meta(SYNC_CATEGORY, category.id)!!
+        val claim = b.db.syncEventDao().sources(USER, REPO, SYNC_CATEGORY, category.id).single()
+        val heads = b.db.syncEventDao().heads(USER, REPO, SYNC_CATEGORY, claim.logicalId)
+        val conflict = SyncConflict(
+            id = "event-protected-conflict", conflictKey = "event-protected-key", recordType = SYNC_CATEGORY,
+            recordId = category.id, userId = USER, repoId = REPO,
+            localPayloadJson = canonicalPayloadJson(SYNC_CATEGORY, local), localRevision = meta.revision,
+            localModifiedAt = meta.modifiedAt, localOriginDeviceId = meta.originDeviceId, localDeleted = false,
+            remotePayloadJson = canonicalPayloadJson(SYNC_CATEGORY, remote), remoteRevision = 4,
+            remoteModifiedAt = 10, remoteOriginDeviceId = "legacy-device", remoteDeleted = false,
+            status = SyncConflict.OPEN, resolution = null, createdAt = 10, resolvedAt = null)
+        b.db.syncDao().saveConflict(conflict)
+        assertTrue(runCatching { b.sync.resolveConflict(conflict.id, keepLocal = false) }.isFailure)
+        assertEquals(local, b.categoryById(category.id))
+        assertEquals(SyncConflict.OPEN, b.db.syncDao().conflict(conflict.id)!!.status)
+        assertEquals(heads, b.db.syncEventDao().heads(USER, REPO, SYNC_CATEGORY, claim.logicalId))
+        b.sync.resolveConflict(conflict.id, keepLocal = true)
+        assertEquals(local, b.categoryById(category.id))
+        assertEquals(meta, b.db.syncDao().meta(SYNC_CATEGORY, category.id))
+        assertEquals(SyncConflict.KEPT_LOCAL, b.db.syncDao().conflict(conflict.id)!!.resolution)
+        assertEquals(conflict.remotePayloadJson, b.db.syncDao().conflict(conflict.id)!!.remotePayloadJson)
+        assertEquals(heads, b.db.syncEventDao().heads(USER, REPO, SYNC_CATEGORY, claim.logicalId))
+    }
+
     companion object {
         const val USER = 10L
         const val REPO = 42L

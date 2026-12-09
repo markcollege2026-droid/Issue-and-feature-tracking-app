@@ -127,6 +127,9 @@ data class SyncImportReceiptRow(
 /** A receipt is not by itself a successful import; callers must inspect its stored status. */
 enum class ReceiptRecordResult { INSERTED, ALREADY_RECORDED, DIGEST_MISMATCH, UNVERIFIABLE }
 
+/** Scoped index-only lookup, deliberately excluding event payloads. */
+data class SyncEventSourceScope(val repoId: Long, val recordType: String, val sourceRecordId: String)
+
 @Dao
 interface SyncEventDao {
     @Insert suspend fun insertEvent(value: SyncEventRow)
@@ -141,6 +144,14 @@ interface SyncEventDao {
     @Insert suspend fun insertLegacyCheckpoint(value: SyncLegacyCheckpointRow)
     @Insert suspend fun insertImportReceipt(value: SyncImportReceiptRow)
 
+    @Query("SELECT * FROM sync_projections WHERE userId = :user")
+    suspend fun projectionsForUser(user: Long): List<SyncProjectionRow>
+    @Query("SELECT * FROM sync_source_identities WHERE userId = :user")
+    suspend fun sourcesForUser(user: Long): List<SyncSourceIdentityRow>
+    @Query("SELECT DISTINCT repoId, recordType, sourceRecordId FROM sync_events WHERE userId = :user")
+    suspend fun eventSourcesForUser(user: Long): List<SyncEventSourceScope>
+    @Query("SELECT EXISTS(SELECT 1 FROM sync_events WHERE userId = :user AND repoId = :repo AND recordType = :type AND sourceRecordId = :source)")
+    suspend fun hasEventsForSource(user: Long, repo: Long, type: String, source: String): Boolean
     @Query("SELECT * FROM sync_events WHERE eventId = :id")
     suspend fun event(id: String): SyncEventRow?
     @Query("SELECT * FROM sync_event_parents WHERE eventId = :id ORDER BY parentEventId")

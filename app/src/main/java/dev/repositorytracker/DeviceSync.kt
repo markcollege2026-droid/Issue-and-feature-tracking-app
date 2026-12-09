@@ -236,7 +236,7 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
         return db.withTransaction {
             validateExistingImportLocked(pkg, targetUserId)
             validateGlobalOwnershipLocked(pkg)
-            SyncMergePlanner.plan(pkg, loadLocalStateLocked(targetUserId))
+            protectLegacyPlan(pkg, SyncMergePlanner.plan(pkg, loadLocalStateLocked(targetUserId)))
         }
     }
 
@@ -259,7 +259,7 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
             validateGlobalOwnershipLocked(pkg)
             // Plan before repair, using the same in-memory synthesis as preview. Both steps
             // run in the write transaction, so an approved plan cannot become stale while applied.
-            val plan = SyncMergePlanner.plan(pkg, loadLocalStateLocked(targetUserId))
+            val plan = protectLegacyPlan(pkg, SyncMergePlanner.plan(pkg, loadLocalStateLocked(targetUserId)))
             if (expectedPlan != null && plan != expectedPlan) throw SyncPreviewChangedException(plan)
             if (previousImport != null || plan.duplicatePackage)
                 return@withTransaction ImportSummary(pkg.packageId, duplicatePackage = true)
@@ -278,7 +278,11 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
 
     /** Applies a previously computed plan transactionally. Used by tests to force a rollback. */
     internal suspend fun applyPlan(pkg: SyncPackage, plan: MergePlan, targetUserId: Long): ImportSummary =
-        db.withTransaction { applyPlanLocked(pkg, plan, targetUserId, now()) }
+        db.withTransaction {
+            val guarded = protectLegacyPlan(pkg, plan)
+            if (guarded.problems.size > plan.problems.size) throw UserError("The import requires review before application.")
+            applyPlanLocked(pkg, guarded, targetUserId, now())
+        }
 
     suspend fun openConflicts(userId: Long): List<SyncConflict> =
         syncDao.conflictList(userId).filter { it.status == SyncConflict.OPEN }
@@ -333,6 +337,14 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
             val currentSnapshotHash = if (conflict.localDeleted) tombBefore?.payloadJson?.let(::syncContentHash) else liveHash
             if (!stateMatches || currentRevision != conflict.localRevision || currentSnapshotHash != snapshotHash) {
                 throw UserError("This record changed after the conflict was created. Review a fresh conflict before deciding.")
+            }
+            if (hasEventHistory(conflict.userId, conflict.repoId, type, id)) {
+                if (!keepLocal) throw UserError("This record has event history. Accepting a legacy version requires event-aware review, which is not available yet.")
+                // Keep the captured remote version for review, but do not convert its schema-2
+                // hash lineage into event ancestry or change the tracked workspace projection.
+                syncDao.saveConflictResolved(conflict.copy(status = SyncConflict.RESOLVED,
+                    resolution = SyncConflict.KEPT_LOCAL, resolvedAt = at))
+                return@withTransaction
             }
             if (keepLocal) {
                 when {
@@ -412,6 +424,55 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
             syncDao.saveConflictResolved(conflict.copy(status = SyncConflict.RESOLVED,
                 resolution = if (keepLocal) SyncConflict.KEPT_LOCAL else SyncConflict.ACCEPTED_REMOTE, resolvedAt = at))
         }
+    }
+
+    private data class ProtectedLegacyKey(val repo: Long, val type: String, val id: String)
+
+    private suspend fun hasEventHistory(user: Long, repo: Long, type: String, id: String): Boolean {
+        val events = db.syncEventDao()
+        return events.projectionForLocal(user, repo, type, id) != null ||
+            events.sources(user, repo, type, id).isNotEmpty() || events.hasEventsForSource(user, repo, type, id)
+    }
+
+    /**
+     * Legacy packages have no event ancestry. Fail closed before any writes if an incoming
+     * source, canonical projection, or indirectly affected dependent has recorded event history.
+     * Preview and confirmation use this same check inside their respective Room transactions.
+     * The original file remains retryable; a future event-aware review must resolve the boundary.
+     */
+    private suspend fun protectLegacyPlan(pkg: SyncPackage, plan: MergePlan): MergePlan {
+        if (plan.duplicatePackage) return plan
+        val dao = db.syncEventDao()
+        val protected = mutableSetOf<ProtectedLegacyKey>()
+        dao.projectionsForUser(pkg.gitHubUserId).forEach { protected += ProtectedLegacyKey(it.repoId, it.recordType, it.localRecordId) }
+        dao.sourcesForUser(pkg.gitHubUserId).forEach { protected += ProtectedLegacyKey(it.repoId, it.recordType, it.sourceRecordId) }
+        dao.eventSourcesForUser(pkg.gitHubUserId).forEach { protected += ProtectedLegacyKey(it.repoId, it.recordType, it.sourceRecordId) }
+        if (protected.isEmpty()) return plan
+        val affected = mutableSetOf<ProtectedLegacyKey>()
+        (pkg.records + pkg.tombstones).forEach { affected += ProtectedLegacyKey(it.gitHubRepositoryId, it.recordType, it.recordId) }
+        (plan.additions + plan.updates).forEach { affected += ProtectedLegacyKey(it.envelope.gitHubRepositoryId, it.envelope.recordType, it.canonicalId) }
+        (plan.deletions + plan.tombstoneStores).forEach { affected += ProtectedLegacyKey(it.envelope.gitHubRepositoryId, it.envelope.recordType, it.canonicalId) }
+        plan.conflicts.forEach { affected += ProtectedLegacyKey(it.repoId, it.recordType, it.recordId) }
+        plan.skipped.forEach { skip -> skip.envelope?.let { affected += ProtectedLegacyKey(it.gitHubRepositoryId, skip.recordType, skip.recordId) } }
+        for (deletion in plan.deletions) {
+            val repo = deletion.envelope.gitHubRepositoryId
+            when (deletion.envelope.recordType) {
+                SYNC_FEATURE -> {
+                    syncDao.featuresLinkingTo(deletion.canonicalId).filter { it.userId == pkg.gitHubUserId && it.repoId == repo }
+                        .forEach { affected += ProtectedLegacyKey(repo, SYNC_FEATURE, it.id) }
+                    syncDao.bugsLinkingTo(deletion.canonicalId).filter { it.userId == pkg.gitHubUserId && it.repoId == repo }
+                        .forEach { affected += ProtectedLegacyKey(repo, SYNC_BUG, it.id) }
+                }
+                SYNC_CATEGORY -> syncDao.featuresInCategory(deletion.canonicalId).filter { it.userId == pkg.gitHubUserId && it.repoId == repo }
+                    .forEach { affected += ProtectedLegacyKey(repo, SYNC_FEATURE, it.id) }
+            }
+        }
+        val blocked = (affected intersect protected).sortedWith(compareBy({ it.repo }, { it.type }, { it.id }))
+        if (blocked.isEmpty()) return plan
+        val problems = blocked.map { DependencyProblem(it.type, it.id,
+            "This record has event history. Legacy files cannot establish its ancestry; preserve this file for event-aware review.") }
+        return plan.copy(problems = plan.problems + problems,
+            warnings = plan.warnings + "The package cannot be applied until event-aware review is available; no records will be changed.")
     }
 
     /** Bind new import IDs to canonical package content. This digest is not authentication. */
