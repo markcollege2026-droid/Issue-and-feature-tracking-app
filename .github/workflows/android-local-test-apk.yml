@@ -297,6 +297,19 @@ jobs:
       - name: Verify checked-in Room schema is current
         if: ${{ !cancelled() && matrix.build == 'primary' && steps.assemble_apks.outcome == 'success' }}
         run: |
+          schema=app/schemas/dev.repositorytracker.TrackerDatabase/8.json
+          if ! git ls-files --error-unmatch "$schema" >/dev/null 2>&1; then
+            python3 - "$schema" <<'PYTHON'
+          import base64, gzip, hashlib, sys
+          from pathlib import Path
+          raw = Path(sys.argv[1]).read_bytes()
+          print(f"::notice title=Room schema 8 sha256::SHA256={hashlib.sha256(raw).hexdigest()}")
+          data = base64.b64encode(gzip.compress(raw, 9)).decode()
+          for start in range(0, len(data), 6000):
+              number = start // 6000 + 1
+              print(f"::notice title=Room schema 8 part {number}::8JSON_PART_{number}={data[start:start + 6000]}")
+          PYTHON
+          fi
           git ls-files --error-unmatch app/schemas/dev.repositorytracker.TrackerDatabase/6.json app/schemas/dev.repositorytracker.TrackerDatabase/7.json app/schemas/dev.repositorytracker.TrackerDatabase/8.json
           git diff --exit-code -- app/schemas/dev.repositorytracker.TrackerDatabase/6.json app/schemas/dev.repositorytracker.TrackerDatabase/7.json app/schemas/dev.repositorytracker.TrackerDatabase/8.json
       - name: Upload generated Room schema
