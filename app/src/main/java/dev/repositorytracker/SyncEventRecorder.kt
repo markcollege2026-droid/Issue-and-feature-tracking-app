@@ -1,102 +1,596 @@
 package dev.repositorytracker
 
 import androidx.room.withTransaction
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.CoroutineContext
+import kotlinx.coroutines.withContext
+
+/** A canonical record key: account, repository, record type and local record ID. */
+internal data class RecordKey(val user: Long, val repo: Long, val type: String, val id: String)
 
 /**
- * Local transaction primitive, not yet wired to app mutation entry points. Legacy import must
- * first preserve unknown ancestry; otherwise enabling this can make later parent selection unsafe.
+ * Why a coordinator transaction is running. [Local] is an ordinary workspace operation.
+ * [Legacy] wraps a schema-2 apply: keys in [applied] become zero-parent boundaries, while
+ * journaled keys outside [applied] (side effects such as dependent edits) are ordinary local
+ * children of their own seals. [applied] maps each written key to the package's foreign source
+ * record ID when a schema-2 identity remap moved the content onto a different local record,
+ * and to null otherwise.
+ */
+internal sealed interface RecorderOrigin {
+    data object Local : RecorderOrigin
+    data class Legacy(val index: String, val applied: Map<RecordKey, String?>) : RecorderOrigin
+}
+
+/** Marker so nested coordinator entry points join the outermost recording transaction. */
+private class ActiveRecordingElement : CoroutineContext.Element {
+    companion object Key : CoroutineContext.Key<ActiveRecordingElement>
+    override val key: CoroutineContext.Key<ActiveRecordingElement> get() = Key
+}
+
+private const val FAULTED_PREFIX = "faulted:"
+private const val UNRECORDABLE_PREFIX = "unrecordable:"
+private const val VANISHED_REASON = "unrecordable: the record and its tombstone are both missing"
+
+/**
+ * Transaction-scoped, reentrant coordinator for Stage 3 recording (plan sections 4 and 5).
+ *
+ * Every entry into [local]/[legacy] runs one Room transaction in this order:
+ *  1. install the write-journal triggers (idempotent),
+ *  2. settle journal entries left by unrecorded writes (gap boundaries or a faulted seal),
+ *  3. baseline every live record and tombstone of the passed-in accounts that has no seal,
+ *  4. run the caller's operation,
+ *  5. record each journaled key of those accounts and clear its journal entry.
+ *
+ * Invariants: a parent comes only from the sealed event and only when the actual head set
+ * matches the seal's expected set (I2); schema-1/2 content never receives a parent (I3);
+ * events and edges are never deleted (I4); hashes never choose a parent (I5); history never
+ * blocks an ordinary edit except on a detected integrity violation (I6); an event ID is
+ * generated once inside the committing transaction (I8). Only wire-validation failures are
+ * absorbed into the unrecordable state; database errors roll the transaction back.
  */
 internal class SyncEventRecorder(private val db: TrackerDatabase) {
-    private data class Key(val user: Long, val repo: Long, val type: String, val local: String)
     private data class State(val json: String, val deleted: Boolean)
     private val events get() = db.syncEventDao()
 
-    private suspend fun snapshot(users: Set<Long>): Map<Key, State> {
-        val result = mutableMapOf<Key, State>()
-        for (user in users.filter { it > 0 }) {
-            fun add(repo: Long, type: String, id: String, json: String, deleted: Boolean) {
-                if (repo <= 0) return
-                val key = Key(user, repo, type, id)
-                check(result.put(key, State(json, deleted)) == null) { "Both live and deleted workspace states exist." }
-            }
-            db.dao().categories(user).first().forEach { add(it.repoId, SYNC_CATEGORY, it.id, canonicalPayloadJson(SYNC_CATEGORY, it), false) }
-            db.dao().features(user).first().forEach { add(it.repoId, SYNC_FEATURE, it.id, canonicalPayloadJson(SYNC_FEATURE, it), false) }
-            db.dao().bugs(user).first().forEach { add(it.repoId, SYNC_BUG, it.id, canonicalPayloadJson(SYNC_BUG, it), false) }
-            db.syncDao().tombstones(user).forEach { add(it.repoId, it.recordType, it.recordId, it.payloadJson, true) }
+    /** Capture the operation's account scope; the device ID is read before opening the transaction. */
+    suspend fun <T> local(users: Set<Long>, block: suspend () -> T): T =
+        coordinator(users, RecorderOrigin.Local, block)
+
+    suspend fun <T> legacy(
+        users: Set<Long>,
+        index: String,
+        applied: Map<RecordKey, String?>,
+        block: suspend () -> T,
+    ): T = coordinator(users, RecorderOrigin.Legacy(index, applied), block)
+
+    private suspend fun <T> coordinator(
+        users: Set<Long>,
+        origin: RecorderOrigin,
+        block: suspend () -> T,
+    ): T {
+        if (coroutineContext[ActiveRecordingElement.Key] != null) return block()
+        val device = SyncRecorder(db).deviceId()
+        return withContext(ActiveRecordingElement()) {
+            if (db.inTransaction()) runSteps(users, origin, device, block)
+            else db.withTransaction { runSteps(users, origin, device, block) }
         }
+    }
+
+    private suspend fun <T> runSteps(
+        users: Set<Long>,
+        origin: RecorderOrigin,
+        device: String,
+        block: suspend () -> T,
+    ): T {
+        installTriggers()
+        val scoped = users.filter { it > 0 }.distinct()
+        settle(scoped, device)
+        baseline(scoped, device)
+        val result = block()
+        record(scoped, origin, device)
         return result
     }
 
-    /** Capture the preimage before writes, then record each final state in the same transaction. */
-    suspend fun <T> local(users: Set<Long>, block: suspend () -> T): T = db.withTransaction {
-        val before = snapshot(users)
-        val result = block()
-        val after = snapshot(users)
-        val changed = (before.keys + after.keys).filter { before[it] != after[it] }
-            .sortedWith(compareBy({ it.user }, { it.repo }, { it.type }, { it.local }))
-        if (changed.isNotEmpty()) {
-            val device = SyncRecorder(db).deviceId()
-            for (key in changed) transition(key, before[key], after[key], device)
+    // ---------------------------------------------------------------- triggers
+
+    /**
+     * Journal every committed write to a canonical synchronized table. The triggers only add
+     * keys; they never build events (SQL has no origin, parent policy or canonical encoding).
+     * `INSERT ... SELECT ... WHERE NOT EXISTS` is used because `INSERT OR IGNORE` inside a
+     * trigger is overridden by the outer statement and fails on the second write.
+     */
+    private fun installTriggers() {
+        val sql = db.openHelper.writableDatabase
+        for ((table, type) in listOf("categories" to "'category'", "features" to "'feature'", "heavy_bugs" to "'bug'")) {
+            for ((verb, row) in listOf("INSERT" to "NEW", "UPDATE" to "NEW", "DELETE" to "OLD")) {
+                sql.execSQL(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS sync_journal_${table}_${verb.lowercase()}
+                    AFTER $verb ON $table
+                    WHEN ${row}.userId > 0 AND ${row}.repoId > 0
+                    BEGIN
+                        INSERT INTO sync_write_journal (userId, repoId, recordType, recordId)
+                        SELECT ${row}.userId, ${row}.repoId, $type, ${row}.id
+                        WHERE NOT EXISTS (SELECT 1 FROM sync_write_journal
+                            WHERE userId = ${row}.userId AND repoId = ${row}.repoId
+                              AND recordType = $type AND recordId = ${row}.id);
+                    END
+                    """.trimIndent()
+                )
+            }
         }
-        result
+        for ((verb, row) in listOf("INSERT" to "NEW", "UPDATE" to "NEW", "DELETE" to "OLD")) {
+            sql.execSQL(
+                """
+                CREATE TRIGGER IF NOT EXISTS sync_journal_sync_tombstones_${verb.lowercase()}
+                AFTER $verb ON sync_tombstones
+                WHEN ${row}.userId > 0 AND ${row}.repoId > 0
+                BEGIN
+                    INSERT INTO sync_write_journal (userId, repoId, recordType, recordId)
+                    SELECT ${row}.userId, ${row}.repoId, ${row}.recordType, ${row}.recordId
+                    WHERE NOT EXISTS (SELECT 1 FROM sync_write_journal
+                        WHERE userId = ${row}.userId AND repoId = ${row}.repoId
+                          AND recordType = ${row}.recordType AND recordId = ${row}.recordId);
+                END
+                """.trimIndent()
+            )
+        }
     }
 
-    private suspend fun transition(key: Key, old: State?, next: State?, device: String) {
-        check(next != null) { "A workspace deletion needs its tombstone snapshot." }
-        val projection = events.projectionForLocal(key.user, key.repo, key.type, key.local)
-        val source: WireSource
-        val logical: String
-        var parent: WireEvent? = null
-        if (projection == null) {
-            val claims = events.sources(key.user, key.repo, key.type, key.local)
-            check(claims.isEmpty()) { "Unprojected source identity needs review." }
-            source = WireSource(key.user, key.repo, key.type, key.local)
-            logical = uuid()
-            events.insertLogicalIdentity(SyncLogicalIdentityRow(key.user, key.repo, key.type, logical, now()))
-            events.insertSourceIdentity(SyncSourceIdentityRow(key.user, key.repo, key.type, source.sourceId, logical))
-            events.insertProjection(SyncProjectionRow(key.user, key.repo, key.type, logical, key.local))
-            if (old != null) {
-                parent = makeEvent(source, logical, "checkpoint", emptyList(), old, device, true)
-                persist(parent, true)
-                events.insertEventHead(SyncEventHeadRow(key.user, key.repo, key.type, logical, parent.eventId))
-                events.insertLegacyCheckpoint(SyncLegacyCheckpointRow(key.user, key.repo, key.type, source.sourceId,
-                    if (old.deleted) "deleted" else "live", device, parent.eventId))
+    // ---------------------------------------------------------------- step 2: settle
+
+    private suspend fun settle(users: List<Long>, device: String) {
+        for (user in users) {
+            for (entry in events.journalEntries(user)) {
+                val key = RecordKey(entry.userId, entry.repoId, entry.recordType, entry.recordId)
+                if (key.repo <= 0) {
+                    events.clearJournalEntry(key.user, key.repo, key.type, key.id)
+                    continue
+                }
+                val seal = events.alignment(key.user, key.repo, key.type, key.id)
+                when {
+                    // Baseline right below owns never-sealed records; nothing to settle here.
+                    seal == null -> events.clearJournalEntry(key.user, key.repo, key.type, key.id)
+                    seal.reason?.startsWith(FAULTED_PREFIX) == true ->
+                        events.clearJournalEntry(key.user, key.repo, key.type, key.id)
+                    seal.reason != null -> {
+                        // Previously unrecordable: retry the current row, then clear either way.
+                        settleUnrecordable(key, seal, device)
+                        events.clearJournalEntry(key.user, key.repo, key.type, key.id)
+                    }
+                    else -> {
+                        val heads = actualHeads(key, seal)
+                        if (seal.eventId == null) {
+                            events.upsertAlignment(seal.copy(reason =
+                                "$FAULTED_PREFIX the seal names no shown event"))
+                        } else if (heads != expectedHeads(seal)) {
+                            // The head set moved outside recording: fault the seal so only
+                            // later writes to this record are refused, never this one.
+                            events.upsertAlignment(seal.copy(reason =
+                                "$FAULTED_PREFIX the recorded head set no longer matches this record's seal"))
+                        } else {
+                            gapBoundary(key, seal, "gap:${seal.eventId}", device)
+                        }
+                        events.clearJournalEntry(key.user, key.repo, key.type, key.id)
+                    }
+                }
             }
-        } else {
-            logical = projection.logicalId
-            val claims = events.sourcesForLogical(key.user, key.repo, key.type, logical)
-            check(claims.size == 1 && claims.single().sourceRecordId == key.local) { "A remapped or reconciled source requires identity review." }
-            source = WireSource(key.user, key.repo, key.type, claims.single().sourceRecordId)
-            val heads = events.heads(key.user, key.repo, key.type, logical)
-            check(heads.size == 1 && old != null) { "Multiple or missing heads require review." }
-            val row = events.event(heads.single().eventId) ?: error("Event head is missing.")
-            parent = StoredWireEventCodec.load(row, events.parents(row.eventId))
-            check(parent.source == source && parent.logicalId == logical && parent.originDeviceId == device &&
-                parent.deleted == old.deleted && SyncPackageV3Codec.canonicalPayload(parent.payload) ==
-                    SyncPackageV3Codec.canonicalPayload(payloadJsonOf(key.type, old.json))) { "Local projection does not match recorded history; review required." }
+        }
+    }
+
+    private suspend fun settleUnrecordable(key: RecordKey, seal: SyncRecordAlignmentRow, device: String) {
+        val state = currentState(key)
+        if (state == null) {
+            events.upsertAlignment(seal.copy(reason = VANISHED_REASON))
+            return
+        }
+        val heads = actualHeads(key, seal)
+        if (heads != expectedHeads(seal)) {
+            events.upsertAlignment(seal.copy(reason =
+                "$FAULTED_PREFIX the recorded head set no longer matches this record's seal"))
+            return
+        }
+        recordUnrecordableRetry(key, seal, state, heads, origin = null, foreignId = null, device = device)
+    }
+
+    // ---------------------------------------------------------------- step 3: baseline
+
+    private suspend fun baseline(users: List<Long>, device: String) {
+        for (user in users) {
+            val seen = mutableSetOf<RecordKey>()
+            val live = buildList {
+                events.unsealedCategories(user).forEach {
+                    add(RecordKey(user, it.repoId, SYNC_CATEGORY, it.id) to State(canonicalPayloadJson(SYNC_CATEGORY, it), false))
+                }
+                events.unsealedFeatures(user).forEach {
+                    add(RecordKey(user, it.repoId, SYNC_FEATURE, it.id) to State(canonicalPayloadJson(SYNC_FEATURE, it), false))
+                }
+                events.unsealedBugs(user).forEach {
+                    add(RecordKey(user, it.repoId, SYNC_BUG, it.id) to State(canonicalPayloadJson(SYNC_BUG, it), false))
+                }
+            }
+            for ((key, state) in live) {
+                if (key.repo <= 0 || !seen.add(key)) continue
+                if (events.alignment(key.user, key.repo, key.type, key.id) != null) continue
+                baselineKey(key, state, device)
+            }
+            for (tomb in events.unsealedTombstones(user)) {
+                val key = RecordKey(user, tomb.repoId, tomb.recordType, tomb.recordId)
+                if (key.repo <= 0 || !seen.add(key)) continue
+                if (events.alignment(key.user, key.repo, key.type, key.id) != null) continue
+                baselineKey(key, State(tomb.payloadJson, true), device)
+            }
+        }
+    }
+
+    private suspend fun baselineKey(key: RecordKey, state: State, device: String) {
+        val projection = events.projectionForLocal(key.user, key.repo, key.type, key.id)
+        val hasHistory = events.hasEventsForSource(key.user, key.repo, key.type, key.id)
+        if (projection == null && !hasHistory) {
+            // T1: first boundary for this installation; unknown ancestry, no parents.
+            val logical = uuid()
+            events.insertLogicalIdentity(SyncLogicalIdentityRow(logical, key.user, key.repo, key.type, now()))
+            events.insertSourceIdentity(SyncSourceIdentityRow(key.user, key.repo, key.type, key.id, logical))
+            events.insertProjection(SyncProjectionRow(key.user, key.repo, key.type, logical, key.id))
+            writeBoundary(key, logical, state, index = if (state.deleted) "deleted" else "live",
+                previousHeads = emptySet(), device = device)
+            return
+        }
+        // T7: events exist without a seal (prototype builds). Preserve them and bound the
+        // current row with a gap boundary; never reuse or delete an existing event.
+        if (projection == null) {
+            events.upsertAlignment(SyncRecordAlignmentRow(key.user, key.repo, key.type, key.id,
+                logicalId = null, eventId = null, expectedHeads = "[]",
+                reason = "$FAULTED_PREFIX recorded events have no local projection"))
+            return
+        }
+        val heads = events.heads(key.user, key.repo, key.type, projection.logicalId).map { it.eventId }.toSet()
+        when {
+            heads.isEmpty() -> events.upsertAlignment(SyncRecordAlignmentRow(key.user, key.repo, key.type, key.id,
+                projection.logicalId, null, "[]", "$FAULTED_PREFIX recorded events have no head"))
+            heads.size == 1 -> writeBoundary(key, projection.logicalId, state,
+                index = "gap:${heads.single()}", previousHeads = heads, device = device)
+            else -> events.upsertAlignment(SyncRecordAlignmentRow(key.user, key.repo, key.type, key.id,
+                projection.logicalId, null, encodeExpectedHeads(heads),
+                "$FAULTED_PREFIX unsealed record already has multiple heads"))
+        }
+    }
+
+    // ---------------------------------------------------------------- step 5: record
+
+    private suspend fun record(users: List<Long>, origin: RecorderOrigin, device: String) {
+        for (user in users) {
+            for (entry in events.journalEntries(user)) {
+                val key = RecordKey(entry.userId, entry.repoId, entry.recordType, entry.recordId)
+                if (key.repo <= 0) {
+                    events.clearJournalEntry(key.user, key.repo, key.type, key.id)
+                    continue
+                }
+                recordKey(key, origin, device)
+            }
+        }
+    }
+
+    private suspend fun recordKey(key: RecordKey, origin: RecorderOrigin, device: String) {
+        val state = currentState(key)
+        val seal = events.alignment(key.user, key.repo, key.type, key.id)
+        val legacy = origin as? RecorderOrigin.Legacy
+        val isLegacyApplied = legacy != null && legacy.applied.containsKey(key)
+        val foreignId = legacy?.applied?.get(key)
+
+        if (seal == null) {
+            if (events.hasEventsForSource(key.user, key.repo, key.type, key.id)) {
+                // T7: history without a seal, written again inside this operation. Preserve
+                // the existing events; a structurally broken build is faulted, not repaired
+                // by guesswork, and later writes to the record are refused.
+                val projection = events.projectionForLocal(key.user, key.repo, key.type, key.id)
+                val heads = projection?.let {
+                    events.heads(key.user, key.repo, key.type, it.logicalId).map { h -> h.eventId }.toSet()
+                } ?: emptySet()
+                when {
+                    state == null -> events.upsertAlignment(SyncRecordAlignmentRow(key.user, key.repo, key.type, key.id,
+                        projection?.logicalId, null, encodeExpectedHeads(heads), VANISHED_REASON))
+                    projection == null -> faultSeal(key, null, emptySet(),
+                        "recorded events have no local projection")
+                    heads.isEmpty() -> faultSeal(key, projection.logicalId, emptySet(),
+                        "recorded events have no head")
+                    heads.size == 1 -> writeBoundary(key, projection.logicalId, state,
+                        index = "gap:${heads.single()}", previousHeads = heads, device = device)
+                    else -> faultSeal(key, projection.logicalId, heads,
+                        "record already has multiple heads")
+                }
+                events.clearJournalEntry(key.user, key.repo, key.type, key.id)
+                return
+            }
+            if (state == null) {
+                // Nothing to record: the key vanished without ever existing in history.
+                events.clearJournalEntry(key.user, key.repo, key.type, key.id)
+                return
+            }
+            // T1-style first boundary: imported content is a legacy boundary (never `create`);
+            // a local new key is a create, or a deleted boundary when it ends already deleted.
+            val logical = uuid()
+            events.insertLogicalIdentity(SyncLogicalIdentityRow(logical, key.user, key.repo, key.type, now()))
+            events.insertSourceIdentity(SyncSourceIdentityRow(key.user, key.repo, key.type, key.id, logical))
+            events.insertProjection(SyncProjectionRow(key.user, key.repo, key.type, logical, key.id))
+            val index = when {
+                isLegacyApplied -> legacyIndex(legacy!!, key, foreignId)
+                state.deleted -> "deleted"
+                else -> null
+            }
+            if (index == null) {
+                createEvent(key, logical, state, device)
+            } else {
+                writeBoundary(key, logical, state, index = index, 
+                    previousHeads = emptySet(), device = device)
+            }
+            events.clearJournalEntry(key.user, key.repo, key.type, key.id)
+            return
+        }
+
+        if (seal.reason?.startsWith(FAULTED_PREFIX) == true) {
+            throw UserError("The recorded history of this record no longer matches its workspace state. " +
+                "Repair is required before it can change again; no other records were modified.")
+        }
+        if (seal.reason != null) {
+            // T9/T10/T12: previously unrecordable or vanished; retry the current row.
+            if (state == null) {
+                events.upsertAlignment(seal.copy(reason = VANISHED_REASON))
+                events.clearJournalEntry(key.user, key.repo, key.type, key.id)
+                return
+            }
+            val heads = actualHeads(key, seal)
+            if (heads != expectedHeads(seal)) {
+                failIntegrity(key, "the recorded head set no longer matches this record's seal")
+            }
+            recordUnrecordableRetry(key, seal, state, heads,
+                origin = if (isLegacyApplied) legacy else null, foreignId = foreignId, device = device)
+            events.clearJournalEntry(key.user, key.repo, key.type, key.id)
+            return
+        }
+
+        val logicalId = seal.logicalId
+        val shownEventId = seal.eventId
+        if (logicalId == null || shownEventId == null) {
+            failIntegrity(key, "the seal does not name a shown event")
+        }
+        val logical = logicalId
+        if (state == null) {
+            // T12: history is kept and the absence is stored as the visible reason.
+            events.upsertAlignment(seal.copy(reason = VANISHED_REASON))
+            events.clearJournalEntry(key.user, key.repo, key.type, key.id)
+            return
+        }
+        val heads = actualHeads(key, seal)
+        if (heads != expectedHeads(seal)) {
+            // T11: refuse this operation; both head sets remain exactly as they are.
+            throw UserError("The recorded history of this record no longer matches its workspace state. " +
+                "Repair is required before it can change again; no other records were modified.")
+        }
+        val sealedEvent = loadEvent(shownEventId)
+            ?: failIntegrity(key, "the sealed event is missing")
+        if (sealedEvent.source.userId != key.user || sealedEvent.source.repoId != key.repo ||
+            sealedEvent.source.recordType != key.type || sealedEvent.source.sourceId != key.id ||
+            sealedEvent.logicalId != logical
+        ) {
+            failIntegrity(key, "the sealed event does not match this record's identity")
+        }
+        val unchanged = try {
+            state.deleted == sealedEvent.deleted &&
+                SyncPackageV3Codec.canonicalPayload(payloadJsonOf(key.type, state.json)) ==
+                SyncPackageV3Codec.canonicalPayload(sealedEvent.payload)
+        } catch (e: SyncRejectException) {
+            // The current row cannot even be compared; treat it as changed so the child
+            // attempt below absorbs the validation failure into the unrecordable state (T9).
+            false
+        }
+        if (unchanged) {
+            // T4: the row was written but its content and live/deleted state did not change.
+            events.clearJournalEntry(key.user, key.repo, key.type, key.id)
+            return
+        }
+        if (isLegacyApplied) {
+            // T5: schema-2 content becomes a boundary; the old head is kept, no parent edge.
+            writeBoundary(key, logical, state, index = legacyIndex(legacy!!, key, foreignId),
+                previousHeads = heads, device = device)
+            events.clearJournalEntry(key.user, key.repo, key.type, key.id)
+            return
         }
         val operation = when {
-            old == null && !next.deleted -> "create"
-            old != null && !old.deleted && next.deleted -> "delete"
-            old != null && old.deleted && !next.deleted -> "restore"
-            old != null && !old.deleted && !next.deleted -> "edit"
-            else -> error("Unsupported local state transition.")
+            !sealedEvent.deleted && !state.deleted -> "edit"
+            !sealedEvent.deleted && state.deleted -> "delete"
+            sealedEvent.deleted && !state.deleted -> "restore"
+            else -> null
         }
-        if (operation == "delete") check(
-            SyncPackageV3Codec.canonicalPayload(payloadJsonOf(key.type, old!!.json)) ==
-                SyncPackageV3Codec.canonicalPayload(payloadJsonOf(key.type, next.json))
-        ) { "Deletion snapshot does not match the prior workspace state." }
-        val child = makeEvent(source, logical, operation, parent?.let { listOf(it.eventId) } ?: emptyList(), next, device, false)
-        persist(child, false, parent)
-        if (parent != null) check(events.deleteHead(key.user, key.repo, key.type, logical, parent.eventId) == 1)
+        if (operation == null) {
+            // A deletion whose snapshot changed while it stayed deleted: the codec forbids a
+            // child of an already-deleted parent, so this is a gap boundary instead.
+            writeBoundary(key, logical, state, index = "gap:$shownEventId",
+                previousHeads = heads, device = device)
+            events.clearJournalEntry(key.user, key.repo, key.type, key.id)
+            return
+        }
+        val child = try {
+            val event = makeEvent(key, logical, operation, listOf(shownEventId), state, device, unknown = false)
+            persist(event, false, sealedEvent)
+            event
+        } catch (e: SyncRejectException) {
+            // T9: only validation failures are absorbed; the seal keeps its shown event.
+            events.upsertAlignment(seal.copy(reason = "$UNRECORDABLE_PREFIX ${e.message ?: "payload failed validation"}"))
+            events.clearJournalEntry(key.user, key.repo, key.type, key.id)
+            return
+        }
+        if (events.deleteHead(key.user, key.repo, key.type, logical, shownEventId) != 1) {
+            failIntegrity(key, "the sealed event is not a current head")
+        }
         events.insertEventHead(SyncEventHeadRow(key.user, key.repo, key.type, logical, child.eventId))
+        events.upsertAlignment(seal.copy(eventId = child.eventId,
+            expectedHeads = encodeExpectedHeads(heads - shownEventId + child.eventId), reason = null))
+        events.clearJournalEntry(key.user, key.repo, key.type, key.id)
     }
 
-    private fun makeEvent(source: WireSource, logical: String, operation: String, parents: List<String>, state: State, device: String, unknown: Boolean): WireEvent {
-        val payload = payloadJsonOf(source.recordType, state.json)
-        return WireEvent(uuid(), source, logical, operation, parents, state.deleted, payload,
-            SyncPackageV3Codec.payloadHash(payload), device, now(), unknown)
+    /** T9/T10: the record failed wire validation before; record it again now that it encodes. */
+    private suspend fun recordUnrecordableRetry(
+        key: RecordKey,
+        seal: SyncRecordAlignmentRow,
+        state: State,
+        heads: Set<String>,
+        origin: RecorderOrigin.Legacy?,
+        foreignId: String?,
+        device: String,
+    ) {
+        val logical = seal.logicalId
+        if (logical == null) {
+            failIntegrity(key, "an unrecordable seal has no logical identity")
+        }
+        val index = when {
+            origin != null && origin.applied.containsKey(key) -> legacyIndex(origin, key, foreignId)
+            heads.isEmpty() -> if (state.deleted) "deleted" else "live"
+            seal.eventId != null -> "gap:${seal.eventId}"
+            else -> "gap:${heads.first()}"
+        }
+        writeBoundary(key, logical, state, index = index, 
+            previousHeads = heads, device = device, existingSeal = seal)
+    }
+
+    // ---------------------------------------------------------------- boundary writers
+
+    /**
+     * Write a zero-parent checkpoint for [state], index it, add it as a head while keeping
+     * [previousHeads], and move the seal onto it. A validation failure becomes the visible
+     * unrecordable reason instead of rolling the caller's operation back (T9).
+     */
+    private suspend fun writeBoundary(
+        key: RecordKey,
+        logical: String,
+        state: State,
+        index: String,
+        previousHeads: Set<String>,
+        device: String,
+        existingSeal: SyncRecordAlignmentRow? = null,
+    ) {
+        try {
+            val checkpoint = makeEvent(key, logical, "checkpoint", emptyList(), state, device, unknown = true)
+            persist(checkpoint, true)
+            events.insertEventHead(SyncEventHeadRow(key.user, key.repo, key.type, logical, checkpoint.eventId))
+            events.insertLegacyCheckpoint(SyncLegacyCheckpointRow(key.user, key.repo, key.type, key.id,
+                index, device, checkpoint.eventId))
+            val newHeads = previousHeads + checkpoint.eventId
+            events.upsertAlignment(SyncRecordAlignmentRow(key.user, key.repo, key.type, key.id,
+                logical, checkpoint.eventId, encodeExpectedHeads(newHeads), null))
+        } catch (e: SyncRejectException) {
+            // T9: only validation failures are absorbed into the visible unrecordable state.
+            val reason = "$UNRECORDABLE_PREFIX ${e.message ?: "payload failed validation"}"
+            val seal = existingSeal ?: events.alignment(key.user, key.repo, key.type, key.id)
+            if (seal != null) {
+                events.upsertAlignment(seal.copy(reason = reason))
+            } else {
+                events.upsertAlignment(SyncRecordAlignmentRow(key.user, key.repo, key.type, key.id,
+                    logical, null, encodeExpectedHeads(previousHeads), reason))
+            }
+        }
+    }
+
+    /** T6: an unrecorded write on a sealed record becomes a gap boundary; old heads are kept. */
+    private suspend fun gapBoundary(key: RecordKey, seal: SyncRecordAlignmentRow, index: String, device: String) {
+        val state = currentState(key)
+        if (state == null) {
+            events.upsertAlignment(seal.copy(reason = VANISHED_REASON))
+            return
+        }
+        val logical = seal.logicalId ?: run {
+            events.upsertAlignment(seal.copy(reason = "$FAULTED_PREFIX the seal names no logical identity"))
+            return
+        }
+        val heads = actualHeads(key, seal)
+        if (heads != expectedHeads(seal)) {
+            events.upsertAlignment(seal.copy(reason =
+                "$FAULTED_PREFIX the recorded head set no longer matches this record's seal"))
+            return
+        }
+        writeBoundary(key, logical, state, index = index, 
+            previousHeads = heads, device = device, existingSeal = seal)
+    }
+
+    /** A local create (T2): no parents, no boundary index. */
+    private suspend fun createEvent(key: RecordKey, logical: String, state: State, device: String) {
+        try {
+            val child = makeEvent(key, logical, "create", emptyList(), state, device, unknown = false)
+            persist(child, false, null)
+            events.insertEventHead(SyncEventHeadRow(key.user, key.repo, key.type, logical, child.eventId))
+            events.upsertAlignment(SyncRecordAlignmentRow(key.user, key.repo, key.type, key.id,
+                logical, child.eventId, encodeExpectedHeads(setOf(child.eventId)), null))
+        } catch (e: SyncRejectException) {
+            events.upsertAlignment(SyncRecordAlignmentRow(key.user, key.repo, key.type, key.id,
+                logical, null, "[]", "$UNRECORDABLE_PREFIX ${e.message ?: "payload failed validation"}"))
+        }
+    }
+
+    /** Store a seal that refuses later writes without deleting or inventing any history (I6). */
+    private suspend fun faultSeal(key: RecordKey, logical: String?, heads: Set<String>, detail: String) {
+        events.upsertAlignment(SyncRecordAlignmentRow(key.user, key.repo, key.type, key.id,
+            logical, null, encodeExpectedHeads(heads), "$FAULTED_PREFIX $detail"))
+    }
+
+    private fun legacyIndex(origin: RecorderOrigin.Legacy, key: RecordKey, foreignId: String?): String =
+        origin.index + (foreignId?.takeIf { it != key.id }?.let { "|from:$it" } ?: "")
+
+    // ---------------------------------------------------------------- shared helpers
+
+    private fun failIntegrity(key: RecordKey, detail: String): Nothing = throw UserError(
+        "The recorded history of this record no longer matches its workspace state ($detail). " +
+            "Repair is required before it can change again; no other records were modified.")
+
+    private suspend fun currentState(key: RecordKey): State? {
+        val live = when (key.type) {
+            SYNC_CATEGORY -> db.syncDao().categoryById(key.id)
+            SYNC_FEATURE -> db.dao().feature(key.id)
+            SYNC_BUG -> db.dao().bug(key.id)
+            else -> null
+        }?.takeIf { it.userId == key.user && it.repoId == key.repo }
+        if (live != null) {
+            return State(when (key.type) {
+                SYNC_CATEGORY -> canonicalPayloadJson(SYNC_CATEGORY, live as Category)
+                SYNC_FEATURE -> canonicalPayloadJson(SYNC_FEATURE, live as Feature)
+                else -> canonicalPayloadJson(SYNC_BUG, live as Bug)
+            }, false)
+        }
+        val tomb = db.syncDao().tombstone(key.type, key.id)
+            ?.takeIf { it.userId == key.user && it.repoId == key.repo }
+        return tomb?.let { State(it.payloadJson, true) }
+    }
+
+    private suspend fun actualHeads(key: RecordKey, seal: SyncRecordAlignmentRow): Set<String> {
+        val logical = seal.logicalId ?: return emptySet()
+        return events.heads(key.user, key.repo, key.type, logical).map { it.eventId }.toSet()
+    }
+
+    private fun expectedHeads(seal: SyncRecordAlignmentRow): Set<String> = try {
+        kotlinx.serialization.json.Json.decodeFromString<List<String>>(seal.expectedHeads).toSet()
+    } catch (e: Exception) {
+        throw UserError("This record's seal is corrupt and cannot be trusted (I6 repair required).")
+    }
+
+    private suspend fun loadEvent(eventId: String): WireEvent? {
+        val row = events.event(eventId) ?: return null
+        return StoredWireEventCodec.load(row, events.parents(eventId))
+    }
+
+    private fun makeEvent(
+        key: RecordKey,
+        logical: String,
+        operation: String,
+        parents: List<String>,
+        state: State,
+        device: String,
+        unknown: Boolean,
+    ): WireEvent {
+        val payload = try {
+            payloadJsonOf(key.type, state.json)
+        } catch (e: Exception) {
+            throw SyncRejectException("this record's stored content cannot be encoded")
+        }
+        return WireEvent(uuid(), WireSource(key.user, key.repo, key.type, key.id), logical, operation,
+            parents, state.deleted, payload, SyncPackageV3Codec.payloadHash(payload), device, now(), unknown)
     }
 
     /** Same ID with the same canonical storage bytes is idempotent; a collision fails closed. */

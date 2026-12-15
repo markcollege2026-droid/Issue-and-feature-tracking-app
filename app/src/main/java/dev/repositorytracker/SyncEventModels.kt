@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.Insert
+import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.migration.Migration
@@ -155,6 +156,35 @@ interface SyncEventDao {
     suspend fun journalEntry(user: Long, repo: Long, type: String, record: String): SyncWriteJournalRow?
     @Query("SELECT * FROM sync_record_alignment WHERE userId = :user AND repoId = :repo AND recordType = :type AND recordId = :record")
     suspend fun alignment(user: Long, repo: Long, type: String, record: String): SyncRecordAlignmentRow?
+
+    // Coordinator storage: journal draining, seal updates and unsealed-record baselines.
+    @Query("SELECT * FROM sync_write_journal WHERE userId = :user ORDER BY repoId, recordType, recordId")
+    suspend fun journalEntries(user: Long): List<SyncWriteJournalRow>
+    @Query("SELECT * FROM sync_write_journal ORDER BY userId, repoId, recordType, recordId")
+    suspend fun allJournalEntries(): List<SyncWriteJournalRow>
+    @Query("DELETE FROM sync_write_journal WHERE userId = :user AND repoId = :repo AND recordType = :type AND recordId = :record")
+    suspend fun clearJournalEntry(user: Long, repo: Long, type: String, record: String)
+    @Query("SELECT * FROM sync_record_alignment WHERE userId = :user ORDER BY repoId, recordType, recordId")
+    suspend fun alignmentsForUser(user: Long): List<SyncRecordAlignmentRow>
+    /** Seals are mutable pointers maintained only by the coordinator; updates replace in place. */
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAlignment(value: SyncRecordAlignmentRow)
+    @Query("""SELECT c.* FROM categories c WHERE c.userId = :user AND c.repoId > 0 AND NOT EXISTS (
+        SELECT 1 FROM sync_record_alignment a WHERE a.userId = c.userId AND a.repoId = c.repoId
+        AND a.recordType = 'category' AND a.recordId = c.id)""")
+    suspend fun unsealedCategories(user: Long): List<Category>
+    @Query("""SELECT f.* FROM features f WHERE f.userId = :user AND f.repoId > 0 AND NOT EXISTS (
+        SELECT 1 FROM sync_record_alignment a WHERE a.userId = f.userId AND a.repoId = f.repoId
+        AND a.recordType = 'feature' AND a.recordId = f.id)""")
+    suspend fun unsealedFeatures(user: Long): List<Feature>
+    @Query("""SELECT b.* FROM heavy_bugs b WHERE b.userId = :user AND b.repoId > 0 AND NOT EXISTS (
+        SELECT 1 FROM sync_record_alignment a WHERE a.userId = b.userId AND a.repoId = b.repoId
+        AND a.recordType = 'bug' AND a.recordId = b.id)""")
+    suspend fun unsealedBugs(user: Long): List<Bug>
+    @Query("""SELECT t.* FROM sync_tombstones t WHERE t.userId = :user AND t.repoId > 0 AND NOT EXISTS (
+        SELECT 1 FROM sync_record_alignment a WHERE a.userId = t.userId AND a.repoId = t.repoId
+        AND a.recordType = t.recordType AND a.recordId = t.recordId)""")
+    suspend fun unsealedTombstones(user: Long): List<SyncTombstone>
 
     @Insert suspend fun insertEvent(value: SyncEventRow)
     @Insert suspend fun insertEventParent(value: SyncEventParentRow)
