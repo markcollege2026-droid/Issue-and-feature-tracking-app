@@ -585,10 +585,14 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
     /** Canonical rows [applyPlanLocked] writes for [plan], with the foreign source ID when remapped. */
     private fun appliedKeysOf(plan: MergePlan, userId: Long): Map<RecordKey, String?> {
         val applied = mutableMapOf<RecordKey, String?>()
-        for (item in plan.additions + plan.updates + plan.deletions + plan.tombstoneStores) {
-            applied[RecordKey(userId, item.envelope.gitHubRepositoryId, item.envelope.recordType, item.canonicalId)] =
-                item.envelope.recordId.takeIf { it != item.canonicalId }
+        fun add(envelope: SyncEnvelope, canonicalId: String) {
+            applied[RecordKey(userId, envelope.gitHubRepositoryId, envelope.recordType, canonicalId)] =
+                envelope.recordId.takeIf { it != canonicalId }
         }
+        plan.additions.forEach { add(it.envelope, it.canonicalId) }
+        plan.updates.forEach { add(it.envelope, it.canonicalId) }
+        plan.deletions.forEach { add(it.envelope, it.canonicalId) }
+        plan.tombstoneStores.forEach { add(it.envelope, it.canonicalId) }
         return applied
     }
 
