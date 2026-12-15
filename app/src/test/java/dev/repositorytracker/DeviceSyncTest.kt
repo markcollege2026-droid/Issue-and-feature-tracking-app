@@ -1035,7 +1035,7 @@ class DeviceSyncTest {
         // schema-2 payload kept in sync_conflicts and the old head still a head.
         b.sync.resolveConflict("event-protected-conflict", keepLocal = false)
         assertEquals("Remote", b.categoryById(category.id)!!.name)
-        val child = b.db.syncEventDao().alignment(USER, REPO, SYNC_CATEGORY, category.id)!!.eventId
+        val child = b.db.syncEventDao().alignment(USER, REPO, SYNC_CATEGORY, category.id)!!.eventId!!
         assertNotEquals(oldHead.eventId, child)
         val headsAfterAccept = b.db.syncEventDao().heads(USER, REPO, SYNC_CATEGORY, claim.logicalId)
             .map { it.eventId }.sorted()
@@ -1303,7 +1303,7 @@ class DeviceSyncTest {
         SyncEventRecorder(b.db).legacy(setOf(USER), "import:foreign-package", mapOf(key to "foreign-category-id")) {
             b.store.rename(local, "Imported")
         }
-        val boundaryId = b.db.syncEventDao().alignment(USER, REPO, SYNC_CATEGORY, local.id)!!.eventId
+        val boundaryId = b.db.syncEventDao().alignment(USER, REPO, SYNC_CATEGORY, local.id)!!.eventId!!
         assertNotEquals(oldHead.eventId, boundaryId)
         val boundary = b.db.syncEventDao()
             .checkpoint(USER, REPO, SYNC_CATEGORY, local.id, "import:foreign-package|from:foreign-category-id", b.sync.deviceId())
