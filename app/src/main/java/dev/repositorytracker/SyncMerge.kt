@@ -72,7 +72,15 @@ data class MergePlan(
     val skipped: List<SkippedRecord> = emptyList(),
     val problems: List<DependencyProblem> = emptyList(),
     val warnings: List<String> = emptyList(),
-    val duplicatePackage: Boolean = false
+    val duplicatePackage: Boolean = false,
+    /**
+     * Service-filled tokens for every record this plan may change, keyed "repo:type:id".
+     * The value is the sealed non-baseline event ID of that record, or null when the record
+     * has no seal or only an untouched live/deleted baseline. Preview fills these; import
+     * re-fills them inside the import transaction, so any seal movement between preview and
+     * confirmation makes the plans unequal and raises [SyncPreviewChangedException].
+     */
+    val previewToken: Map<String, String?> = emptyMap()
 ) {
     /** Deletion records applied by this plan, including tombstones for already-absent records. */
     val deletionCount get() = deletions.size + tombstoneStores.size

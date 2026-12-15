@@ -218,6 +218,10 @@ interface SyncEventDao {
     suspend fun sourcesForLogical(user: Long, repo: Long, type: String, logical: String): List<SyncSourceIdentityRow>
     @Query("SELECT * FROM sync_event_heads WHERE userId = :user AND repoId = :repo AND recordType = :type AND logicalId = :logical")
     suspend fun heads(user: Long, repo: Long, type: String, logical: String): List<SyncEventHeadRow>
+
+    /** Baseline-kind checkpoint for an event ID, or null for gap/import/conflict boundaries. */
+    @Query("SELECT * FROM sync_legacy_checkpoints WHERE eventId = :eventId AND checkpointKind IN ('live', 'deleted')")
+    suspend fun baselineCheckpoint(eventId: String): SyncLegacyCheckpointRow?
     @Query("SELECT * FROM sync_source_identities WHERE userId = :user AND repoId = :repo AND recordType = :type AND sourceRecordId = :source")
     suspend fun sources(user: Long, repo: Long, type: String, source: String): List<SyncSourceIdentityRow>
     @Query("SELECT * FROM sync_legacy_checkpoints WHERE userId = :user AND repoId = :repo AND recordType = :type AND sourceRecordId = :source AND checkpointKind = :kind AND installationId = :installation")
