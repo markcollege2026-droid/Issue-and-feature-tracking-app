@@ -993,9 +993,11 @@ class DeviceSyncTest {
         val after = b.dao.feature(feature.id)
         val featureKey = "$REPO:$SYNC_FEATURE:${feature.id}"
         val categoryKey = "$REPO:$SYNC_CATEGORY:${category.id}"
-        // Before the local change the record has no seal, so its token is null (and the
-        // baseline that local() later takes must keep the category's token null too).
-        assertNull(preview.previewToken[featureKey])
+        // The workspace was already imported, so the feature's seal is that import's
+        // boundary — a non-baseline event — and the preview token mirrors it exactly.
+        val sealAtPreview = b.db.syncEventDao().alignment(USER, REPO, SYNC_FEATURE, feature.id)!!.eventId
+        assertNotNull("seal exists at preview", sealAtPreview)
+        assertEquals(sealAtPreview, preview.previewToken[featureKey])
         try {
             b.sync.importPackage(pkg, USER, preview)
             throw AssertionError("A stale preview must not authorize an import")
@@ -1040,7 +1042,9 @@ class DeviceSyncTest {
         val headsAfterAccept = b.db.syncEventDao().heads(USER, REPO, SYNC_CATEGORY, claim.logicalId)
             .map { it.eventId }.sorted()
         assertEquals((heads.map { it.eventId } + child).sorted(), headsAfterAccept)
-        assertEquals(listOf(oldHead.eventId), b.db.syncEventDao().parents(child).map { it.parentEventId })
+        // PE6: a conflict-accepted boundary claims no parents; the old head survives as a
+        // co-head instead of becoming a parent edge.
+        assertTrue("boundary is parentless", b.db.syncEventDao().parents(child).isEmpty())
         assertEquals(oldParents, b.db.syncEventDao().parents(oldHead.eventId).map { it.parentEventId }.sorted())
         assertEquals(child, b.db.syncEventDao().alignment(USER, REPO, SYNC_CATEGORY, category.id)!!.eventId)
         assertEquals(SyncConflict.ACCEPTED_REMOTE, b.db.syncDao().conflict("event-protected-conflict")!!.resolution)
@@ -1134,7 +1138,9 @@ class DeviceSyncTest {
         val preview = b.sync.preview(pkg, USER)
         assertEquals(1, preview.updates.size)
         val key = "$REPO:$SYNC_FEATURE:${feature.id}"
-        assertNull(preview.previewToken[key])
+        val sealAtPreview = b.db.syncEventDao().alignment(USER, REPO, SYNC_FEATURE, feature.id)!!.eventId
+        assertNotNull("seal exists at preview", sealAtPreview)
+        assertEquals(sealAtPreview, preview.previewToken[key])
         // X -> Y -> X leaves the content byte-identical to the previewed state, so only the
         // seal token can tell that this record gained history in between.
         val original = b.dao.feature(feature.id)!!.notes
@@ -1190,75 +1196,84 @@ class DeviceSyncTest {
         assertEquals(1, result.deletions)
         val boundary = b.db.syncEventDao()
             .checkpoint(USER, REPO, SYNC_CATEGORY, gone.id, "import:${pkg.packageId}", b.sync.deviceId())
-        assertNotNull(boundary)
+        assertNotNull("import boundary checkpoint", boundary)
         val event = b.db.syncEventDao().event(boundary!!.eventId)!!
         assertEquals("checkpoint", event.operation)
-        assertTrue(event.ancestryUnknown)
+        assertTrue("boundary ancestry unknown", event.ancestryUnknown)
         val loaded = StoredWireEventCodec.load(event, b.db.syncEventDao().parents(event.eventId))
-        assertTrue(loaded.deleted)
-        assertTrue(boundary.eventId in b.db.syncEventDao()
-            .heads(USER, REPO, SYNC_CATEGORY, gone.id).map { it.eventId })
+        assertTrue("boundary is deleted", loaded.deleted)
+        // Heads are keyed by the record's logical identity, not its source ID.
+        val logical = b.db.syncEventDao().alignment(USER, REPO, SYNC_CATEGORY, gone.id)!!.logicalId!!
+        assertTrue("boundary is a head", boundary.eventId in b.db.syncEventDao()
+            .heads(USER, REPO, SYNC_CATEGORY, logical).map { it.eventId })
         // PE6: a legacy boundary claims no parents.
-        assertTrue(b.db.syncEventDao().parents(boundary.eventId).isEmpty())
-        assertNotNull(b.db.syncDao().importById(pkg.packageId))
+        assertTrue("boundary is parentless", b.db.syncEventDao().parents(boundary.eventId).isEmpty())
+        assertNotNull("import recorded", b.db.syncDao().importById(pkg.packageId))
     }
 
-    @Test fun importedFeatureDeletionUnlinksDependentsAsChildrenOfTheirOwnSeals() = runBlocking {
+    @Test fun importedFeatureDeletionUnlinksDependentsInOneImport() = runBlocking {
         val category = a.addCategory()
         val doomed = a.addFeature(category, "Doomed")
         val linker = a.addBug("Linker", linkedItemId = doomed.id)
         a.exportTo(b)
-        // B's bug carries recorded history before the deletion arrives.
-        SyncEventRecorder(b.db).local(setOf(USER)) {
-            b.store.saveBug(b.dao.bug(linker.id)!!.copy(notes = "b edit"))
-        }
-        val bugClaim = b.db.syncEventDao().sources(USER, REPO, SYNC_BUG, linker.id).single()
-        val bugHead = b.db.syncEventDao().heads(USER, REPO, SYNC_BUG, bugClaim.logicalId).single()
+        // A deletes the feature; TrackerStore unlinks A's bug in the same operation, so the
+        // package carries the tombstone plus the bug's unlink update. B's bug is untouched,
+        // so the planner sees the update as a descendant of B's copy and applies everything.
         a.store.delete(listOf(a.dao.feature(doomed.id)!!))
         val pkg = a.sync.exportPackage(USER)
         val plan = b.sync.preview(pkg, USER)
-        assertTrue(plan.deletions.any { it.canonicalId == doomed.id })
+        assertTrue("deletion planned", plan.deletions.any { it.canonicalId == doomed.id })
+        assertTrue("no dependency problems: ${plan.problems}", plan.problems.isEmpty())
         val result = b.sync.importPackage(pkg, USER, plan)
         assertEquals(1, result.deletions)
-        assertNull(b.dao.feature(doomed.id))
-        // The feature's deletion is a legacy boundary on the local ID.
+        assertNull("feature deleted", b.dao.feature(doomed.id))
+        // The feature's deletion is a parentless legacy boundary on the local ID.
         val deletionBoundary = b.db.syncEventDao()
             .checkpoint(USER, REPO, SYNC_FEATURE, doomed.id, "import:${pkg.packageId}", b.sync.deviceId())
-        assertNotNull(deletionBoundary)
-        // The unlink write changes the bug row: an ordinary child of the bug's own seal,
-        // not part of the import's applied set.
-        val bugAfter = b.db.syncEventDao().heads(USER, REPO, SYNC_BUG, bugClaim.logicalId).single()
-        assertNotEquals(bugHead.eventId, bugAfter.eventId)
-        assertTrue(bugHead.eventId in b.db.syncEventDao().parents(bugAfter.eventId).map { it.parentEventId })
-        assertEquals(bugAfter.eventId, b.db.syncEventDao().alignment(USER, REPO, SYNC_BUG, linker.id)!!.eventId)
-        assertNull(b.dao.bug(linker.id)!!.linkedItemId)
+        assertNotNull("feature boundary", deletionBoundary)
+        assertTrue("feature boundary parentless",
+            b.db.syncEventDao().parents(deletionBoundary!!.eventId).isEmpty())
+        // The unlink write changed the bug row: its own applied boundary keeps the earlier
+        // head (the baseline taken in this import) and claims no parents either.
+        val bugClaim = b.db.syncEventDao().sources(USER, REPO, SYNC_BUG, linker.id).single()
+        val bugHeads = b.db.syncEventDao().heads(USER, REPO, SYNC_BUG, bugClaim.logicalId)
+        val bugSeal = b.db.syncEventDao().alignment(USER, REPO, SYNC_BUG, linker.id)!!.eventId
+        assertNotNull("bug sealed", bugSeal)
+        assertTrue("bug boundary is a head", bugSeal in bugHeads.map { it.eventId })
+        assertEquals("old head kept", 2, bugHeads.size)
+        assertTrue("bug boundary parentless",
+            b.db.syncEventDao().parents(bugSeal!!).isEmpty())
+        assertNull("bug unlinked", b.dao.bug(linker.id)!!.linkedItemId)
+        assertNotNull("import recorded", b.db.syncDao().importById(pkg.packageId))
     }
 
     @Test fun failureWhileSavingATombstoneLeavesNothingOrTheWholeImport() = runBlocking {
-        val (feature, category) = a.syncedFeature()
+        val (feature, _) = a.syncedFeature()
         a.exportTo(b)
-        SyncEventRecorder(b.db).local(setOf(USER)) {
-            b.store.save(b.dao.feature(feature.id)!!.copy(notes = "recorded"), category.name)
-        }
-        val claim = b.db.syncEventDao().sources(USER, REPO, SYNC_FEATURE, feature.id).single()
-        val headsBefore = b.db.syncEventDao().heads(USER, REPO, SYNC_FEATURE, claim.logicalId)
+        // B never edited the feature, so the incoming tombstone is a plain deletion (not a
+        // delete-edit conflict) and the import really reaches the tombstone insert.
         a.store.delete(listOf(a.dao.feature(feature.id)!!))
         val pkg = a.sync.exportPackage(USER)
         val db = b.db.openHelper.writableDatabase
         db.execSQL("CREATE TRIGGER fail_tombstone BEFORE INSERT ON sync_tombstones BEGIN SELECT RAISE(ABORT, 'injected'); END")
         try {
-            assertThrows(Exception::class.java) { runBlocking { b.sync.importPackage(pkg, USER) } }
+            assertThrows("tombstone insert must abort the import", Exception::class.java) {
+                runBlocking { b.sync.importPackage(pkg, USER) }
+            }
         } finally {
             db.execSQL("DROP TRIGGER IF EXISTS fail_tombstone")
         }
-        // Nothing: the feature still exists, no tombstone, no boundary, no import record,
-        // and the recorded history is exactly what it was before the attempt.
-        assertEquals(feature.id, b.dao.feature(feature.id)!!.id)
-        assertNull(b.db.syncDao().tombstone(SYNC_FEATURE, feature.id))
-        assertNull(b.db.syncDao().importById(pkg.packageId))
-        assertNull(b.db.syncEventDao()
+        // Nothing: the feature still exists, no tombstone, no import record, and even the
+        // baseline the coordinator took before applying was rolled back with the transaction.
+        assertNotNull("feature still exists", b.dao.feature(feature.id))
+        assertNull("no tombstone", b.db.syncDao().tombstone(SYNC_FEATURE, feature.id))
+        assertNull("no import record", b.db.syncDao().importById(pkg.packageId))
+        assertNull("baseline rolled back", b.db.syncEventDao()
+            .alignment(USER, REPO, SYNC_FEATURE, feature.id))
+        assertNull("no boundary", b.db.syncEventDao()
             .checkpoint(USER, REPO, SYNC_FEATURE, feature.id, "import:${pkg.packageId}", b.sync.deviceId()))
-        assertEquals(headsBefore, b.db.syncEventDao().heads(USER, REPO, SYNC_FEATURE, claim.logicalId))
+        assertTrue("no source claim", b.db.syncEventDao()
+            .sources(USER, REPO, SYNC_FEATURE, feature.id).isEmpty())
     }
 
     @Test fun failureDuringARemappedImportLeavesNothingOrTheWholeImport() = runBlocking {
@@ -1312,7 +1327,8 @@ class DeviceSyncTest {
         val headsAfter = b.db.syncEventDao().heads(USER, REPO, SYNC_CATEGORY, claim.logicalId)
             .map { it.eventId }.sorted()
         assertEquals((headsBefore.map { it.eventId } + boundaryId).sorted(), headsAfter)
-        assertEquals(listOf(oldHead.eventId), b.db.syncEventDao().parents(boundaryId).map { it.parentEventId })
+        // PE6: an imported boundary claims no parents; the old head survives as a co-head.
+        assertTrue("boundary is parentless", b.db.syncEventDao().parents(boundaryId).isEmpty())
         // RM2: still exactly one source claim for the local record.
         assertEquals(1, b.db.syncEventDao().sources(USER, REPO, SYNC_CATEGORY, local.id).size)
         assertEquals("Imported", b.categoryById(local.id)!!.name)
