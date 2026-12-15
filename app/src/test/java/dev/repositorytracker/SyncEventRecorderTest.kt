@@ -170,8 +170,9 @@ class SyncEventRecorderTest {
     }
 
     @Test fun ck2LegacyTombstoneGetsDeletedBaselineWithSnapshot() = runBlocking {
+        // The payload's id must equal the tombstone's record ID or wire validation rejects it.
         val json = canonicalPayloadJson(SYNC_FEATURE,
-            Feature(userId = USER, repoId = REPO, categoryId = "ck2-cat", title = "Gone", notes = "snapshot"))
+            Feature(id = "ck2-feature", userId = USER, repoId = REPO, categoryId = "ck2-cat", title = "Gone", notes = "snapshot"))
         db.syncDao().saveTombstone(SyncTombstone(SYNC_FEATURE, "ck2-feature", USER, REPO, 1, 0, null, 1, "legacy", json))
         recorder.local(setOf(USER)) { }
         val head = headEvent(SYNC_FEATURE, "ck2-feature")
@@ -198,14 +199,17 @@ class SyncEventRecorderTest {
     }
 
     @Test fun ck4EqualPayloadsAcrossInstallationsShareNoIdentity() = runBlocking {
-        seedCategory("ck4-cat", "Same content")
+        // Fixed timestamps so both installations' canonical payloads are byte-identical.
+        val same = Category(id = "ck4-cat", userId = USER, repoId = REPO, name = "Same content",
+            nameKey = "Add:ck4-cat", sortOrder = 7, createdAt = 7)
+        db.dao().saveCategory(same)
         recorder.local(setOf(USER)) { }
         val here = headEvent(SYNC_CATEGORY, "ck4-cat")
         val otherDb = Room.databaseBuilder(context, TrackerDatabase::class.java, "sync-event-recorder-second.db")
             .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
             .build()
         try {
-            otherDb.dao().saveCategory(Category(id = "ck4-cat", userId = USER, repoId = REPO, name = "Same content", nameKey = "Add:ck4-cat"))
+            otherDb.dao().saveCategory(same.copy(sortOrder = 7, createdAt = 7))
             runBlocking { SyncEventRecorder(otherDb).local(setOf(USER)) { } }
             val otherDao = otherDb.syncEventDao()
             val otherHead = otherDao.heads(USER, REPO, SYNC_CATEGORY,
