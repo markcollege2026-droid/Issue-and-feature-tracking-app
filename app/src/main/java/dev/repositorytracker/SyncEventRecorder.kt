@@ -2,6 +2,7 @@ package dev.repositorytracker
 
 import androidx.room.withTransaction
 import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
@@ -69,7 +70,7 @@ internal class SyncEventRecorder(private val db: TrackerDatabase) {
         origin: RecorderOrigin,
         block: suspend () -> T,
     ): T {
-        if (coroutineContext[ActiveRecordingElement.Key] != null) return block()
+        if (currentCoroutineContext()[ActiveRecordingElement.Key] != null) return block()
         val device = SyncRecorder(db).deviceId()
         return withContext(ActiveRecordingElement()) {
             if (db.inTransaction()) runSteps(users, origin, device, block)
@@ -230,7 +231,7 @@ internal class SyncEventRecorder(private val db: TrackerDatabase) {
         if (projection == null && !hasHistory) {
             // T1: first boundary for this installation; unknown ancestry, no parents.
             val logical = uuid()
-            events.insertLogicalIdentity(SyncLogicalIdentityRow(logical, key.user, key.repo, key.type, now()))
+            events.insertLogicalIdentity(SyncLogicalIdentityRow(key.user, key.repo, key.type, logical, now()))
             events.insertSourceIdentity(SyncSourceIdentityRow(key.user, key.repo, key.type, key.id, logical))
             events.insertProjection(SyncProjectionRow(key.user, key.repo, key.type, logical, key.id))
             writeBoundary(key, logical, state, index = if (state.deleted) "deleted" else "live",
@@ -311,7 +312,7 @@ internal class SyncEventRecorder(private val db: TrackerDatabase) {
             // T1-style first boundary: imported content is a legacy boundary (never `create`);
             // a local new key is a create, or a deleted boundary when it ends already deleted.
             val logical = uuid()
-            events.insertLogicalIdentity(SyncLogicalIdentityRow(logical, key.user, key.repo, key.type, now()))
+            events.insertLogicalIdentity(SyncLogicalIdentityRow(key.user, key.repo, key.type, logical, now()))
             events.insertSourceIdentity(SyncSourceIdentityRow(key.user, key.repo, key.type, key.id, logical))
             events.insertProjection(SyncProjectionRow(key.user, key.repo, key.type, logical, key.id))
             val index = when {
@@ -543,18 +544,23 @@ internal class SyncEventRecorder(private val db: TrackerDatabase) {
             "Repair is required before it can change again; no other records were modified.")
 
     private suspend fun currentState(key: RecordKey): State? {
-        val live = when (key.type) {
-            SYNC_CATEGORY -> db.syncDao().categoryById(key.id)
-            SYNC_FEATURE -> db.dao().feature(key.id)
-            SYNC_BUG -> db.dao().bug(key.id)
-            else -> null
-        }?.takeIf { it.userId == key.user && it.repoId == key.repo }
-        if (live != null) {
-            return State(when (key.type) {
-                SYNC_CATEGORY -> canonicalPayloadJson(SYNC_CATEGORY, live as Category)
-                SYNC_FEATURE -> canonicalPayloadJson(SYNC_FEATURE, live as Feature)
-                else -> canonicalPayloadJson(SYNC_BUG, live as Bug)
-            }, false)
+        // Category, Feature and Bug share no supertype, so each branch keeps its own type.
+        when (key.type) {
+            SYNC_CATEGORY -> {
+                val row = db.syncDao().categoryById(key.id)
+                    ?.takeIf { it.userId == key.user && it.repoId == key.repo }
+                if (row != null) return State(canonicalPayloadJson(SYNC_CATEGORY, row), false)
+            }
+            SYNC_FEATURE -> {
+                val row = db.dao().feature(key.id)
+                    ?.takeIf { it.userId == key.user && it.repoId == key.repo }
+                if (row != null) return State(canonicalPayloadJson(SYNC_FEATURE, row), false)
+            }
+            SYNC_BUG -> {
+                val row = db.dao().bug(key.id)
+                    ?.takeIf { it.userId == key.user && it.repoId == key.repo }
+                if (row != null) return State(canonicalPayloadJson(SYNC_BUG, row), false)
+            }
         }
         val tomb = db.syncDao().tombstone(key.type, key.id)
             ?.takeIf { it.userId == key.user && it.repoId == key.repo }
