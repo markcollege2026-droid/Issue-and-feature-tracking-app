@@ -121,7 +121,7 @@ class SyncEventRecorderTest {
             " AND recordType = '$type' AND sourceRecordId = '$id'")
         .use { it.moveToFirst(); it.getInt(0) }
 
-    private fun seedCategory(id: String, name: String, nameKey: String = "Add:$id") {
+    private suspend fun seedCategory(id: String, name: String, nameKey: String = "Add:$id") {
         db.dao().saveCategory(Category(id = id, userId = USER, repoId = REPO, name = name, nameKey = nameKey))
     }
 
@@ -291,7 +291,7 @@ class SyncEventRecorderTest {
         val dao = db.syncEventDao()
         var prototypeHead = ""
         db.withTransaction {
-            dao.insertLogicalIdentity(SyncLogicalIdentityRow(logical, USER, REPO, SYNC_CATEGORY, now()))
+            dao.insertLogicalIdentity(SyncLogicalIdentityRow(USER, REPO, SYNC_CATEGORY, logical, now()))
             dao.insertSourceIdentity(SyncSourceIdentityRow(USER, REPO, SYNC_CATEGORY, "ck8-cat", logical))
             dao.insertProjection(SyncProjectionRow(USER, REPO, SYNC_CATEGORY, logical, "ck8-cat"))
             val firstPayload = payloadJsonOf(SYNC_CATEGORY,
