@@ -1,8 +1,10 @@
 package dev.repositorytracker
 
 import androidx.room.withTransaction
-import kotlinx.coroutines.CoroutineContext
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.json.Json
 
 /** A canonical record key: account, repository, record type and local record ID. */
 internal data class RecordKey(val user: Long, val repo: Long, val type: String, val id: String)
@@ -565,7 +567,7 @@ internal class SyncEventRecorder(private val db: TrackerDatabase) {
     }
 
     private fun expectedHeads(seal: SyncRecordAlignmentRow): Set<String> = try {
-        kotlinx.serialization.json.Json.decodeFromString<List<String>>(seal.expectedHeads).toSet()
+        Json.decodeFromString<List<String>>(seal.expectedHeads).toSet()
     } catch (e: Exception) {
         throw UserError("This record's seal is corrupt and cannot be trusted (I6 repair required).")
     }

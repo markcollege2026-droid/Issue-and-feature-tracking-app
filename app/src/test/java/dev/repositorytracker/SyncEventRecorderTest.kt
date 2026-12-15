@@ -322,8 +322,8 @@ class SyncEventRecorderTest {
         val heads = headIds(SYNC_CATEGORY, "ck8-cat")
         assertTrue(prototypeHead in heads)
         assertEquals(2, heads.size)
-        val shown = StoredWireEventCodec.load(dao.event(alignment(SYNC_CATEGORY, "ck8-cat")!!.eventId)!!,
-            dao.parents(alignment(SYNC_CATEGORY, "ck8-cat")!!.eventId))
+        val shownId = alignment(SYNC_CATEGORY, "ck8-cat")!!.eventId!!
+        val shown = StoredWireEventCodec.load(dao.event(shownId)!!, dao.parents(shownId))
         assertEquals("edit", shown.operation)
         assertEquals(listOf(gapId), shown.parents)
         assertTrue(db.syncEventDao().allJournalEntries().isEmpty())
@@ -428,7 +428,7 @@ class SyncEventRecorderTest {
         assertTrue(baseline in heads)
         assertFalse(gap in heads)
         assertEquals(2, heads.size)
-        val shownId = alignment(SYNC_CATEGORY, "pe2-cat")!!.eventId
+        val shownId = alignment(SYNC_CATEGORY, "pe2-cat")!!.eventId!!
         val shown = StoredWireEventCodec.load(db.syncEventDao().event(shownId)!!, db.syncEventDao().parents(shownId))
         assertEquals("edit", shown.operation)
         assertEquals(listOf(gap), shown.parents)
