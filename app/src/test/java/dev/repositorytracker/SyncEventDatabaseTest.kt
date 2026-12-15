@@ -27,12 +27,12 @@ class SyncEventDatabaseTest {
     private fun open(name: String, migration: Migration = MIGRATION_5_6): TrackerDatabase {
         if (name !in names) names += name
         return Room.databaseBuilder(context, TrackerDatabase::class.java, name)
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, migration, MIGRATION_6_7).build()
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, migration, MIGRATION_6_7, MIGRATION_7_8).build()
     }
     @After fun cleanup() { names.forEach { context.deleteDatabase(it) } }
 
     private val newTables = listOf("sync_events", "sync_event_parents", "sync_logical_identities", "sync_source_identities", "sync_event_heads",
-        "sync_identity_decisions", "sync_identity_members", "sync_projections", "sync_identity_proposals", "sync_legacy_checkpoints", "sync_import_receipts")
+        "sync_identity_decisions", "sync_identity_members", "sync_projections", "sync_identity_proposals", "sync_legacy_checkpoints", "sync_import_receipts", "sync_write_journal", "sync_record_alignment")
     private val oldTables = listOf("users", "repos", "categories", "features", "remote_issues", "heavy_bugs", "links",
         "sync_meta", "sync_tombstones", "sync_conflicts", "sync_imports", "sync_device", "sync_state")
 
@@ -48,7 +48,7 @@ class SyncEventDatabaseTest {
         } finally { sql.endTransaction() }
     }
 
-    private fun snapshot(db: TrackerDatabase): Map<String, List<String>> = oldTables.associateWith { table ->
+    private fun snapshot(db: TrackerDatabase, tables: List<String> = oldTables): Map<String, List<String>> = tables.associateWith { table ->
         db.openHelper.readableDatabase.query("SELECT * FROM `$table`").use { cursor ->
             val rows = mutableListOf<String>()
             while (cursor.moveToNext()) rows += (0 until cursor.columnCount).joinToString("|") { i ->
@@ -87,7 +87,7 @@ class SyncEventDatabaseTest {
         downgradeFixture(db); db.close()
         db = open(name)
         assertEquals(before, snapshot(db)) // Opening triggers the registered migration and Room schema validation.
-        assertEquals(7, db.openHelper.readableDatabase.version)
+        assertEquals(8, db.openHelper.readableDatabase.version)
         assertEquals("deleted snapshot", db.syncDao().tombstone("category", "deleted")!!.payloadJson)
         assertEquals(2, db.syncDao().conflictList(10).size)
         assertEquals("old summary without digest", db.syncDao().importById("old-package")!!.summary)
@@ -125,7 +125,7 @@ class SyncEventDatabaseTest {
         }
         helper.close()
         db = open(name)
-        assertEquals(7, db.openHelper.writableDatabase.version)
+        assertEquals(8, db.openHelper.writableDatabase.version)
         assertTrue(snapshot(db).values.all { it.isEmpty() })
         db.close()
     }
@@ -136,6 +136,8 @@ class SyncEventDatabaseTest {
         val sql = db.openHelper.writableDatabase
         sql.beginTransaction()
         try {
+            sql.execSQL("DROP TABLE sync_write_journal")
+            sql.execSQL("DROP TABLE sync_record_alignment")
             sql.execSQL("DROP TABLE sync_import_receipts")
             sql.execSQL("CREATE TABLE sync_import_receipts (packageId TEXT NOT NULL, userId INTEGER NOT NULL, packageDigest TEXT, status TEXT NOT NULL, details TEXT NOT NULL, updatedAt INTEGER NOT NULL, PRIMARY KEY(packageId))")
             sql.execSQL("CREATE INDEX index_sync_import_receipts_userId_status ON sync_import_receipts (userId, status)")
@@ -159,7 +161,7 @@ class SyncEventDatabaseTest {
         val fail = object : Migration(6, 7) {
             override fun migrate(db: SupportSQLiteDatabase) { MIGRATION_6_7.migrate(db); error("injected") }
         }
-        db = Room.databaseBuilder(context, TrackerDatabase::class.java, name).addMigrations(fail).build()
+        db = Room.databaseBuilder(context, TrackerDatabase::class.java, name).addMigrations(fail, MIGRATION_7_8).build()
         assertTrue(runCatching { db.openHelper.writableDatabase }.isFailure)
         db.close()
         val helper = FrameworkSQLiteOpenHelperFactory().create(
@@ -188,11 +190,88 @@ class SyncEventDatabaseTest {
         val name = "empty-v6-receipts.db"
         var db = open(name); makeVersionSix(db); db.close()
         db = open(name)
-        assertEquals(7, db.openHelper.writableDatabase.version)
+        assertEquals(8, db.openHelper.writableDatabase.version)
         db.openHelper.readableDatabase.query("SELECT count(*) FROM sync_import_receipts").use { c ->
             assertTrue(c.moveToFirst()); assertEquals(0, c.getInt(0))
         }
         db.close()
+    }
+
+    @Test fun populatedVersionSevenMigratesWithoutChangingRowsAndPersistsNewStorage() = runBlocking {
+        val name = "event-v7-populated.db"
+        var db = open(name)
+        db.dao().saveUser(User(10, "one", null, 1))
+        db.dao().saveCategory(Category(id = "cat", userId = 10, repoId = 42, name = "Timers", nameKey = "Add:timers"))
+        db.dao().saveFeatures(listOf(Feature(id = "feature", userId = 10, repoId = 42, categoryId = "cat", title = "kept")))
+        db.syncDao().saveTombstone(SyncTombstone("feature", "deleted", 10, 42, 1, 0, null, 1, "device", "snapshot"))
+        val events = db.syncEventDao()
+        events.insertEvent(SyncEventRow("event", 10, 42, "feature", "feature", "checkpoint", "payload", "digest", "device", 1, true, true))
+        events.insertEventParent(SyncEventParentRow("event", "missing-parent", 10, 42, "feature"))
+        events.insertLogicalIdentity(SyncLogicalIdentityRow(10, 42, "feature", "logical", 1))
+        events.insertSourceIdentity(SyncSourceIdentityRow(10, 42, "feature", "feature", "logical"))
+        events.insertEventHead(SyncEventHeadRow(10, 42, "feature", "logical", "event"))
+        events.insertProjection(SyncProjectionRow(10, 42, "feature", "logical", "feature"))
+        events.insertLegacyCheckpoint(SyncLegacyCheckpointRow(10, 42, "feature", "feature", "live", "device", "event"))
+        events.insertImportReceipt(SyncImportReceiptRow("receipt", 10, null, "legacy", "keep", 1))
+        val previousTables = oldTables + newTables.filterNot { it == "sync_write_journal" || it == "sync_record_alignment" }
+        val before = snapshot(db, previousTables)
+        val sql = db.openHelper.writableDatabase
+        sql.beginTransaction()
+        try {
+            sql.execSQL("DROP TABLE sync_write_journal")
+            sql.execSQL("DROP TABLE sync_record_alignment")
+            sql.execSQL("UPDATE room_master_table SET identity_hash='98069c1087f4a2569769a24972098300' WHERE id=42")
+            sql.version = 7
+            sql.setTransactionSuccessful()
+        } finally { sql.endTransaction() }
+        db.close(); db = open(name)
+        assertEquals(8, db.openHelper.writableDatabase.version)
+        assertEquals(before, snapshot(db, previousTables))
+        assertNull(db.syncEventDao().journalEntry(10, 42, "feature", "feature"))
+        assertNull(db.syncEventDao().alignment(10, 42, "feature", "feature"))
+        val journal = SyncWriteJournalRow(10, 42, "feature", "feature")
+        val alignment = SyncRecordAlignmentRow(10, 42, "feature", "feature", null, null, encodeExpectedHeads(listOf("z", "a")), null)
+        assertEquals("[\"a\",\"z\"]", alignment.expectedHeads)
+        db.syncEventDao().insertJournalEntry(journal)
+        db.syncEventDao().insertAlignment(alignment)
+        assertTrue(runCatching { db.syncEventDao().insertJournalEntry(journal) }.isFailure)
+        assertTrue(runCatching { db.syncEventDao().insertAlignment(alignment) }.isFailure)
+        db.syncEventDao().insertJournalEntry(journal.copy(userId = 20))
+        db.close(); db = open(name)
+        assertEquals(journal, db.syncEventDao().journalEntry(10, 42, "feature", "feature"))
+        assertEquals(alignment, db.syncEventDao().alignment(10, 42, "feature", "feature"))
+        assertNull(db.syncEventDao().alignment(20, 42, "feature", "feature"))
+        assertEquals(before, snapshot(db, previousTables))
+        db.close()
+    }
+
+    @Test fun versionSevenMigrationFailureRollsBackBothTables() {
+        val name = "event-v7-rollback.db"
+        var db = open(name)
+        val sql = db.openHelper.writableDatabase
+        sql.execSQL("DROP TABLE sync_write_journal")
+        sql.execSQL("DROP TABLE sync_record_alignment")
+        sql.version = 7
+        db.close()
+        val fail = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) { MIGRATION_7_8.migrate(db); error("injected") }
+        }
+        db = Room.databaseBuilder(context, TrackerDatabase::class.java, name).addMigrations(fail).build()
+        assertTrue(runCatching { db.openHelper.writableDatabase }.isFailure)
+        db.close()
+        val helper = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(context).name(name)
+                .callback(object : SupportSQLiteOpenHelper.Callback(7) {
+                    override fun onCreate(db: SupportSQLiteDatabase) = Unit
+                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                }).build()
+        )
+        assertEquals(7, helper.writableDatabase.version)
+        helper.writableDatabase.query("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('sync_write_journal','sync_record_alignment')").use { c ->
+            assertTrue(c.moveToFirst()); assertEquals(0, c.getInt(0))
+        }
+        helper.close()
+        db = open(name); assertEquals(8, db.openHelper.writableDatabase.version); db.close()
     }
 
     @Test fun accountScopedReceiptIdentityIsAtomicAndDoesNotOverwrite() = runBlocking {

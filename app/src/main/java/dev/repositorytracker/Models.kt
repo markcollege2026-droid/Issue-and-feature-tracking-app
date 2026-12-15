@@ -143,7 +143,8 @@ interface TrackerDao {
     SyncRecordMeta::class, SyncTombstone::class, SyncConflict::class, SyncImport::class, SyncDeviceRow::class, SyncStateRow::class,
     SyncEventRow::class, SyncEventParentRow::class, SyncLogicalIdentityRow::class, SyncSourceIdentityRow::class, SyncEventHeadRow::class,
     SyncIdentityDecisionRow::class, SyncIdentityMemberRow::class, SyncProjectionRow::class,
-    SyncIdentityProposalRow::class, SyncLegacyCheckpointRow::class, SyncImportReceiptRow::class], version = 7)
+    SyncIdentityProposalRow::class, SyncLegacyCheckpointRow::class, SyncImportReceiptRow::class,
+    SyncWriteJournalRow::class, SyncRecordAlignmentRow::class], version = 8)
 abstract class TrackerDatabase : RoomDatabase() {
     abstract fun dao(): TrackerDao
     abstract fun syncDao(): SyncDao

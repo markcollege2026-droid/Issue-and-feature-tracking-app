@@ -217,7 +217,7 @@ jobs:
             apk="app/build/outputs/apk/$variant/app-$variant.apk"
             test -s "$apk"
             test "$(apkanalyzer manifest application-id "$apk")" = dev.repositorytracker
-            test "$(apkanalyzer manifest version-code "$apk")" = 5
+            test "$(apkanalyzer manifest version-code "$apk")" = 6
             test "$(apkanalyzer manifest version-name "$apk")" = 1.4.0
             test "$(apkanalyzer manifest min-sdk "$apk")" = 26
             test "$(apkanalyzer manifest target-sdk "$apk")" = 35
@@ -289,7 +289,7 @@ jobs:
         if: ${{ !cancelled() && steps.assemble_apks.outcome == 'success' && steps.verify_apks.outcome == 'success' && steps.verify_manifests.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: github-tracker-test-apks-1.4.0-5-${{ matrix.build }}
+          name: github-tracker-test-apks-1.4.0-6-${{ matrix.build }}
           path: |
             app/build/outputs/apk/release/app-release.apk
             app/build/outputs/apk/debug/app-debug.apk
@@ -297,14 +297,14 @@ jobs:
       - name: Verify checked-in Room schema is current
         if: ${{ !cancelled() && matrix.build == 'primary' && steps.assemble_apks.outcome == 'success' }}
         run: |
-          git ls-files --error-unmatch app/schemas/dev.repositorytracker.TrackerDatabase/6.json app/schemas/dev.repositorytracker.TrackerDatabase/7.json
-          git diff --exit-code -- app/schemas/dev.repositorytracker.TrackerDatabase/6.json app/schemas/dev.repositorytracker.TrackerDatabase/7.json
+          git ls-files --error-unmatch app/schemas/dev.repositorytracker.TrackerDatabase/6.json app/schemas/dev.repositorytracker.TrackerDatabase/7.json app/schemas/dev.repositorytracker.TrackerDatabase/8.json
+          git diff --exit-code -- app/schemas/dev.repositorytracker.TrackerDatabase/6.json app/schemas/dev.repositorytracker.TrackerDatabase/7.json app/schemas/dev.repositorytracker.TrackerDatabase/8.json
       - name: Upload generated Room schema
         if: ${{ always() && matrix.build == 'primary' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: generated-room-schema
-          path: app/schemas/dev.repositorytracker.TrackerDatabase/7.json
+          path: app/schemas/dev.repositorytracker.TrackerDatabase/8.json
           if-no-files-found: error
       - name: Upload unit test and lint reports
         if: ${{ always() && matrix.build == 'primary' }}

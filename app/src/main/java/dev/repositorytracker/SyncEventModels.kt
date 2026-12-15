@@ -8,6 +8,8 @@ import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 // Append-only service semantics and cross-row scope/graph validation are future work.
 // Parent and head references intentionally have no FK: history may be incomplete.
@@ -124,6 +126,21 @@ data class SyncImportReceiptRow(
     val details: String,
     val updatedAt: Long
 )
+// Storage only: population and reconciliation are intentionally deferred to the coordinator.
+@Entity(tableName = "sync_write_journal", primaryKeys = ["userId", "repoId", "recordType", "recordId"])
+data class SyncWriteJournalRow(val userId: Long, val repoId: Long, val recordType: String, val recordId: String)
+
+@Entity(tableName = "sync_record_alignment", primaryKeys = ["userId", "repoId", "recordType", "recordId"])
+data class SyncRecordAlignmentRow(
+    val userId: Long, val repoId: Long, val recordType: String, val recordId: String,
+    val logicalId: String?, val eventId: String?,
+    // JSON array of event IDs, in sorted order; not a claim of ancestry.
+    val expectedHeads: String, val reason: String?
+)
+
+/** Encode the complete head set deterministically without inferring relationships. */
+fun encodeExpectedHeads(eventIds: Collection<String>): String = Json.encodeToString(eventIds.sorted())
+
 /** A receipt is not by itself a successful import; callers must inspect its stored status. */
 enum class ReceiptRecordResult { INSERTED, ALREADY_RECORDED, DIGEST_MISMATCH, UNVERIFIABLE }
 
@@ -132,6 +149,13 @@ data class SyncEventSourceScope(val repoId: Long, val recordType: String, val so
 
 @Dao
 interface SyncEventDao {
+    @Insert suspend fun insertJournalEntry(value: SyncWriteJournalRow)
+    @Insert suspend fun insertAlignment(value: SyncRecordAlignmentRow)
+    @Query("SELECT * FROM sync_write_journal WHERE userId = :user AND repoId = :repo AND recordType = :type AND recordId = :record")
+    suspend fun journalEntry(user: Long, repo: Long, type: String, record: String): SyncWriteJournalRow?
+    @Query("SELECT * FROM sync_record_alignment WHERE userId = :user AND repoId = :repo AND recordType = :type AND recordId = :record")
+    suspend fun alignment(user: Long, repo: Long, type: String, record: String): SyncRecordAlignmentRow?
+
     @Insert suspend fun insertEvent(value: SyncEventRow)
     @Insert suspend fun insertEventParent(value: SyncEventParentRow)
     @Insert suspend fun insertLogicalIdentity(value: SyncLogicalIdentityRow)
@@ -232,5 +256,13 @@ val MIGRATION_6_7 = object : Migration(6, 7) {
         db.execSQL("DROP TABLE `sync_import_receipts`")
         db.execSQL("ALTER TABLE `sync_import_receipts_new` RENAME TO `sync_import_receipts`")
         db.execSQL("CREATE INDEX `index_sync_import_receipts_userId_status` ON `sync_import_receipts` (`userId`, `status`)")
+    }
+}
+
+/** Add only the two v8 storage tables; existing rows and history are untouched. */
+val MIGRATION_7_8 = object : Migration(7, 8) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("""CREATE TABLE IF NOT EXISTS `sync_write_journal` (`userId` INTEGER NOT NULL, `repoId` INTEGER NOT NULL, `recordType` TEXT NOT NULL, `recordId` TEXT NOT NULL, PRIMARY KEY(`userId`, `repoId`, `recordType`, `recordId`))""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS `sync_record_alignment` (`userId` INTEGER NOT NULL, `repoId` INTEGER NOT NULL, `recordType` TEXT NOT NULL, `recordId` TEXT NOT NULL, `logicalId` TEXT, `eventId` TEXT, `expectedHeads` TEXT NOT NULL, `reason` TEXT, PRIMARY KEY(`userId`, `repoId`, `recordType`, `recordId`))""")
     }
 }
