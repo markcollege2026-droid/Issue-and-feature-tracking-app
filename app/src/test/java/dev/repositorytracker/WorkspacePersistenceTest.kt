@@ -826,7 +826,7 @@ class WorkspacePersistenceTest {
         store.save(moving, "Later")
         store.save(Feature(userId = repo.userId, repoId = repo.id, categoryId = cat1.id, title = "Staying"), "Timers")
         store.saveBug(Bug(userId = repo.userId, repoId = repo.id, title = "Linker", linkedItemId = moving.id))
-        fun rows() = listOf(
+        suspend fun rows() = listOf(
             db.dao().categories(repo.userId).first(),
             db.dao().features(repo.userId).first(),
             db.dao().bugs(repo.userId).first(),
@@ -868,9 +868,9 @@ class WorkspacePersistenceTest {
         store.sample()
         assertEquals("sample recorded nothing", seeded, eventCount())
         assertJournalClear("sample")
-        authorization.includePulls(true)
+        settings.includePulls(true)
         assertEquals("preferences recorded nothing", seeded, eventCount())
-        authorization.account(repo.userId)
+        settings.account(repo.userId)
         assertEquals("sign-in bookkeeping recorded nothing", seeded, eventCount())
         val pkg = DeviceSyncService(db).exportPackage(repo.userId)
         assertTrue("export carries the workspace", pkg.records.isNotEmpty())
