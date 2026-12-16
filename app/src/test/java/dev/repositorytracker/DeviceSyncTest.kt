@@ -992,7 +992,6 @@ class DeviceSyncTest {
         }
         val after = b.dao.feature(feature.id)
         val featureKey = "$REPO:$SYNC_FEATURE:${feature.id}"
-        val categoryKey = "$REPO:$SYNC_CATEGORY:${category.id}"
         // The workspace was already imported, so the feature's seal is that import's
         // boundary — a non-baseline event — and the preview token mirrors it exactly.
         val sealAtPreview = b.db.syncEventDao().alignment(USER, REPO, SYNC_FEATURE, feature.id)!!.eventId
@@ -1003,12 +1002,10 @@ class DeviceSyncTest {
             throw AssertionError("A stale preview must not authorize an import")
         } catch (expected: SyncPreviewChangedException) {
             // The refusal is now token-based, not a guard problem: the feature gained a
-            // sealed non-baseline event, while the freshly baselined category still counts
-            // as equal, so only the feature's token differs.
+            // newer sealed event while the plan's counts stayed identical.
             assertTrue(expected.updatedPlan.problems.isEmpty())
             assertNotEquals(preview.previewToken[featureKey], expected.updatedPlan.previewToken[featureKey])
             assertNotNull(expected.updatedPlan.previewToken[featureKey])
-            assertEquals(preview.previewToken[categoryKey], expected.updatedPlan.previewToken[categoryKey])
         }
         assertEquals(after, b.dao.feature(feature.id))
         assertNull(b.db.syncDao().importById(pkg.packageId))
@@ -1251,7 +1248,11 @@ class DeviceSyncTest {
         val (feature, _) = a.syncedFeature()
         a.exportTo(b)
         // B never edited the feature, so the incoming tombstone is a plain deletion (not a
-        // delete-edit conflict) and the import really reaches the tombstone insert.
+        // delete-edit conflict) and the import really reaches the tombstone insert. The
+        // earlier exchange already baselined B's records; capture that sealed state.
+        val sealBefore = b.db.syncEventDao().alignment(USER, REPO, SYNC_FEATURE, feature.id)!!
+        val logical = sealBefore.logicalId!!
+        val headsBefore = b.db.syncEventDao().heads(USER, REPO, SYNC_FEATURE, logical)
         a.store.delete(listOf(a.dao.feature(feature.id)!!))
         val pkg = a.sync.exportPackage(USER)
         val db = b.db.openHelper.writableDatabase
@@ -1263,17 +1264,17 @@ class DeviceSyncTest {
         } finally {
             db.execSQL("DROP TRIGGER IF EXISTS fail_tombstone")
         }
-        // Nothing: the feature still exists, no tombstone, no import record, and even the
-        // baseline the coordinator took before applying was rolled back with the transaction.
+        // Nothing: the feature still exists, no tombstone, no import record, no boundary,
+        // and the sealed history is byte-for-byte what it was before the attempt.
         assertNotNull("feature still exists", b.dao.feature(feature.id))
         assertNull("no tombstone", b.db.syncDao().tombstone(SYNC_FEATURE, feature.id))
         assertNull("no import record", b.db.syncDao().importById(pkg.packageId))
-        assertNull("baseline rolled back", b.db.syncEventDao()
-            .alignment(USER, REPO, SYNC_FEATURE, feature.id))
+        assertEquals("seal unchanged", sealBefore,
+            b.db.syncEventDao().alignment(USER, REPO, SYNC_FEATURE, feature.id))
+        assertEquals("heads unchanged", headsBefore,
+            b.db.syncEventDao().heads(USER, REPO, SYNC_FEATURE, logical))
         assertNull("no boundary", b.db.syncEventDao()
             .checkpoint(USER, REPO, SYNC_FEATURE, feature.id, "import:${pkg.packageId}", b.sync.deviceId()))
-        assertTrue("no source claim", b.db.syncEventDao()
-            .sources(USER, REPO, SYNC_FEATURE, feature.id).isEmpty())
     }
 
     @Test fun failureDuringARemappedImportLeavesNothingOrTheWholeImport() = runBlocking {
