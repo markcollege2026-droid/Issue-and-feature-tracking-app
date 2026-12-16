@@ -1,9 +1,29 @@
 # Device sync: manual workspace transfer between Android devices
 
-> **Reliability warning:** The current schema uses content hashes for ancestry, not unique
-> version events. Repeated content (X → Y → X), deletion/restoration and remapped histories can
-> be ambiguous. Do not rely on device sync as a backup or assume every delayed exchange is safe.
-> Keep independent copies of important data until a versioned event model is implemented and tested.
+> **Reliability warning:** Exchanged packages still use content hashes for ancestry, not unique
+> version events, so repeated content (X → Y → X), deletion/restoration and remapped histories can
+> be ambiguous *across devices*. Each device now records its own local event history (Stage 3,
+> see below), but that history is not transported in schema-2 packages. Do not rely on device sync
+> as a backup or assume every delayed exchange is safe. Keep independent copies of important data.
+
+## Stage 3: local event history (shipped)
+
+Since Room v8 every editor, list, publication and refresh action is recorded atomically on this
+device: one event per changed record, parent edges chosen only from sealed history, and a journal
+that detects writes which bypassed the coordinator. Imports and conflict accepts are recorded as
+**parentless legacy boundaries** that keep the previous head visible instead of inventing
+ancestry. Preview no longer blocks packages because a record has history; instead each record's
+*preview token* (its sealed event ID) is re-checked at confirmation, and a token that changed
+since preview refuses that confirmation with a clear message. A record whose payload cannot be
+encoded is marked with an `unrecordable:` reason on its seal, still commits, and can be edited
+later normally.
+
+**Before installing this build:** export a sync package from your current install. v8 adds tables
+only, but an older build cannot open a v8 database (no downgrade path) — it fails to open rather
+than deleting data. The export keeps your records; it does not keep event history.
+
+Physical-device verification of the upgrade, first edit, import and reopen is still required from
+the owner; JVM/Robolectric and emulator runs do not substitute for it.
 
 Repo Ledger can exchange locally maintained workspace data between two Android devices without a
 server, an account service or Firebase. You export a checksum-verified sync package on one device,

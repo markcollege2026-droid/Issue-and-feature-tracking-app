@@ -1,4 +1,4 @@
-# Event-sync persistence foundation (Room v6–v7)
+# Event-sync persistence foundation (Room v6–v8)
 
 This is storage only. Schema-2 packages, the current recorder, merge, conflict resolution and UI are unchanged. No schema-3 wire format or event-writing service is implemented here.
 
@@ -33,3 +33,42 @@ Room v6 receipt identity was `packageId` alone and its lookup did not filter by 
 Although v6 was unreleased, signed test APKs were produced and could have been installed. Replacing v6 in place would make an existing v6 Room identity hash invalid without an upgrade path. Version 7 therefore retains the actual compiler-generated v6 schema and registers 6→7. Within Room's migration transaction it copies all v6 receipt columns, including nullable digests, into the composite-key table and leaves every other table unchanged. No destructive fallback is used. Populated and empty reconstructed 5→7, plus reconstructed populated and empty 6→7 and failed 6→7 rollback, are tested in Robolectric; Android instrumentation also exercises reconstructed 6→7; the v6 fixture uses the checked-in compiler-generated v6 identity hash but is not an archived production database.
 
 Event IDs and parent keys are global; rows carry scope, and edges deliberately allow missing parents and edges between different source identities after a valid reconciliation. No FK or SQL constraint validates parent/child scope, permitted cross-source lineage, logical membership, reconciliation authorization, cycles, event immutability or digest correctness. Member and decision scopes and checkpoint/event source/installation/legacy flags can disagree; this flexibility permits incomplete and concurrently arriving history but is **not** permission to accept it. Before any recording/import uses these tables, an atomic service must validate all such references, reject cross-account/repository/type relationships, validate reconciliation decisions and competing claims, and distinguish a missing boundary from proven ancestry. Projections are local-only and scoped; source and decision membership rows permit conflicting claims intentionally, not automatic merges. Existing event/parent/head/source/member/projection indexes support lookup, but raw DAO inserts are not a validated persistence service. Event identity collisions with different bytes must be rejected. Schema-2 workspace primary keys are still global within record types; a validator must check actual ownership when projecting.
+
+## Stage 3: Room v8 and the recording coordinator (shipped)
+
+`MIGRATION_7_8` adds exactly two tables and rewrites nothing:
+
+* **`sync_write_journal`** — composite PK `(userId, repoId, recordType, recordId)`. AFTER
+  insert/update/delete triggers on `categories`, `features`, `heavy_bugs` and `sync_tombstones`
+  (only when `userId > 0 AND repoId > 0`) add the written key. Triggers journal; they never build
+  events. `INSERT … SELECT … WHERE NOT EXISTS` is used because `INSERT OR IGNORE` inside a trigger
+  is overridden by the outer statement.
+* **`sync_record_alignment`** — the *seal* per `(userId, repoId, recordType, recordId)`:
+  `logicalId`, `eventId` (nullable), `expectedHeads` (sorted JSON array, not a claim of ancestry)
+  and `reason` (an `unrecordable: …` explanation when validation failed and no event was stored).
+
+The **transaction-scoped coordinator** (`SyncEventRecorder.local` / `legacy`) owns the Room
+transaction: (1) install triggers, (2) settle every pending journal key — ordinary child of the
+seal when heads match, gap boundary when they do not, `unrecordable:` seal when the payload fails
+validation — (3) baseline each unsealed live record and tombstone of the passed accounts (one
+installation-specific checkpoint, ancestry unknown), (4) run the caller's block, (5) record one
+event per journaled key (create/edit/delete/restore or a legacy boundary) and clear the journal.
+Nested calls join the active coordinator through a coroutine-context marker, so an explicit test
+wrapper around a store method records once. A rolled-back transaction leaves no event, no head,
+no seal change and no journal entry.
+
+Boundaries: legacy imports and conflict accepts write **parentless** checkpoints (zero parents,
+`ancestryUnknown`, previous heads kept as co-heads — plan PE6). Gap boundaries record what an
+unwired DAO write changed while preserving ancestry honesty. Event IDs are generated at step 5,
+validated, stored in the strict envelope and never regenerated; a rolled-back ID was never
+visible.
+
+**Unrecordable state:** only validation failures are caught (not database errors). The seal keeps
+`reason = "unrecordable: …"` with no `eventId`; the operation still commits, earlier heads remain,
+and a later valid edit seals the record normally and clears the reason.
+
+**No-downgrade rule:** v8 is additive and has no destructive fallback, but a v7 build cannot open
+a v8 database and fails rather than losing data. Export a sync package before installing the first
+v8 build. The wire format is unchanged (schema 2); Stage 3 records local history and never vetoes
+merge decisions. Version code is 6 (artifact `8.json` identity hash
+`2e6b662010af63457b4d5e330bde4996`).

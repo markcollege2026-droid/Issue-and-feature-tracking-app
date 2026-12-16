@@ -1,10 +1,16 @@
 # Stage 3 mutation inventory and boundary analysis
 
-Status at `af07cb2332115969b6c256f2e2f90cc51417b9cb`: **historical inventory, not an implemented recorder**. Production sync remains schema 1/2; no production event recording, event merge, or schema-3 import/export exists. `StoredWireEventCodec` supplies only the versioned, lossless v7 event representation described in `sync-event-storage-contract.md`.
+Status: **Stage 3 recording is shipped on this branch.** Room v8 adds `sync_write_journal` and
+`sync_record_alignment`; a transaction-scoped `SyncEventRecorder` coordinator owns every canonical
+write on the editor, list, publication and refresh paths (see "Shipped Stage 3 recording" below).
+Production sync remains wire schema 2; no schema-3 import/export exists. `StoredWireEventCodec`
+supplies the versioned, lossless event representation described in
+`sync-event-storage-contract.md`. The inventory table is retained as the pre-Stage-3 baseline that
+the wiring was derived from.
 
 ## Production mutation inventory
 
-The event wire model covers categories, features, and bugs, scoped to positive GitHub user and repository IDs. Repositories, cached GitHub issues, users, and derived link rows are not themselves wire-event record types; their writes still matter where they also change a tracked record. Sample workspace mutations use negative IDs and are intentionally excluded from synchronization. All paths below currently bypass the event DAO. Most store paths additionally call the *legacy* `SyncRecorder`, which updates schema-2 metadata, not event rows.
+The event wire model covers categories, features, and bugs, scoped to positive GitHub user and repository IDs. Repositories, cached GitHub issues, users, and derived link rows are not themselves wire-event record types; their writes still matter where they also change a tracked record. Sample workspace mutations use negative IDs and are intentionally excluded from synchronization. The table below describes the state *before* Stage 3: all paths then bypassed the event DAO, and most store paths additionally called the *legacy* `SyncRecorder`, which updates schema-2 metadata, not event rows. The shipped state is in the next section.
 
 | Entry point | Room writes and scope | Transaction / classification |
 | --- | --- | --- |
@@ -70,10 +76,50 @@ All synchronized paths below are currently **not integrated** with `SyncEventRec
 The primitive has not been reviewed for production activation: in particular full-account snapshots, uncheckpointed records, projection remapping, multiple heads, and legacy changes need further design and tests. The event and checkpoint tables remain raw storage for all ordinary application calls.
 
 
-## Legacy boundary protection for existing event history
+## Preview tokens replaced the history block (shipped)
 
-The production schema-1/2 preview and confirmation paths now conservatively block a package that references an event-tracked source or local projection, including normalized planner IDs and dependents of planned deletions. This check is scoped by account, repository and record type. It does **not** infer safety from equal content, hashes, revision or timestamp. Preview shows a dependency problem; confirmation recomputes the same plan transactionally. A blocked package applies no records, creates no successful import receipt, and remains retryable from the original file. Unrelated records and packages without event history retain the existing schema-2 behavior; consequently this is not a general solution to unknown legacy ancestry.
+The former `protectLegacyPlan` / `hasEventHistory` guard is gone: no package is refused merely
+because a record has event history. Preview fills `MergePlan.previewToken` for each record — the
+sealed event ID when a seal exists and is not a baseline checkpoint, null otherwise. Confirmation
+recomputes the tokens inside the applying transaction and refuses with
+`SyncPreviewChangedException` when a sealed event ID changed since preview; a baseline taken
+between preview and confirm does not refuse. Duplicate and dependency-blocked plans still return
+before the coordinator writes anything. Keeping local in a delete-edit conflict adds no event;
+accepting the remote records a parentless legacy boundary that keeps the old head as a co-head.
 
-For an existing schema-2 conflict concerning an event-tracked record, keeping the local version closes the conflict without changing its workspace, event heads or hash lineage, while retaining the remote payload in conflict history. Accepting the remote version is blocked until an event-aware decision can be recorded safely. This is a protective stop, **not an actionable event-aware accept workflow**; incoming package contents are not separately retained in a new durable review record, so users must keep the original file. This protection does not enable automatic event recording or initialize checkpoints. It does not prove that pre-existing event heads have remained current across versions where imports and local writes bypassed the recorder.
+Production-path tests: the six D2 guard tests rewritten in place
+(`legacyImportOfEventTrackedRecordIsPreviewBlockedAndRetryable`,
+`equalLegacyContentDoesNotEstablishEventAncestry`,
+`eventHistoryAppearingAfterPreviewInvalidatesConfirmation`,
+`protectedEventHistoryStillBlocksLegacyImportAfterDatabaseReopen`,
+`trackedLegacyConflictCanKeepLocalButCannotApplyUnrecordedRemote`,
+`legacyBugIdentityRemapCannotOverwriteEventTrackedProjection`),
+`xToYToXBetweenPreviewAndConfirmIsStillRefused`,
+`baselineBetweenPreviewAndRetryDoesNotRefuseTheConfirmedImport`, and the unchanged
+`unrelatedLegacyRecordCanStillImportWhenAnotherRecordHasEventHistory`.
 
-Production-path Room tests: `legacyImportOfEventTrackedRecordIsPreviewBlockedAndRetryable`, `equalLegacyContentDoesNotEstablishEventAncestry`, `unrelatedLegacyRecordCanStillImportWhenAnotherRecordHasEventHistory`, `eventHistoryAppearingAfterPreviewInvalidatesConfirmation`, and `trackedLegacyConflictCanKeepLocalButCannotApplyUnrecordedRemote`, `protectedEventHistoryStillBlocksLegacyImportAfterDatabaseReopen`, and `legacyBugIdentityRemapCannotOverwriteEventTrackedProjection`. Their fixtures explicitly seed event history with the recorder; they exercise the actual DeviceSync preview, import and conflict service, not automatic local recording.
+## Shipped Stage 3 recording
+
+Every canonical write now runs inside a `SyncEventRecorder` transaction that installs the journal
+triggers, settles any pending journal (recording it or storing an `unrecordable:` reason on the
+seal when the payload fails validation), baselines unsealed records, executes the caller's block,
+and records the journaled keys — one event per changed record, then clears the journal.
+
+| Group | Paths | Where |
+| --- | --- | --- |
+| Editor and list | `createCategory`, `rename`, `merge`, `reorderCategories`, `reorderFeatures`, `save`, `bulk`, `delete`, `mark`, `saveBug`, `archiveBug` | `TrackerStore`, each wrapped in `eventRecorder.local` |
+| Publication | publish pre-send guard, rejection transition, success acknowledgement, `resetUnconfirmedPublish` | `TrackerStore`, three short coordinator transactions; the POST itself runs outside any transaction |
+| Refresh | `refreshIssues` → `linkPublishedIssue` (linked bugs only); `refreshRepos` and issue cache stay raw because they are auxiliary | `TrackerStore` |
+| Import and conflict | `preview`, `importPackage`, `applyPlan`, `resolveConflict` | `DeviceSync`, `eventRecorder.legacy` |
+| Excluded | `sample` (user −1, excluded by the trigger condition), users, repos, cached issues, links, preferences, credentials, `sync_meta`/`sync_conflicts`/`sync_imports`/`sync_device`/`sync_state` | no events |
+
+Bypass prevention is enforced by `MainSourceScanTest` (MP10): canonical DAO write call sites may
+appear only in `TrackerStore.kt` and `DeviceSync.kt`, each allowlist entry carrying a written
+reason. `sync-write` journal emptiness after every entry point is asserted by
+`everyMutationEntryPointRecordsAndLeavesAnEmptyJournal` and the MP5–MP7 tests.
+
+**No-downgrade rule:** v8 is additive (two new tables, `MIGRATION_7_8` adds nothing else), but a
+v7 build has no path from schema 8 and no destructive fallback — it fails to open rather than lose
+data. Export a sync file before installing the first v8 build; the export preserves records, not
+event history. Wire format stays schema 2; Stage 3 records what happened locally and never changes
+merge decisions.

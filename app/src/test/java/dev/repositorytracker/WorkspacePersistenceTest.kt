@@ -690,6 +690,20 @@ class WorkspacePersistenceTest {
         assertJournalClear("delete")
         store.merge(second, first)
         assertJournalClear("merge")
+        // P5 entry points: publication, reset and refresh also leave no journal behind.
+        settings.account(repo.userId)
+        db.dao().saveRepos(listOf(repo))
+        val publishable = Bug(userId = repo.userId, repoId = repo.id, title = "Publishable")
+        store.saveBug(publishable)
+        assertJournalClear("saveBug")
+        server.enqueue(json(issue(), 201))
+        store.publish(repo, publishable)
+        assertJournalClear("publish")
+        store.resetUnconfirmedPublish(db.dao().bug(publishable.id)!!)
+        assertJournalClear("resetUnconfirmedPublish")
+        server.enqueue(json("[]"))
+        store.syncIssues(repo)
+        assertJournalClear("refreshIssues")
         assertTrue("the entry points recorded events", eventCount() > 0)
         db.close(); open()
         assertTrue("journal empty after reopen", db.syncEventDao().allJournalEntries().isEmpty())
@@ -985,6 +999,54 @@ class WorkspacePersistenceTest {
         store.refreshWorkspace(repo.userId)
         assertEquals("background cache-only refresh recorded nothing", beforeCache, eventCount())
         assertJournalClear("background cache-only")
+    }
+
+    @Test fun reopenSealedForkedJournaledAndUnrecordableStatesAndContinue() = runBlocking {
+        // RO1: sealed, journaled, forked and unrecordable states all survive reopen, and the
+        // next operation still succeeds (or refuses, for the fork, until the fork is resolved).
+        val sealedCat = store.createCategory(repo.key, "Timers")
+        val forkCat = store.createCategory(repo.key, "Forked")
+        val forkHead = eventHead(SYNC_CATEGORY, forkCat.id)
+        // Journaled: an unwired DAO write waits in the journal across the reopen below.
+        db.dao().saveCategory(db.syncDao().categoryById(sealedCat.id)!!.copy(name = "Journaled", nameKey = "Add:journalled"))
+        // Unrecordable: an over-long payload cannot be encoded; the insert itself is journaled too.
+        db.dao().saveCategory(Category(id = "ro1-unencodable", userId = repo.userId, repoId = repo.id,
+            name = "x".repeat(SYNC_MAX_TEXT + 10), nameKey = "Add:ro1"))
+        // Forked: a competing head on forkCat's logical identity.
+        val competing = forkHead.copy(eventId = uuid(), operation = "checkpoint", ancestryUnknown = true)
+        db.withTransaction {
+            SyncEventRecorder(db).persist(competing, true)
+            db.syncEventDao().insertEventHead(SyncEventHeadRow(repo.userId, repo.id, SYNC_CATEGORY, forkHead.logicalId, competing.eventId))
+        }
+        assertTrue("journal pending before reopen", db.syncEventDao().allJournalEntries().isNotEmpty())
+        db.close(); open()
+        assertTrue("journal survived reopen", db.syncEventDao().allJournalEntries().isNotEmpty())
+        // The next coordinator run settles the journal and marks the unencodable record.
+        SyncEventRecorder(db).local(setOf(repo.userId)) { }
+        assertTrue("journal settled", db.syncEventDao().allJournalEntries().isEmpty())
+        val marked = db.syncEventDao().alignment(repo.userId, repo.id, SYNC_CATEGORY, "ro1-unencodable")!!
+        assertTrue("unrecordable reason stored", marked.reason!!.startsWith("unrecordable:"))
+        assertNull("no event for the unrecordable payload", marked.eventId)
+        // Sealed + journaled record: the edit continues after reopen.
+        store.rename(db.syncDao().categoryById(sealedCat.id)!!, "Continued")
+        assertEquals("Continued", db.syncDao().categoryById(sealedCat.id)!!.name)
+        assertEquals("edit", eventHead(SYNC_CATEGORY, sealedCat.id).operation)
+        // Unrecordable record: the edit seals it normally.
+        store.rename(db.syncDao().categoryById("ro1-unencodable")!!, "small")
+        val sealed = db.syncEventDao().alignment(repo.userId, repo.id, SYNC_CATEGORY, "ro1-unencodable")!!
+        assertNull("reason cleared once sealed", sealed.reason)
+        assertNotNull("seal created by the edit", sealed.eventId)
+        assertEquals("small", db.syncDao().categoryById("ro1-unencodable")!!.name)
+        // Forked record: the unexplained head refuses the edit until the fork is removed.
+        assertTrue("fork refuses the edit", runCatching { store.rename(db.syncDao().categoryById(forkCat.id)!!, "Changed") }.isFailure)
+        assertTrue(db.syncEventDao().deleteHead(repo.userId, repo.id, SYNC_CATEGORY, forkHead.logicalId, competing.eventId) == 1)
+        store.rename(db.syncDao().categoryById(forkCat.id)!!, "Changed")
+        assertEquals("Changed", db.syncDao().categoryById(forkCat.id)!!.name)
+        assertJournalClear("continued operations")
+        db.close(); open()
+        assertEquals("edit", eventHead(SYNC_CATEGORY, forkCat.id).operation)
+        assertEquals("Continued", db.syncDao().categoryById(sealedCat.id)!!.name)
+        assertTrue(db.syncEventDao().allJournalEntries().isEmpty())
     }
 
 }
