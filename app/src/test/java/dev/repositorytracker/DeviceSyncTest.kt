@@ -987,16 +987,17 @@ class DeviceSyncTest {
         val pkg = a.sync.exportPackage(USER)
         val preview = b.sync.preview(pkg, USER)
         assertTrue(preview.problems.isEmpty())
+        val featureKey = "$REPO:$SYNC_FEATURE:${feature.id}"
+        // The workspace was already imported, so the feature's seal is that import's
+        // boundary — a non-baseline event — and the preview token mirrors it exactly.
+        // Read it before the local change below moves the seal.
+        val sealAtPreview = b.db.syncEventDao().alignment(USER, REPO, SYNC_FEATURE, feature.id)!!.eventId
+        assertNotNull("seal exists at preview", sealAtPreview)
+        assertEquals(sealAtPreview, preview.previewToken[featureKey])
         SyncEventRecorder(b.db).local(setOf(USER)) {
             b.store.save(b.dao.feature(feature.id)!!.copy(notes = "recorded"), category.name)
         }
         val after = b.dao.feature(feature.id)
-        val featureKey = "$REPO:$SYNC_FEATURE:${feature.id}"
-        // The workspace was already imported, so the feature's seal is that import's
-        // boundary — a non-baseline event — and the preview token mirrors it exactly.
-        val sealAtPreview = b.db.syncEventDao().alignment(USER, REPO, SYNC_FEATURE, feature.id)!!.eventId
-        assertNotNull("seal exists at preview", sealAtPreview)
-        assertEquals(sealAtPreview, preview.previewToken[featureKey])
         try {
             b.sync.importPackage(pkg, USER, preview)
             throw AssertionError("A stale preview must not authorize an import")
