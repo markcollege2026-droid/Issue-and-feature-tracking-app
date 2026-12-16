@@ -878,4 +878,111 @@ class WorkspacePersistenceTest {
         assertJournalClear("export")
     }
 
+    @Test fun publishGuardRejectionAndResetEachRecordAndSurviveRestart() = runBlocking {
+        // MP5: each publish state change is recorded and durable; the guard commits before the POST.
+        settings.account(repo.userId)
+        db.dao().saveRepos(listOf(repo))
+        val bug = Bug(userId = repo.userId, repoId = repo.id, title = "Crash")
+        store.saveBug(bug)
+        val created = eventHead(SYNC_BUG, bug.id)
+        assertEquals("create", created.operation)
+        // Unknown outcome: the guard is committed and recorded before the POST; the lost
+        // response leaves the bug unconfirmed.
+        server.enqueue(json(issue(), 201)); failAfterPost = true
+        try { store.publish(repo, bug); fail("Expected an unknown outcome") } catch (e: UserError) { assertEquals(publishUnconfirmedMessage, e.message) }
+        failAfterPost = false
+        assertEquals(PUBLISH_UNCONFIRMED, db.dao().bug(bug.id)!!.syncStatus)
+        val guarded = eventHead(SYNC_BUG, bug.id)
+        assertEquals("edit", guarded.operation)
+        assertEquals(listOf(created.eventId), guarded.parents)
+        assertJournalClear("publish guard")
+        db.close(); open()
+        assertEquals(guarded, eventHead(SYNC_BUG, bug.id))
+        // Reset records the transition back to local only.
+        store.resetUnconfirmedPublish(db.dao().bug(bug.id)!!)
+        assertEquals("Local only", db.dao().bug(bug.id)!!.syncStatus)
+        val reset = eventHead(SYNC_BUG, bug.id)
+        assertEquals("edit", reset.operation)
+        assertEquals(listOf(guarded.eventId), reset.parents)
+        assertJournalClear("reset")
+        // Rejection records the guard before the POST and the transition back afterwards.
+        val rejectedBug = Bug(userId = repo.userId, repoId = repo.id, title = "Rejected")
+        store.saveBug(rejectedBug)
+        server.enqueue(json("{}", 422))
+        try { store.publish(repo, rejectedBug); fail("Expected a rejection") } catch (e: GitFailure) { assertEquals(422, e.status) }
+        assertEquals("Local only", db.dao().bug(rejectedBug.id)!!.syncStatus)
+        val rejected = eventHead(SYNC_BUG, rejectedBug.id)
+        assertEquals("edit", rejected.operation)
+        val guardOfRejection = StoredWireEventCodec.load(
+            db.syncEventDao().event(rejected.parents.single())!!, db.syncEventDao().parents(rejected.parents.single()))
+        assertTrue("the guard was recorded before the POST", guardOfRejection.payload.contains(PUBLISH_UNCONFIRMED))
+        assertJournalClear("rejected publish")
+        // Success records the guard and then the acknowledgement.
+        val acceptedBug = Bug(userId = repo.userId, repoId = repo.id, title = "Accepted")
+        store.saveBug(acceptedBug)
+        val beforeAccept = eventCount()
+        server.enqueue(json(issue(), 201))
+        store.publish(repo, acceptedBug)
+        assertEquals(123L, db.dao().bug(acceptedBug.id)!!.issueId!!)
+        assertEquals("Synced", db.dao().bug(acceptedBug.id)!!.syncStatus)
+        assertEquals("guard and acknowledgement", beforeAccept + 2, eventCount())
+        assertEquals("edit", eventHead(SYNC_BUG, acceptedBug.id).operation)
+        assertJournalClear("successful publish")
+        db.close(); open()
+        assertEquals(reset, eventHead(SYNC_BUG, bug.id))
+        assertEquals("Synced", db.dao().bug(acceptedBug.id)!!.syncStatus)
+    }
+
+    @Test fun refreshThatLinksABugRecordsOneEditAndCacheOnlyRecordsNone() = runBlocking {
+        // MP6: the linking refresh records exactly one edit; the cache-only refresh records none.
+        settings.account(repo.userId)
+        db.dao().saveRepos(listOf(repo))
+        val bug = Bug(userId = repo.userId, repoId = repo.id, title = "Published", syncStatus = PUBLISH_UNCONFIRMED)
+        store.saveBug(bug)
+        val created = eventHead(SYNC_BUG, bug.id)
+        val beforeLink = eventCount()
+        server.enqueue(json("[${issue(publishMarker(bug.id))}]"))
+        store.syncIssues(repo)
+        assertEquals(123L, db.dao().bug(bug.id)!!.issueId!!)
+        assertEquals("Synced", db.dao().bug(bug.id)!!.syncStatus)
+        assertEquals("one edit for the link", beforeLink + 1, eventCount())
+        val linked = eventHead(SYNC_BUG, bug.id)
+        assertEquals("edit", linked.operation)
+        assertEquals(listOf(created.eventId), linked.parents)
+        assertJournalClear("linking refresh")
+        val beforeCache = eventCount()
+        server.enqueue(json("[${issue(publishMarker(bug.id))}]"))
+        store.syncIssues(repo)
+        assertEquals("cache-only refresh recorded nothing", beforeCache, eventCount())
+        assertJournalClear("cache-only refresh")
+        db.close(); open()
+        assertEquals(linked, eventHead(SYNC_BUG, bug.id))
+    }
+
+    @Test fun backgroundRefreshPathBehavesLikeTheForegroundRefresh() = runBlocking {
+        // MP7: RefreshWorker goes through refreshWorkspace, which shares refreshIssues.
+        settings.account(repo.userId)
+        db.dao().saveRepos(listOf(repo.copy(watchIssues = true)))
+        val bug = Bug(userId = repo.userId, repoId = repo.id, title = "Published", syncStatus = PUBLISH_UNCONFIRMED)
+        store.saveBug(bug)
+        val created = eventHead(SYNC_BUG, bug.id)
+        val beforeLink = eventCount()
+        val reposJson = json("""[{"id":42,"owner":{"id":10,"login":"team"},"name":"test","private":true,"html_url":"https://github.com/team/test"}]""")
+        server.enqueue(reposJson)
+        server.enqueue(json("[${issue(publishMarker(bug.id))}]"))
+        store.refreshWorkspace(repo.userId)
+        assertEquals(123L, db.dao().bug(bug.id)!!.issueId!!)
+        assertEquals("one edit for the link", beforeLink + 1, eventCount())
+        val linked = eventHead(SYNC_BUG, bug.id)
+        assertEquals("edit", linked.operation)
+        assertEquals(listOf(created.eventId), linked.parents)
+        assertJournalClear("background link")
+        val beforeCache = eventCount()
+        server.enqueue(json("""[{"id":42,"owner":{"id":10,"login":"team"},"name":"test","private":true,"html_url":"https://github.com/team/test"}]"""))
+        server.enqueue(json("[${issue(publishMarker(bug.id))}]"))
+        store.refreshWorkspace(repo.userId)
+        assertEquals("background cache-only refresh recorded nothing", beforeCache, eventCount())
+        assertJournalClear("background cache-only")
+    }
+
 }

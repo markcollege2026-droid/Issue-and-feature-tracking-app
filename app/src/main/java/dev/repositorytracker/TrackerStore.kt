@@ -130,7 +130,9 @@ class TrackerStore @Inject internal constructor(private val db: TrackerDatabase,
         val rows = pages({ api.issues(bearer, repo.owner, repo.name) }, { api.issuePage(it, bearer) })
             .distinctBy { it.id }.map { it.local(repo.key) }
         // Replace the snapshot only after all pages succeed. Issue metadata and editable triage notes never overwrite each other.
-        db.withTransaction {
+        // Only linkPublishedIssue writes a canonical row; the coordinator records it and the
+        // cache-only path (issues, repos, timestamps) records nothing.
+        eventRecorder.local(setOf(repo.userId)) {
             dao.clearIssues(repo.userId, repo.id)
             dao.saveIssues(rows)
             val byMarker = rows.filterNot { it.pull }.mapNotNull { issue ->
@@ -160,22 +162,29 @@ class TrackerStore @Inject internal constructor(private val db: TrackerDatabase,
                 if (current.notes.isNotBlank()) append("\n\n## Impact and notes\n${current.notes}")
                 append("\n\n${publishMarker(current.id)}")
             }
-            // Persist the guard before sending the POST, including across cancellation or process death.
-            dao.setPublishState(current.id, PUBLISH_UNCONFIRMED)
-            dao.bug(current.id)?.let { syncRecorder.touchBug(it) }
+            // Persist the guard before sending the POST, including across cancellation or
+            // process death. Its own coordinator transaction commits (and records the state
+            // change) before the network call; the POST itself runs outside any transaction.
+            eventRecorder.local(setOf(bug.userId)) {
+                dao.setPublishState(current.id, PUBLISH_UNCONFIRMED)
+                dao.bug(current.id)?.let { syncRecorder.touchBug(it) }
+            }
             val issue = try {
                 api.createIssue(bearer, destination.owner, destination.name, NewIssue(current.title, body)).checked().local(repo.key)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: GitFailure) {
                 if (!publishWasRejected(e.status)) throw UserError(publishUnconfirmedMessage)
-                dao.setPublishState(current.id, "Local only")
-                dao.bug(current.id)?.let { syncRecorder.touchBug(it) }
+                eventRecorder.local(setOf(bug.userId)) {
+                    dao.setPublishState(current.id, "Local only")
+                    dao.bug(current.id)?.let { syncRecorder.touchBug(it) }
+                }
                 throw e
             } catch (_: Exception) {
                 throw UserError(publishUnconfirmedMessage)
             }
-            db.withTransaction {
+            // Acknowledgement: record the link in its own transaction after the POST returned.
+            eventRecorder.local(setOf(bug.userId)) {
                 dao.saveIssues(listOf(issue))
                 linkPublishedIssue(current, issue)
             }
@@ -190,8 +199,10 @@ class TrackerStore @Inject internal constructor(private val db: TrackerDatabase,
     suspend fun resetUnconfirmedPublish(bug: Bug) = remote.withLock {
         val current = dao.bug(bug.id)
         if (current?.userId == bug.userId && current.repoId == bug.repoId && current.syncStatus == PUBLISH_UNCONFIRMED) {
-            dao.setPublishState(bug.id, "Local only")
-            dao.bug(bug.id)?.let { syncRecorder.touchBug(it) }
+            eventRecorder.local(setOf(bug.userId)) {
+                dao.setPublishState(bug.id, "Local only")
+                dao.bug(bug.id)?.let { syncRecorder.touchBug(it) }
+            }
         }
     }
     suspend fun archiveBug(bug: Bug, archived: Boolean) = eventRecorder.local(setOf(bug.userId)) {
