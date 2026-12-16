@@ -1027,10 +1027,18 @@ class WorkspacePersistenceTest {
         val marked = db.syncEventDao().alignment(repo.userId, repo.id, SYNC_CATEGORY, "ro1-unencodable")!!
         assertTrue("unrecordable reason stored", marked.reason!!.startsWith("unrecordable:"))
         assertNull("no event for the unrecordable payload", marked.eventId)
-        // Sealed + journaled record: the edit continues after reopen.
+        // Sealed + journaled record: the edit continues after reopen. The earlier unwired write
+        // became a gap boundary, so the original create head survives as a co-head and the
+        // shown event must be read from the seal instead of a single-head query.
         store.rename(db.syncDao().categoryById(sealedCat.id)!!, "Continued")
         assertEquals("Continued", db.syncDao().categoryById(sealedCat.id)!!.name)
-        assertEquals("edit", eventHead(SYNC_CATEGORY, sealedCat.id).operation)
+        val shownId = db.syncEventDao().alignment(repo.userId, repo.id, SYNC_CATEGORY, sealedCat.id)!!.eventId!!
+        val shownEvent = StoredWireEventCodec.load(
+            db.syncEventDao().event(shownId)!!, db.syncEventDao().parents(shownId))
+        assertEquals("edit", shownEvent.operation)
+        val shownHeads = db.syncEventDao().heads(repo.userId, repo.id, SYNC_CATEGORY, shownEvent.logicalId)
+        assertEquals("gap kept the original create head as a co-head", 2, shownHeads.size)
+        assertTrue("the shown child is a head", shownId in shownHeads.map { it.eventId })
         // Unrecordable record: the edit seals it normally.
         store.rename(db.syncDao().categoryById("ro1-unencodable")!!, "small")
         val sealed = db.syncEventDao().alignment(repo.userId, repo.id, SYNC_CATEGORY, "ro1-unencodable")!!
