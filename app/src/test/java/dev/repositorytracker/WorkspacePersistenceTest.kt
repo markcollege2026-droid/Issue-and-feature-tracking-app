@@ -915,7 +915,9 @@ class WorkspacePersistenceTest {
         assertEquals("edit", rejected.operation)
         val guardOfRejection = StoredWireEventCodec.load(
             db.syncEventDao().event(rejected.parents.single())!!, db.syncEventDao().parents(rejected.parents.single()))
-        assertTrue("the guard was recorded before the POST", guardOfRejection.payload.contains(PUBLISH_UNCONFIRMED))
+        // payload is a JsonObject; serialize it to check the recorded syncStatus value.
+        assertTrue("the guard was recorded before the POST",
+            guardOfRejection.payload.toString().contains(PUBLISH_UNCONFIRMED))
         assertJournalClear("rejected publish")
         // Success records the guard and then the acknowledgement.
         val acceptedBug = Bug(userId = repo.userId, repoId = repo.id, title = "Accepted")
