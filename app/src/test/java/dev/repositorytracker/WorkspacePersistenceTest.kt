@@ -651,4 +651,231 @@ class WorkspacePersistenceTest {
         assertEquals(setOf(first.eventId, competing.eventId), db.syncEventDao().heads(repo.userId, repo.id, SYNC_CATEGORY, first.logicalId).map { it.eventId }.toSet())
     }
 
+    // ---------------------------------------------------------------- P4: local edits
+
+    private suspend fun assertJournalClear(step: String) {
+        val pending = db.syncEventDao().allJournalEntries()
+        assertTrue("pending journal after $step: $pending", pending.isEmpty())
+    }
+
+    private fun eventCount(): Int = db.openHelper.readableDatabase
+        .query("SELECT COUNT(*) FROM sync_events").use { it.moveToFirst(); it.getInt(0) }
+
+    @Test fun everyMutationEntryPointRecordsAndLeavesAnEmptyJournal() = runBlocking {
+        // MP1: no test wrapper anywhere; each public entry point records its own writes.
+        val first = store.createCategory(repo.key, "Timers")
+        assertJournalClear("createCategory")
+        val second = store.createCategory(repo.key, "Later")
+        assertJournalClear("createCategory")
+        store.rename(first, "Timing")
+        assertJournalClear("rename")
+        store.reorderCategories(db.dao().categories(repo.userId).first(), second.id, -1)
+        assertJournalClear("reorderCategories")
+        val feature = Feature(userId = repo.userId, repoId = repo.id, categoryId = first.id, title = "Item")
+        store.save(feature, "Timing")
+        assertJournalClear("save")
+        store.reorderFeatures(db.dao().features(repo.userId).first(), feature.id, 1)
+        assertJournalClear("reorderFeatures")
+        store.bulk(listOf(db.dao().feature(feature.id)!!), status = "In progress")
+        assertJournalClear("bulk")
+        store.saveBug(Bug(userId = repo.userId, repoId = repo.id, title = "Local"))
+        assertJournalClear("saveBug")
+        store.archiveBug(db.dao().bugs(repo.userId).first().single(), archived = true)
+        assertJournalClear("archiveBug")
+        store.mark(RemoteIssue(userId = repo.userId, repoId = repo.id, id = 707, number = 7,
+            title = "Tracked", description = "", url = "https://example.invalid/7", status = "open",
+            labels = "", assignees = "", milestone = null, createdAt = 1, updatedAt = 1, pull = false))
+        assertJournalClear("mark")
+        store.delete(listOf(db.dao().feature(feature.id)!!))
+        assertJournalClear("delete")
+        store.merge(second, first)
+        assertJournalClear("merge")
+        assertTrue("the entry points recorded events", eventCount() > 0)
+        db.close(); open()
+        assertTrue("journal empty after reopen", db.syncEventDao().allJournalEntries().isEmpty())
+    }
+
+    @Test fun categoryCreateRenameReorderAndMergeEachRecord() = runBlocking {
+        // MP2: create, rename keeps its source identity, reorder edits, merge deletes.
+        val cat1 = store.createCategory(repo.key, "Timers")
+        val created = eventHead(SYNC_CATEGORY, cat1.id)
+        assertEquals("create", created.operation)
+        assertTrue(created.parents.isEmpty())
+        val cat2 = store.createCategory(repo.key, "Later")
+        val moving = Feature(userId = repo.userId, repoId = repo.id, categoryId = cat2.id, title = "Moving")
+        store.save(moving, "Later")
+        store.rename(cat1, "Timing")
+        val renamed = eventHead(SYNC_CATEGORY, cat1.id)
+        assertEquals("edit", renamed.operation)
+        assertEquals(created.source, renamed.source)
+        assertEquals(created.logicalId, renamed.logicalId)
+        assertEquals(listOf(created.eventId), renamed.parents)
+        store.reorderCategories(db.dao().categories(repo.userId).first(), cat2.id, -1)
+        assertEquals("edit", eventHead(SYNC_CATEGORY, cat2.id).operation)
+        store.merge(cat2, cat1)
+        val deleted = eventHead(SYNC_CATEGORY, cat2.id)
+        assertEquals("delete", deleted.operation)
+        assertTrue(deleted.deleted)
+        assertEquals(cat1.id, db.dao().feature(moving.id)!!.categoryId)
+        assertEquals("edit", eventHead(SYNC_FEATURE, moving.id).operation)
+        assertJournalClear("merge")
+        db.close(); open()
+        assertEquals(deleted, eventHead(SYNC_CATEGORY, cat2.id))
+        assertTrue(db.syncEventDao().allJournalEntries().isEmpty())
+    }
+
+    @Test fun featureSaveBulkReorderRemoveAndDeleteWithDependentsEachRecord() = runBlocking {
+        // MP3: feature create/edit, reorder, removal archive+delete, delete with dependents.
+        val cat = store.createCategory(repo.key, "Timers")
+        val one = Feature(userId = repo.userId, repoId = repo.id, categoryId = cat.id, title = "One")
+        store.save(one, "Timers")
+        assertEquals("create", eventHead(SYNC_FEATURE, one.id).operation)
+        val two = Feature(userId = repo.userId, repoId = repo.id, categoryId = cat.id, title = "Two")
+        store.save(two, "Timers")
+        store.bulk(listOf(db.dao().feature(one.id)!!), status = "In progress")
+        assertEquals("edit", eventHead(SYNC_FEATURE, one.id).operation)
+        store.reorderFeatures(db.dao().features(repo.userId).first(), two.id, -1)
+        assertEquals("edit", eventHead(SYNC_FEATURE, two.id).operation)
+        val removal = Feature(userId = repo.userId, repoId = repo.id, categoryId = cat.id, type = REMOVE, title = "Retire")
+        store.save(removal, "Timers")
+        store.bulk(listOf(db.dao().feature(removal.id)!!), archived = true)
+        val bug = Bug(userId = repo.userId, repoId = repo.id, title = "Linker", linkedItemId = two.id)
+        store.saveBug(bug)
+        val bugHead = eventHead(SYNC_BUG, bug.id)
+        store.delete(listOf(db.dao().feature(two.id)!!))
+        assertNull(db.dao().feature(two.id))
+        val deleted = eventHead(SYNC_FEATURE, two.id)
+        assertEquals("delete", deleted.operation)
+        val unlinked = eventHead(SYNC_BUG, bug.id)
+        assertEquals("edit", unlinked.operation)
+        assertEquals(listOf(bugHead.eventId), unlinked.parents)
+        assertNull(db.dao().bug(bug.id)!!.linkedItemId)
+        store.delete(listOf(db.dao().feature(removal.id)!!))
+        assertNull(db.dao().feature(removal.id))
+        assertJournalClear("deletes")
+        db.close(); open()
+        assertEquals(deleted, eventHead(SYNC_FEATURE, two.id))
+        assertTrue(db.syncEventDao().allJournalEntries().isEmpty())
+    }
+
+    @Test fun bugSaveMarkArchiveAndRestoreFromArchiveEachRecord() = runBlocking {
+        // MP4: bug create, mark from an issue, archive, restore from archive.
+        val bug = Bug(userId = repo.userId, repoId = repo.id, title = "Local")
+        store.saveBug(bug)
+        val created = eventHead(SYNC_BUG, bug.id)
+        assertEquals("create", created.operation)
+        store.mark(RemoteIssue(userId = repo.userId, repoId = repo.id, id = 505, number = 5,
+            title = "From issue", description = "", url = "https://example.invalid/5", status = "open",
+            labels = "", assignees = "", milestone = null, createdAt = 1, updatedAt = 1, pull = false))
+        val marked = db.dao().bugs(repo.userId).first().single { it.issueId == 505L }
+        assertEquals("create", eventHead(SYNC_BUG, marked.id).operation)
+        store.archiveBug(db.dao().bug(bug.id)!!, archived = true)
+        val archivedHead = eventHead(SYNC_BUG, bug.id)
+        assertEquals("edit", archivedHead.operation)
+        assertEquals(listOf(created.eventId), archivedHead.parents)
+        assertTrue(db.dao().bug(bug.id)!!.archived)
+        store.archiveBug(db.dao().bug(bug.id)!!, archived = false)
+        val restored = eventHead(SYNC_BUG, bug.id)
+        assertEquals("edit", restored.operation)
+        assertNotEquals(archivedHead.eventId, restored.eventId)
+        assertFalse(db.dao().bug(bug.id)!!.archived)
+        assertJournalClear("archive and restore")
+        db.close(); open()
+        assertEquals(restored, eventHead(SYNC_BUG, bug.id))
+    }
+
+    @Test fun savingFromAStaleEditorAfterDeletionRecordsRestore() = runBlocking {
+        // MP9: the editor still holds the pre-deletion copy; saving it records `restore`.
+        val cat = store.createCategory(repo.key, "Timers")
+        val draft = Feature(userId = repo.userId, repoId = repo.id, categoryId = cat.id, title = "Draft")
+        store.save(draft, "Timers")
+        val created = eventHead(SYNC_FEATURE, draft.id)
+        assertEquals("create", created.operation)
+        store.delete(listOf(db.dao().feature(draft.id)!!))
+        val deletion = eventHead(SYNC_FEATURE, draft.id)
+        assertEquals("delete", deletion.operation)
+        assertEquals(listOf(created.eventId), deletion.parents)
+        store.save(draft, "Timers")
+        val restored = eventHead(SYNC_FEATURE, draft.id)
+        assertEquals("restore", restored.operation)
+        assertEquals(listOf(deletion.eventId), restored.parents)
+        assertFalse(restored.deleted)
+        assertNotNull(db.dao().feature(draft.id))
+        assertJournalClear("stale-editor save")
+        db.close(); open()
+        assertEquals(restored, eventHead(SYNC_FEATURE, draft.id))
+    }
+
+    @Test fun aWrapperAroundARecordingMethodRecordsExactlyOnce() = runBlocking {
+        // ID5: the explicit wrapper joins the store's own coordinator instead of double-recording.
+        val cat = store.createCategory(repo.key, "Timers")
+        val before = eventCount()
+        SyncEventRecorder(db).local(setOf(repo.userId)) { store.rename(cat, "Timing") }
+        assertEquals(before + 1, eventCount())
+        val head = eventHead(SYNC_CATEGORY, cat.id)
+        assertEquals("edit", head.operation)
+        assertEquals(1, db.syncEventDao().heads(repo.userId, repo.id, SYNC_CATEGORY, head.logicalId).size)
+        assertJournalClear("wrapped rename")
+    }
+
+    @Test fun failureMidwayThroughCategoryMergeOrFeatureDeleteRollsBackEveryRow() = runBlocking {
+        // AT5: injected failure after the feature moves but before the tombstone lands.
+        val cat1 = store.createCategory(repo.key, "Timers")
+        val cat2 = store.createCategory(repo.key, "Later")
+        val moving = Feature(userId = repo.userId, repoId = repo.id, categoryId = cat2.id, title = "Moving")
+        store.save(moving, "Later")
+        store.save(Feature(userId = repo.userId, repoId = repo.id, categoryId = cat1.id, title = "Staying"), "Timers")
+        store.saveBug(Bug(userId = repo.userId, repoId = repo.id, title = "Linker", linkedItemId = moving.id))
+        fun rows() = listOf(
+            db.dao().categories(repo.userId).first(),
+            db.dao().features(repo.userId).first(),
+            db.dao().bugs(repo.userId).first(),
+            db.syncEventDao().allJournalEntries())
+        val beforeRows = rows()
+        val beforeEvents = eventCount()
+        val writer = db.openHelper.writableDatabase
+        writer.execSQL("CREATE TRIGGER fail_midway BEFORE INSERT ON sync_tombstones BEGIN SELECT RAISE(ABORT, 'injected'); END")
+        try {
+            assertTrue(runCatching { store.merge(cat2, cat1) }.isFailure)
+            assertEquals("merge rolled back", beforeRows, rows())
+            assertEquals("merge added no events", beforeEvents, eventCount())
+            assertEquals(cat2.id, db.dao().feature(moving.id)!!.categoryId)
+            // The same injection midway through a delete: links cleared, then the tombstone aborts.
+            assertTrue(runCatching { store.delete(listOf(db.dao().feature(moving.id)!!)) }.isFailure)
+            assertEquals("delete rolled back", beforeRows, rows())
+            assertEquals("delete added no events", beforeEvents, eventCount())
+            assertNotNull(db.dao().feature(moving.id))
+        } finally {
+            writer.execSQL("DROP TRIGGER IF EXISTS fail_midway")
+        }
+        // Without the injection both multi-record operations complete and record.
+        store.merge(cat2, cat1)
+        assertNull(db.syncDao().categoryById(cat2.id))
+        assertEquals(cat1.id, db.dao().feature(moving.id)!!.categoryId)
+        assertEquals("delete", eventHead(SYNC_CATEGORY, cat2.id).operation)
+        assertEquals("edit", eventHead(SYNC_FEATURE, moving.id).operation)
+        store.delete(listOf(db.dao().feature(moving.id)!!))
+        assertNull(db.dao().feature(moving.id))
+        assertJournalClear("recovered merge and delete")
+    }
+
+    @Test fun sampleExportPreferencesAndSignInRecordNothing() = runBlocking {
+        // MP8: auxiliary paths stay out of the event log and the journal.
+        store.createCategory(repo.key, "Timers")
+        db.dao().saveUser(User(repo.userId, "team", null))
+        db.dao().saveRepos(listOf(repo))
+        val seeded = eventCount()
+        store.sample()
+        assertEquals("sample recorded nothing", seeded, eventCount())
+        assertJournalClear("sample")
+        authorization.includePulls(true)
+        assertEquals("preferences recorded nothing", seeded, eventCount())
+        authorization.account(repo.userId)
+        assertEquals("sign-in bookkeeping recorded nothing", seeded, eventCount())
+        val pkg = DeviceSyncService(db).exportPackage(repo.userId)
+        assertTrue("export carries the workspace", pkg.records.isNotEmpty())
+        assertEquals("export recorded nothing", seeded, eventCount())
+        assertJournalClear("export")
+    }
+
 }
