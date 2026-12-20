@@ -253,7 +253,7 @@ class SyncEventRecorderTest {
             store.rename(db.syncDao().categoryById("lg1-cat")!!, "Edited here")
             runBlocking {
                 otherDb.withTransaction {
-                    otherDb.syncDao().saveCategory(same.copy(name = "Edited there", nameKey = "Add:edited there"))
+                    otherDb.dao().saveCategory(same.copy(name = "Edited there", nameKey = "Add:edited there"))
                 }
                 SyncEventRecorder(otherDb).local(setOf(USER)) { }
             }
@@ -300,7 +300,7 @@ class SyncEventRecorderTest {
             dao.upsertAlignment(SyncRecordAlignmentRow(USER, REPO, SYNC_CATEGORY, "lg2-cat",
                 random, edit.eventId, encodeExpectedHeads(setOf(edit.eventId)), null))
             // An unrecorded write: the journal trigger fires without the coordinator running.
-            db.syncDao().saveCategory(row.copy(name = "Edited", nameKey = "Add:edited"))
+            db.dao().saveCategory(row.copy(name = "Edited", nameKey = "Add:edited"))
         }
         return random to edit.eventId
     }
@@ -317,7 +317,7 @@ class SyncEventRecorderTest {
         // The seal now names the deterministic identity and its own zero-parent boundary.
         assertEquals(target, seal.logicalId)
         assertNull(seal.reason)
-        val boundary = StoredWireEventCodec.load(dao.event(seal.eventId)!!, dao.parents(seal.eventId))
+        val boundary = StoredWireEventCodec.load(dao.event(seal.eventId!!)!!, dao.parents(seal.eventId!!))
         assertEquals("checkpoint", boundary.operation)
         assertTrue(boundary.parents.isEmpty())
         assertFalse(boundary.deleted)
