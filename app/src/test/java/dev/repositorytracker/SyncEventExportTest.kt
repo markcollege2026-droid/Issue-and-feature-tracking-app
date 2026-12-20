@@ -6,6 +6,7 @@ import androidx.room.Room
 import androidx.room.withTransaction
 import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -107,7 +108,7 @@ class SyncEventExportTest {
      * per-record checks (when the graph is absent) and the encode consistency gate
      * (when it is present but unusable). Returns null when both would pass.
      */
-    private fun diagnose(pkg: SyncPackage): String? {
+    private suspend fun diagnose(pkg: SyncPackage): String? {
         val eventDao = db.syncEventDao()
         if (pkg.eventGraph == null) {
             for (envelope in pkg.records + pkg.tombstones) {
