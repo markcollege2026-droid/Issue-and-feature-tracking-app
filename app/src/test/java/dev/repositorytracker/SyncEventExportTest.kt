@@ -1,19 +1,98 @@
 package dev.repositorytracker
 
+import android.app.Application
+import android.content.Context
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.runBlocking
+import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Before
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
 /**
- * P3 capacity measurement (plan section F6, first step before any export wiring): encode
- * synthetic workspaces at realistic and illustration scale and record events, edges, bytes
- * and encode time against the codec limits (10,000 events, 50,000 edges, 16 MiB).
+ * P3 capacity measurement (plan section F6, first step before any export wiring) and the
+ * EX1–EX9 export matrix: schema-3 files with full ancestry, the schema-2 compatibility
+ * export, round-trip determinism, the consistency gate, and safe over-limit refusal (D4-5).
  *
- * The final assertions document the measured headroom; the deliberate beacon at the end of
- * the first measurement run made the exact numbers visible in the Actions annotations
- * before any export code was written (replaced by the green bounds in the wiring commit).
+ * The capacity numbers were surfaced through the Actions annotations by the deliberate
+ * beacon in the first measurement run; the green bounds below document the measured
+ * headroom and keep the suite honest.
  */
+@RunWith(RobolectricTestRunner::class)
+@Config(application = Application::class, sdk = [34])
 class SyncEventExportTest {
+    private val context get() = ApplicationProvider.getApplicationContext<Context>()
+    private val name = "sync-event-export-test.db"
+    private lateinit var db: TrackerDatabase
+    private lateinit var sync: DeviceSyncService
+
+    @Before fun setup() {
+        context.deleteDatabase(name)
+        db = Room.databaseBuilder(context, TrackerDatabase::class.java, name)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5,
+                MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
+            .build()
+        sync = DeviceSyncService(db)
+    }
+
+    @After fun teardown() {
+        db.close()
+        context.deleteDatabase(name)
+    }
+
+    private suspend fun seedCategory(id: String, name: String) {
+        db.dao().saveCategory(Category(id = id, userId = USER, repoId = REPO, name = name,
+            nameKey = "Add:$id"))
+        SyncEventRecorder(db).local(setOf(USER)) { }
+    }
+
+    /** A feature whose history was built directly: [edits] edits over one create, then sealed. */
+    private suspend fun seedFeatureChain(id: String, edits: Int, notes: String = "note") {
+        val feature = Feature(id = id, userId = USER, repoId = REPO, title = "Chain $id",
+            categoryId = "cat-1", notes = notes, sortOrder = 1, createdAt = 100, updatedAt = 100)
+        db.dao().saveFeatures(listOf(feature))
+        val logical = logicalIdFor(RecordKey(USER, REPO, SYNC_FEATURE, id))
+        val payload = payloadJsonOf(SYNC_FEATURE, canonicalPayloadJson(SYNC_FEATURE, feature))
+        val hash = SyncPackageV3Codec.payloadHash(payload)
+        val source = WireSource(USER, REPO, SYNC_FEATURE, id)
+        db.withTransaction {
+            val eventDao = db.syncEventDao()
+            eventDao.insertLogicalIdentity(SyncLogicalIdentityRow(USER, REPO, SYNC_FEATURE, logical, now()))
+            eventDao.insertSourceIdentity(SyncSourceIdentityRow(USER, REPO, SYNC_FEATURE, id, logical))
+            eventDao.insertProjection(SyncProjectionRow(USER, REPO, SYNC_FEATURE, logical, id))
+            var previous: WireEvent? = null
+            for (j in 0..edits) {
+                val event = WireEvent(uuid(), source, logical,
+                    if (previous == null) "create" else "edit",
+                    previous?.let { listOf(it.eventId) } ?: emptyList(), false, payload, hash,
+                    "device", 1_000L + j, false)
+                if (previous == null) recorder().persist(event, false)
+                else recorder().persist(event, false, previous)
+                previous?.let { eventDao.deleteHead(USER, REPO, SYNC_FEATURE, id, it.eventId) }
+                eventDao.insertEventHead(SyncEventHeadRow(USER, REPO, SYNC_FEATURE, logical, event.eventId))
+                previous = event
+            }
+            val shown = previous!!.eventId
+            eventDao.upsertAlignment(SyncRecordAlignmentRow(USER, REPO, SYNC_FEATURE, id,
+                logical, shown, encodeExpectedHeads(setOf(shown)), null))
+        }
+    }
+
+    private fun recorder() = SyncEventRecorder(db)
+
+    private fun eventCount(): Int = db.openHelper.readableDatabase
+        .query("SELECT COUNT(*) FROM sync_events").use { it.moveToFirst(); it.getInt(0) }
+
+    // ---------------------------------------------------------------- capacity (F6)
 
     private fun feature(id: String, seed: Int, notesLength: Int) = Feature(
         id = id, userId = 10, repoId = 42,
@@ -80,10 +159,140 @@ class SyncEventExportTest {
         val fat = measure("stress(500x20, ~2.5KB payload)", 500, 20, 1_500)
         val limits = "limits: events=$SYNC_V3_MAX_EVENTS edges=$SYNC_V3_MAX_EDGES " +
             "bytes=$SYNC_MAX_PACKAGE_BYTES"
-        val report = listOf(moderate.report, illustration.report, fat.report, limits)
-            .joinToString("\n")
-        // Measurement beacon (F6: report before wiring). The green bounds that replace this
-        // line after the numbers are captured assert the headroom directly.
-        assertEquals(report, "capacity-report-read-from-annotations")
+        // Green bounds (measured headroom, F6): both ordinary scales encode within every
+        // codec limit; the stress case is allowed to refuse — never to truncate.
+        assertTrue("moderate must fit: ${moderate.report}",
+            moderate.bytes!! <= SYNC_MAX_PACKAGE_BYTES &&
+                moderate.events <= SYNC_V3_MAX_EVENTS && moderate.edges <= SYNC_V3_MAX_EDGES)
+        assertTrue("illustration must fit: ${illustration.report}",
+            illustration.bytes!! <= SYNC_MAX_PACKAGE_BYTES &&
+                illustration.events <= SYNC_V3_MAX_EVENTS && illustration.edges <= SYNC_V3_MAX_EDGES)
+        assertTrue("stress case must fit or refuse safely: ${fat.report} $limits",
+            fat.bytes?.let { it <= SYNC_MAX_PACKAGE_BYTES } ?: fat.rejection != null)
+    }
+
+    // ---------------------------------------------------------------- EX1–EX9
+
+    @Test fun ex1DefaultExportCarriesTheEventGraphAsASchema3File() = runBlocking {
+        seedCategory("ex1-cat", "One")
+        val pkg = sync.exportPackage(USER)
+        val graph = pkg.eventGraph
+        assertNotNull("default export carries a graph (D4-1)", graph)
+        assertTrue(graph!!.events.isNotEmpty())
+        assertEquals(1, graph.heads.size)
+        val text = SyncPackageCodec.encode(pkg)
+        assertTrue("the file is schema 3",
+            SyncPackageV3Codec.decodeAny(text.toByteArray()) is DecodedSyncPackage.Events)
+        val decoded = SyncPackageCodec.decode(text)
+        assertNotNull(decoded.eventGraph)
+        assertEquals(1, decoded.records.size)
+        assertEquals(pkg.records.single().recordId, decoded.records.single().recordId)
+    }
+
+    @Test fun ex2ExportedGraphIsConsistentWithItsRecords() = runBlocking {
+        seedCategory("ex2-cat", "One")
+        val pkg = sync.exportPackage(USER)
+        assertTrue("a fresh export takes the event path", eventPathUsable(pkg))
+        // Dropping the head breaks the source-set/payload agreement: the gate refuses.
+        val graph = pkg.eventGraph!!
+        assertFalse(eventPathUsable(pkg.copy(eventGraph = graph.copy(heads = emptyList()))))
+        // Without a graph there is no event path at all.
+        assertFalse(eventPathUsable(pkg.copy(eventGraph = null)))
+    }
+
+    @Test fun ex3LegacyExportCarriesNoGraphAndStaysSchema2() = runBlocking {
+        seedCategory("ex3-cat", "One")
+        val legacy = sync.exportLegacyPackage(USER)
+        assertNull(legacy.eventGraph)
+        assertEquals(SYNC_SCHEMA_VERSION, legacy.schemaVersion)
+        assertTrue(legacy.records.isNotEmpty())
+        val text = SyncPackageCodec.encode(legacy)
+        assertTrue(SyncPackageV3Codec.decodeAny(text.toByteArray()) is DecodedSyncPackage.Legacy)
+        assertTrue(SyncPackageCodec.decode(text).eventGraph == null)
+    }
+
+    @Test fun ex4Schema3RoundTripIsCanonicalAndStable() = runBlocking {
+        seedCategory("ex4-cat", "One")
+        val pkg = sync.exportPackage(USER)
+        val text = SyncPackageCodec.encode(pkg)
+        val decoded = SyncPackageCodec.decode(text)
+        assertEquals("canonical round trip", text, SyncPackageCodec.encode(decoded))
+        assertEquals("digest is deterministic",
+            syncContentHash(text), syncContentHash(SyncPackageCodec.encode(decoded)))
+        assertEquals(pkg.records.map { it.recordId }, decoded.records.map { it.recordId })
+        assertEquals(pkg.tombstones.size, decoded.tombstones.size)
+    }
+
+    @Test fun ex5MismatchedRecordsAndGraphRefuseTheEventPath() = runBlocking {
+        seedCategory("ex5-cat", "One")
+        val pkg = sync.exportPackage(USER)
+        // A record the graph does not know about: source sets differ, so schema-2 fallback.
+        val extra = pkg.records.single().copy(recordId = "some-other-record")
+        assertFalse(eventPathUsable(pkg.copy(records = pkg.records + extra)))
+        // The same package without its records list entirely.
+        assertFalse(eventPathUsable(pkg.copy(records = emptyList(), tombstones = emptyList())))
+    }
+
+    @Test fun ex6EmptyWorkspaceExportsAndRoundTrips() = runBlocking {
+        val pkg = sync.exportPackage(USER)
+        assertTrue(pkg.records.isEmpty())
+        assertTrue(pkg.tombstones.isEmpty())
+        // Nothing to prove ancestry for: an empty graph still round-trips losslessly.
+        assertNotNull(pkg.eventGraph)
+        val decoded = SyncPackageCodec.decode(SyncPackageCodec.encode(pkg))
+        assertTrue(decoded.records.isEmpty())
+        assertNotNull(decoded.eventGraph)
+        assertTrue(eventPathUsable(decoded))
+    }
+
+    @Test fun ex7OverLimitExportFailsSafelyAndChangesNothing() = runBlocking {
+        // ~120 events with a ~160KB payload each push the schema-3 file past 16 MiB.
+        seedFeatureChain("ex7-chain", edits = 119, notes = "x".repeat(160_000))
+        val before = eventCount()
+        val featureBefore = db.dao().feature("ex7-chain")
+        try {
+            sync.exportPackage(USER)
+            fail("expected the over-limit export to refuse")
+        } catch (e: UserError) {
+            assertTrue("message points at the legacy export: ${e.message}",
+                e.message!!.contains("legacy"))
+            assertTrue("message states nothing changed: ${e.message}",
+                e.message!!.contains("Nothing was changed"))
+        }
+        assertEquals("the refused export changed no events", before, eventCount())
+        assertEquals("the refused export changed no rows", featureBefore, db.dao().feature("ex7-chain"))
+    }
+
+    @Test fun ex8FullAncestryShipsEveryEditOfA200EventRecord() = runBlocking {
+        seedFeatureChain("ex8-chain", edits = 199)
+        val pkg = sync.exportPackage(USER)
+        val graph = pkg.eventGraph!!
+        val forRecord = graph.events.filter { it.source.sourceId == "ex8-chain" }
+        assertEquals("create + 199 edits, full ancestry", 200, forRecord.size)
+        assertTrue("the root create ships", forRecord.any { it.parents.isEmpty() && it.operation == "create" })
+        assertEquals(1, graph.heads.size)
+        val decoded = SyncPackageCodec.decode(SyncPackageCodec.encode(pkg))
+        assertEquals(200, decoded.eventGraph!!.events.count { it.source.sourceId == "ex8-chain" })
+        assertTrue(eventPathUsable(decoded))
+    }
+
+    @Test fun ex9LegacyExportStillWorksWhenSchema3IsRefused() = runBlocking {
+        seedFeatureChain("ex9-chain", edits = 119, notes = "x".repeat(160_000))
+        try {
+            sync.exportPackage(USER)
+            fail("expected the over-limit export to refuse")
+        } catch (e: UserError) {
+            // The compatibility export is the documented escape hatch (D4-5).
+        }
+        val legacy = sync.exportLegacyPackage(USER)
+        assertNull(legacy.eventGraph)
+        assertEquals(1, legacy.records.size)
+        assertTrue(SyncPackageV3Codec.decodeAny(SyncPackageCodec.encode(legacy).toByteArray())
+            is DecodedSyncPackage.Legacy)
+    }
+
+    companion object {
+        const val USER = 10L
+        const val REPO = 42L
     }
 }

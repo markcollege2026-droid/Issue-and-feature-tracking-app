@@ -4,6 +4,8 @@ import androidx.room.withTransaction
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.json.Json
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -169,7 +171,26 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
      */
     suspend fun exportPackage(userId: Long, createdAt: Long = now()): SyncPackage {
         if (userId <= 0) throw UserError("Connect a GitHub account before exporting a sync package. The sample workspace stays on this device.")
-        return db.withTransaction {
+        // Baseline first (plan 5.1): a graph needs a sealed frontier for every record.
+        return eventRecorder.local(setOf(userId)) {
+            if (db.inTransaction()) buildExportLocked(userId, createdAt, withGraph = true)
+            else db.withTransaction { buildExportLocked(userId, createdAt, withGraph = true) }
+        }
+    }
+
+    /**
+     * Schema-2 compatibility export (D4-1): records and tombstones exactly as Stage 3 built
+     * them — no event graph, so the file stays readable by older installations. This is the
+     * export the over-limit message points at; it succeeds whenever Stage 3's export did.
+     */
+    suspend fun exportLegacyPackage(userId: Long, createdAt: Long = now()): SyncPackage {
+        if (userId <= 0) throw UserError("Connect a GitHub account before exporting a sync package. The sample workspace stays on this device.")
+        return if (db.inTransaction()) buildExportLocked(userId, createdAt, withGraph = false)
+        else db.withTransaction { buildExportLocked(userId, createdAt, withGraph = false) }
+    }
+
+    /** Builds the export inside a transaction: its caller's, or one it opens itself. */
+    private suspend fun buildExportLocked(userId: Long, createdAt: Long, withGraph: Boolean): SyncPackage {
             val deviceId = recorder.deviceId()
             repairMetasLocked(userId, createdAt)
             val categories = dao.categories(userId).first()
@@ -205,12 +226,122 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
                 reposById[repoId]?.let { SyncRepoRef(repoId, it.owner, it.name, it.url) }
                     ?: SyncRepoRef(repoId)
             }
-            val pkg = SyncPackage(SYNC_FORMAT, uuid(), SYNC_SCHEMA_VERSION, createdAt, deviceId, userId,
+            val base = SyncPackage(SYNC_FORMAT, uuid(), SYNC_SCHEMA_VERSION, createdAt, deviceId, userId,
                 repositories,
                 records.sortedWith(compareBy({ it.recordType }, { it.recordId })),
                 tombstones.sortedWith(compareBy({ it.recordType }, { it.recordId })))
+            if (!withGraph) {
+                SyncPackageCodec.validate(base)
+                return base
+            }
+            // D4-1: attach full ancestry only when every record has a usable sealed frontier;
+            // otherwise the package degrades to schema 2 instead of losing any record.
+            val graph = eventGraphLocked(base)
+            if (graph == null) {
+                SyncPackageCodec.validate(base)
+                return base
+            }
+            val pkg = base.copy(eventGraph = graph)
+            checkGraphCapacity(pkg)
+            return pkg
+    }
+
+    /**
+     * Full-ancestry graph for [pkg]'s records (plan 5.1): every sealed record contributes its
+     * frontier plus all ancestors reachable in storage, and a parent row that is missing is an
+     * explicit external boundary. Returns null when any record's seal is unusable or its shown
+     * state does not match its envelope — the caller then exports plain schema 2 (D4-1).
+     */
+    private suspend fun eventGraphLocked(pkg: SyncPackage): SyncPackageV3? {
+        val eventDao = db.syncEventDao()
+        val shipped = mutableListOf<WireEvent>()
+        val heads = mutableListOf<WireHead>()
+        val external = LinkedHashMap<String, WireExternalEvent>()
+        val included = mutableSetOf<String>()
+        for (envelope in pkg.records + pkg.tombstones) {
+            val source = WireSource(envelope.gitHubUserId, envelope.gitHubRepositoryId,
+                envelope.recordType, envelope.recordId)
+            val seal = eventDao.alignment(source.userId, source.repoId, source.recordType,
+                source.sourceId) ?: return null
+            val logical = seal.logicalId ?: return null
+            val shownId = seal.eventId ?: return null
+            if (seal.reason != null) return null
+            val frontier = try {
+                Json.decodeFromString<List<String>>(seal.expectedHeads).toSet()
+            } catch (e: Exception) {
+                return null
+            }
+            if (frontier.isEmpty() || shownId !in frontier) return null
+            val stored = eventDao.heads(source.userId, source.repoId, source.recordType, logical)
+                .map { it.eventId }.toSet()
+            if (stored != frontier) return null
+            val shown = loadWireEvent(shownId) ?: return null
+            if (shown.source != source || shown.logicalId != logical ||
+                shown.deleted != envelope.deleted
+            ) return null
+            val payload = envelope.payload ?: return null
+            try {
+                if (SyncPackageV3Codec.canonicalPayload(shown.payload) !=
+                    SyncPackageV3Codec.canonicalPayload(payload)
+                ) return null
+            } catch (e: SyncRejectException) {
+                return null
+            }
+            val stack = ArrayDeque<String>()
+            for (id in frontier) if (id !in included) stack.addLast(id)
+            while (stack.isNotEmpty()) {
+                val id = stack.removeLast()
+                if (!included.add(id)) continue
+                val wire = loadWireEvent(id) ?: return null
+                if (wire.source != source || wire.logicalId != logical) return null
+                shipped += wire
+                for (parent in wire.parents) {
+                    if (eventDao.event(parent) != null) {
+                        stack.addLast(parent)
+                    } else if (parent !in external) {
+                        external[parent] = WireExternalEvent(parent, wire.source, wire.logicalId)
+                    }
+                }
+            }
+            heads += WireHead(logical, shownId)
+            for (id in frontier.sorted()) if (id != shownId) heads += WireHead(logical, id)
+        }
+        return SyncPackageV3(SYNC_FORMAT, SYNC_EVENT_SCHEMA_VERSION, pkg.packageId,
+            pkg.sourceDeviceId, pkg.gitHubUserId, pkg.createdAt,
+            pkg.repositories.map { it.repoId }.distinct(), shipped,
+            external.values.toList(), heads, emptyList())
+    }
+
+    private suspend fun loadWireEvent(eventId: String): WireEvent? {
+        val eventDao = db.syncEventDao()
+        val row = eventDao.event(eventId) ?: return null
+        return try {
+            StoredWireEventCodec.load(row, eventDao.parents(eventId))
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * F6/D4-5: a workspace whose full history would exceed the codec limits fails safely —
+     * nothing is truncated, nothing is changed — and points at the compatibility export.
+     */
+    private fun checkGraphCapacity(pkg: SyncPackage) {
+        val graph = pkg.eventGraph ?: return
+        val edges = graph.events.sumOf { it.parents.size }
+        if (graph.events.size > SYNC_V3_MAX_EVENTS || edges > SYNC_V3_MAX_EDGES) {
+            throw UserError("This workspace's full sync history (${graph.events.size} events, " +
+                "$edges edges) exceeds the safe package limits ($SYNC_V3_MAX_EVENTS events, " +
+                "$SYNC_V3_MAX_EDGES edges). Nothing was changed. " +
+                "Export the compatibility (legacy) package instead.")
+        }
+        try {
             SyncPackageCodec.validate(pkg)
-            pkg
+            SyncPackageCodec.encode(pkg)
+        } catch (e: SyncRejectException) {
+            throw UserError("This workspace's full sync history could not be packaged " +
+                "(${e.message ?: "it is too large"}). Nothing was changed. " +
+                "Export the compatibility (legacy) package instead.")
         }
     }
 

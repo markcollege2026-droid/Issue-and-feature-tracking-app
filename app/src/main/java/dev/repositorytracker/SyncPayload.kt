@@ -1,6 +1,7 @@
 package dev.repositorytracker
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -74,7 +75,12 @@ data class SyncPackage(
     val sourceDeviceId: String, val gitHubUserId: Long,
     val repositories: List<SyncRepoRef> = emptyList(),
     val records: List<SyncEnvelope> = emptyList(),
-    val tombstones: List<SyncEnvelope> = emptyList()
+    val tombstones: List<SyncEnvelope> = emptyList(),
+    /**
+     * Full event ancestry carried by schema-3 files (plan D4-1). In memory only: the schema-2
+     * wire form never contains it, and files with a graph are written as schema-3 documents.
+     */
+    @Transient val eventGraph: SyncPackageV3? = null,
 )
 
 /** Strict, deterministic JSON used for canonical payloads and hashes. */
@@ -155,7 +161,17 @@ fun syncConflictKey(recordType: String, recordId: String, localHash: String, rem
     syncContentHash("$recordType|$recordId|$localHash|$remoteHash|$localDeleted|$remoteDeleted")
 
 object SyncPackageCodec {
-    fun encode(pkg: SyncPackage): String = syncJson.encodeToString(pkg)
+    /**
+     * D4-1: a package that carries its event graph is written as a schema-3 file — the graph
+     * is the wire document, with this package's identity fields authoritative over its own
+     * copy. Without a graph the schema-2 encoding is byte-for-byte what Stage 3 produced.
+     */
+    fun encode(pkg: SyncPackage): String {
+        val graph = pkg.eventGraph ?: return syncJson.encodeToString(pkg)
+        return SyncPackageV3Codec.encode(graph.copy(
+            packageId = pkg.packageId, sourceDeviceId = pkg.sourceDeviceId,
+            gitHubUserId = pkg.gitHubUserId, createdAt = pkg.createdAt))
+    }
 
     /**
      * Parses and fully validates a package without touching any database. Throws
@@ -167,6 +183,11 @@ object SyncPackageCodec {
             throw SyncRejectException("This sync package is too large to import safely.")
         }
         rejectCredentialMaterial(text)
+        if (rootSchemaVersion(text) == SYNC_EVENT_SCHEMA_VERSION) {
+            val pkg = fromEventGraph(SyncPackageV3Codec.decode(text))
+            validate(pkg)
+            return pkg
+        }
         val pkg = try {
             syncJson.decodeFromString<SyncPackage>(text)
         } catch (e: Exception) {
@@ -175,6 +196,12 @@ object SyncPackageCodec {
         validate(pkg)
         return pkg
     }
+
+    /** Canonical files carry the header first; anything unreadable follows the legacy path. */
+    private fun rootSchemaVersion(text: String): Int? =
+        Regex(""""schemaVersion"\s*:\s*(\d+)""")
+            .find(text.substring(0, minOf(text.length, 512)))
+            ?.groupValues?.get(1)?.toIntOrNull()
 
     fun decodeBytes(bytes: ByteArray): SyncPackage {
         if (bytes.size > SYNC_MAX_PACKAGE_BYTES) {
@@ -255,6 +282,7 @@ object SyncPackageCodec {
             // Natural keys are unique among live rows only. Historical tombstones may
             // share a former category name or tracked issue with a later new identity.
         }
+        pkg.eventGraph?.let { SyncPackageV3Codec.validate(it) }
         val encoded = syncJson.encodeToString(pkg)
         if (encoded.toByteArray(Charsets.UTF_8).size > SYNC_MAX_PACKAGE_BYTES) {
             throw SyncRejectException("This sync package is too large to export or import safely.")
@@ -361,6 +389,49 @@ object SyncPackageCodec {
         if (envelope.contentHash != syncContentHash(canonical)) {
             throw SyncRejectException("This sync package failed its integrity check and was rejected without changes.")
         }
+    }
+
+    /**
+     * A schema-3 file carries events instead of record envelopes (D4-1). Rebuild the schema-2
+     * view from each logical identity's first declared head — the exporter puts the shown head
+     * first — so the derived records and the graph describe exactly the same state.
+     */
+    fun fromEventGraph(graph: SyncPackageV3): SyncPackage {
+        val eventsById = graph.events.associateBy { it.eventId }
+        val records = mutableListOf<SyncEnvelope>()
+        val tombstones = mutableListOf<SyncEnvelope>()
+        val seenLogical = mutableSetOf<String>()
+        for (head in graph.heads) {
+            if (!seenLogical.add(head.logicalId)) continue
+            val shown = eventsById[head.eventId]
+                ?: throw SyncRejectException("This sync package declares a head without its event.")
+            val source = shown.source
+            val canonical = try {
+                when (source.recordType) {
+                    SYNC_CATEGORY -> categoryPayloadJson(decodeCategoryPayload(shown.payload))
+                    SYNC_FEATURE -> featurePayloadJson(decodeFeaturePayload(shown.payload))
+                    SYNC_BUG -> bugPayloadJson(decodeBugPayload(shown.payload))
+                    else -> throw SyncRejectException("This sync package contains an unknown record type.")
+                }
+            } catch (e: SyncRejectException) {
+                throw e
+            } catch (e: Exception) {
+                throw SyncRejectException("This sync package contains a malformed record.")
+            }
+            val envelope = SyncEnvelope(SYNC_SCHEMA_VERSION, source.recordType, source.sourceId,
+                source.userId, source.repoId, revision = 1, baseRevision = 0, baseHash = null,
+                contentHash = syncContentHash(canonical), modifiedAt = shown.createdAt,
+                originDeviceId = shown.originDeviceId, deleted = shown.deleted,
+                payload = shown.payload, previousHash = null, previousRevision = 0,
+                ancestorHashes = emptyList())
+            if (shown.deleted) tombstones += envelope else records += envelope
+        }
+        return SyncPackage(SYNC_FORMAT, graph.packageId, SYNC_SCHEMA_VERSION, graph.createdAt,
+            graph.sourceDeviceId, graph.gitHubUserId,
+            repositories = graph.repositoryIds.map { SyncRepoRef(it) },
+            records = records.sortedWith(compareBy({ it.recordType }, { it.recordId })),
+            tombstones = tombstones.sortedWith(compareBy({ it.recordType }, { it.recordId })),
+            eventGraph = graph)
     }
 
     private fun checkTextLengths(vararg values: String) {

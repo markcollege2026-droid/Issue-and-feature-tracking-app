@@ -120,3 +120,41 @@ internal object SyncEventGraph {
         return FrontierRelation.UNKNOWN
     }
 }
+
+/**
+ * The plan section 5.2 gate for taking the event path: the package's records and its graph
+ * must describe exactly the same state — the same source sets, and every envelope equal to
+ * one of its source's heads (same canonical payload and live/deleted flag). Anything else
+ * falls back to the schema-2 planner with byte-identical behaviour.
+ */
+internal fun eventPathUsable(pkg: SyncPackage): Boolean {
+    val graph = pkg.eventGraph ?: return false
+    val eventsById = graph.events.associateBy { it.eventId }
+    val headsBySource = mutableMapOf<WireSource, MutableList<WireHead>>()
+    for (head in graph.heads) {
+        val event = eventsById[head.eventId] ?: return false
+        if (event.logicalId != head.logicalId) return false
+        headsBySource.getOrPut(event.source) { mutableListOf() } += head
+    }
+    val envelopes = pkg.records + pkg.tombstones
+    val envelopeSources = mutableSetOf<WireSource>()
+    for (envelope in envelopes) {
+        val source = WireSource(envelope.gitHubUserId, envelope.gitHubRepositoryId,
+            envelope.recordType, envelope.recordId)
+        if (!envelopeSources.add(source)) return false
+        val heads = headsBySource[source] ?: return false
+        val payload = envelope.payload ?: return false
+        val matches = heads.any { head ->
+            val event = eventsById[head.eventId] ?: return@any false
+            if (event.deleted != envelope.deleted) return@any false
+            try {
+                SyncPackageV3Codec.canonicalPayload(event.payload) ==
+                    SyncPackageV3Codec.canonicalPayload(payload)
+            } catch (e: SyncRejectException) {
+                false
+            }
+        }
+        if (!matches) return false
+    }
+    return headsBySource.keys == envelopeSources
+}
