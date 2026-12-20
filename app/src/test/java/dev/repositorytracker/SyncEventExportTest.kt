@@ -129,8 +129,7 @@ class SyncEventExportTest {
                     envelope.recordType, seal.logicalId).map { it.eventId }.toSet()
                 if (stored != frontier) return "frontier drift for ${envelope.recordId}: stored=$stored frontier=$frontier"
                 val payload = envelope.payload ?: return "no envelope payload for ${envelope.recordId}"
-                if (SyncPackageV3Codec.canonicalPayload(shown.payload) !=
-                    SyncPackageV3Codec.canonicalPayload(payload))
+                if (SyncPackageV3Codec.payloadHash(payload) != shown.payloadDigest)
                     return "envelope payload != shown state for ${envelope.recordId}"
             }
             return "graph is null for another reason"
