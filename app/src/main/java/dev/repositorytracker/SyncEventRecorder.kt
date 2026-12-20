@@ -1,6 +1,7 @@
 package dev.repositorytracker
 
 import androidx.room.withTransaction
+import java.security.MessageDigest
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
@@ -9,6 +10,18 @@ import kotlinx.serialization.json.Json
 
 /** A canonical record key: account, repository, record type and local record ID. */
 internal data class RecordKey(val user: Long, val repo: Long, val type: String, val id: String)
+
+/**
+ * Deterministic logical identity for a scoped source record (plan section 4.F1, D4-2): every
+ * installation that baselines the same (account, repository, type, source ID) triple derives the
+ * same logical ID, so two devices that already synchronized by schema 2 can be joined by later
+ * events. This is an identity claim about the scoped source key only — never about content or
+ * ancestry. The SHA-256 hex form satisfies the schema-3 identifier rules (64 characters).
+ */
+internal fun logicalIdFor(key: RecordKey): String =
+    MessageDigest.getInstance("SHA-256")
+        .digest("${key.user}:${key.repo}:${key.type}:${key.id}".toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
 
 /**
  * Why a coordinator transaction is running. [Local] is an ordinary workspace operation.
@@ -177,6 +190,72 @@ internal class SyncEventRecorder(private val db: TrackerDatabase) {
                     }
                 }
             }
+            // Rebind step (plan P1, D4-6): a seal written by an earlier build under a random
+            // logical identity gets a gap boundary under the deterministic identity. The old
+            // lineage's events, edges and heads stay stored; the seal alone excludes them from
+            // the record's frontier. Runs after the journal loop so a pending write is settled
+            // under the old seal first, then the whole record moves in one boundary.
+            rebindToDeterministic(user, device)
+        }
+    }
+
+    /**
+     * Move a seal that points at a foreign (pre-D4-2 random) logical identity onto
+     * [logicalIdFor]. Nothing is deleted (I4): the deterministic logical gets one zero-parent
+     * gap boundary holding the current row, the projection row is repointed, and the old
+     * lineage's heads remain stored under the old logical identity where the seal no longer
+     * looks. A payload that cannot be encoded yet leaves the old seal untouched so the next
+     * coordinator run retries; a faulted seal is never rewritten.
+     */
+    private suspend fun rebindToDeterministic(user: Long, device: String) {
+        for (seal in events.alignmentsForUser(user)) {
+            if (seal.logicalId == null || seal.eventId == null) continue
+            if (seal.reason?.startsWith(FAULTED_PREFIX) == true) continue
+            val key = RecordKey(seal.userId, seal.repoId, seal.recordType, seal.recordId)
+            if (key.repo <= 0) continue
+            val target = logicalIdFor(key)
+            if (seal.logicalId == target) continue
+            rebindSeal(key, seal, target, device)
+        }
+    }
+
+    private suspend fun rebindSeal(key: RecordKey, seal: SyncRecordAlignmentRow, logical: String, device: String) {
+        val state = currentState(key) ?: return
+        try {
+            val checkpoint = makeEvent(key, logical, "checkpoint", emptyList(), state, device, unknown = true)
+            // Persist before any identity row so a validation failure writes nothing at all.
+            persist(checkpoint, true)
+            if (events.logicalIdentity(key.user, key.repo, key.type, logical) == null) {
+                events.insertLogicalIdentity(
+                    SyncLogicalIdentityRow(key.user, key.repo, key.type, logical, now()))
+            }
+            if (events.sources(key.user, key.repo, key.type, key.id).none { it.logicalId == logical }) {
+                events.insertSourceIdentity(
+                    SyncSourceIdentityRow(key.user, key.repo, key.type, key.id, logical))
+            }
+            when (val projection = events.projectionForLocal(key.user, key.repo, key.type, key.id)) {
+                null -> events.insertProjection(
+                    SyncProjectionRow(key.user, key.repo, key.type, logical, key.id))
+                else -> if (projection.logicalId != logical) {
+                    events.repointProjection(key.user, key.repo, key.type, key.id, logical)
+                }
+            }
+            events.insertEventHead(SyncEventHeadRow(key.user, key.repo, key.type, logical, checkpoint.eventId))
+            val index = "gap:${seal.eventId}"
+            if (events.checkpoint(key.user, key.repo, key.type, key.id, index, device) == null) {
+                events.insertLegacyCheckpoint(SyncLegacyCheckpointRow(key.user, key.repo, key.type, key.id,
+                    index, device, checkpoint.eventId))
+            }
+            events.upsertAlignment(SyncRecordAlignmentRow(key.user, key.repo, key.type, key.id,
+                logical, checkpoint.eventId, encodeExpectedHeads(setOf(checkpoint.eventId)), null))
+        } catch (e: SyncRejectException) {
+            // The row does not encode yet: keep the previous seal (with its reason) and retry
+            // on a later coordinator run. No identity row was written before persist failed.
+            val current = events.alignment(key.user, key.repo, key.type, key.id) ?: seal
+            if (current.reason == null) {
+                events.upsertAlignment(current.copy(
+                    reason = "$UNRECORDABLE_PREFIX ${e.message ?: "payload failed validation"}"))
+            }
         }
     }
 
@@ -230,7 +309,8 @@ internal class SyncEventRecorder(private val db: TrackerDatabase) {
         val hasHistory = events.hasEventsForSource(key.user, key.repo, key.type, key.id)
         if (projection == null && !hasHistory) {
             // T1: first boundary for this installation; unknown ancestry, no parents.
-            val logical = uuid()
+            // The logical identity is the deterministic D4-2 claim for this scoped source.
+            val logical = logicalIdFor(key)
             events.insertLogicalIdentity(SyncLogicalIdentityRow(key.user, key.repo, key.type, logical, now()))
             events.insertSourceIdentity(SyncSourceIdentityRow(key.user, key.repo, key.type, key.id, logical))
             events.insertProjection(SyncProjectionRow(key.user, key.repo, key.type, logical, key.id))
@@ -311,7 +391,8 @@ internal class SyncEventRecorder(private val db: TrackerDatabase) {
             }
             // T1-style first boundary: imported content is a legacy boundary (never `create`);
             // a local new key is a create, or a deleted boundary when it ends already deleted.
-            val logical = uuid()
+            // The logical identity is the deterministic D4-2 claim for this scoped source.
+            val logical = logicalIdFor(key)
             events.insertLogicalIdentity(SyncLogicalIdentityRow(key.user, key.repo, key.type, logical, now()))
             events.insertSourceIdentity(SyncSourceIdentityRow(key.user, key.repo, key.type, key.id, logical))
             events.insertProjection(SyncProjectionRow(key.user, key.repo, key.type, logical, key.id))

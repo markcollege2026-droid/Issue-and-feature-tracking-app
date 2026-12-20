@@ -198,7 +198,9 @@ class SyncEventRecorderTest {
         assertEquals(1, db.syncEventDao().sources(USER, REPO, SYNC_CATEGORY, "ck3-cat").size)
     }
 
-    @Test fun ck4EqualPayloadsAcrossInstallationsShareNoIdentity() = runBlocking {
+    // D4-2 amendment: the deterministic logical ID makes the two installations share one
+    // logical identity (the pre-Stage-4 text asserted they did not). Event IDs stay distinct.
+    @Test fun ck4EqualPayloadsAcrossInstallationsShareOneLogicalIdentity() = runBlocking {
         // Fixed timestamps so both installations' canonical payloads are byte-identical.
         val same = Category(id = "ck4-cat", userId = USER, repoId = REPO, name = "Same content",
             nameKey = "Add:ck4-cat", sortOrder = 7, createdAt = 7)
@@ -214,7 +216,7 @@ class SyncEventRecorderTest {
             val otherDao = otherDb.syncEventDao()
             val otherHead = otherDao.heads(USER, REPO, SYNC_CATEGORY,
                 otherDao.sources(USER, REPO, SYNC_CATEGORY, "ck4-cat").single().logicalId).single()
-            assertNotEquals(here.logicalId, otherHead.logicalId)
+            assertEquals(here.logicalId, otherHead.logicalId)
             assertNotEquals(here.eventId, otherHead.eventId)
             val other = StoredWireEventCodec.load(otherDao.event(otherHead.eventId)!!, otherDao.parents(otherHead.eventId))
             assertEquals(SyncPackageV3Codec.canonicalPayload(here.payload), SyncPackageV3Codec.canonicalPayload(other.payload))
@@ -222,6 +224,146 @@ class SyncEventRecorderTest {
             otherDb.close()
             context.deleteDatabase("sync-event-recorder-second.db")
         }
+    }
+
+    @Test fun lg1SameSourceSharesOneLogicalIdentityAcrossInstallations() = runBlocking {
+        // LG1: the D4-2 claim is shared at baseline and stays shared after both installations
+        // edit the same row differently — event IDs and payloads diverge, the claim does not.
+        val same = Category(id = "lg1-cat", userId = USER, repoId = REPO, name = "Shared",
+            nameKey = "Add:lg1-cat", sortOrder = 7, createdAt = 7)
+        db.dao().saveCategory(same)
+        recorder.local(setOf(USER)) { }
+        val baseline = headEvent(SYNC_CATEGORY, "lg1-cat")
+        val otherDb = Room.databaseBuilder(context, TrackerDatabase::class.java, "sync-event-recorder-second.db")
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
+            .build()
+        try {
+            otherDb.dao().saveCategory(same.copy())
+            runBlocking { SyncEventRecorder(otherDb).local(setOf(USER)) { } }
+            val otherDao = otherDb.syncEventDao()
+            val otherBaseline = otherDao.heads(USER, REPO, SYNC_CATEGORY,
+                otherDao.sources(USER, REPO, SYNC_CATEGORY, "lg1-cat").single().logicalId).single()
+            assertEquals(baseline.logicalId, otherBaseline.logicalId)
+            assertNotEquals(baseline.eventId, otherBaseline.eventId)
+            val otherLoaded = StoredWireEventCodec.load(otherDao.event(otherBaseline.eventId)!!, otherDao.parents(otherBaseline.eventId))
+            assertEquals(SyncPackageV3Codec.canonicalPayload(baseline.payload),
+                SyncPackageV3Codec.canonicalPayload(otherLoaded.payload))
+            // Divergent edits: each installation records its own child event under the same
+            // logical identity; neither installation gains a second source claim.
+            store.rename(db.syncDao().categoryById("lg1-cat")!!, "Edited here")
+            runBlocking {
+                otherDb.withTransaction {
+                    otherDb.syncDao().saveCategory(same.copy(name = "Edited there", nameKey = "Add:edited there"))
+                }
+                SyncEventRecorder(otherDb).local(setOf(USER)) { }
+            }
+            val here = headEvent(SYNC_CATEGORY, "lg1-cat")
+            val otherHead = otherDao.heads(USER, REPO, SYNC_CATEGORY,
+                otherDao.sources(USER, REPO, SYNC_CATEGORY, "lg1-cat").single().logicalId).single()
+            assertEquals(baseline.logicalId, here.logicalId)
+            assertEquals(baseline.logicalId, otherHead.logicalId)
+            assertNotEquals(baseline.eventId, here.eventId)
+            assertNotEquals(baseline.eventId, otherHead.eventId)
+            assertNotEquals(here.eventId, otherHead.eventId)
+            assertEquals(1, db.syncEventDao().sources(USER, REPO, SYNC_CATEGORY, "lg1-cat").size)
+            assertEquals(1, otherDao.sources(USER, REPO, SYNC_CATEGORY, "lg1-cat").size)
+        } finally {
+            otherDb.close()
+            context.deleteDatabase("sync-event-recorder-second.db")
+        }
+    }
+
+    /**
+     * Build the pre-D4-2 state of one record: a random logical identity with a create and an
+     * edit chain, a matching seal, and a pending raw rename in the journal (as an older build
+     * plus an unrecorded write would leave it).
+     */
+    private suspend fun seedLegacyRandomLineage(): Pair<String, String> {
+        val random = uuid()
+        val key = RecordKey(USER, REPO, SYNC_CATEGORY, "lg2-cat")
+        val row = db.syncDao().categoryById("lg2-cat")!!
+        val payload = payloadJsonOf(SYNC_CATEGORY, canonicalPayloadJson(SYNC_CATEGORY, row))
+        val create = WireEvent(uuid(), WireSource(USER, REPO, SYNC_CATEGORY, "lg2-cat"), random,
+            "create", emptyList(), false, payload, SyncPackageV3Codec.payloadHash(payload),
+            "old-device", now(), false)
+        val edit = WireEvent(uuid(), WireSource(USER, REPO, SYNC_CATEGORY, "lg2-cat"), random,
+            "edit", listOf(create.eventId), false, payload, SyncPackageV3Codec.payloadHash(payload),
+            "old-device", now(), false)
+        db.withTransaction {
+            val dao = db.syncEventDao()
+            dao.insertLogicalIdentity(SyncLogicalIdentityRow(USER, REPO, SYNC_CATEGORY, random, now()))
+            dao.insertSourceIdentity(SyncSourceIdentityRow(USER, REPO, SYNC_CATEGORY, "lg2-cat", random))
+            dao.insertProjection(SyncProjectionRow(USER, REPO, SYNC_CATEGORY, random, "lg2-cat"))
+            recorder.persist(create, false)
+            recorder.persist(edit, false, create)
+            dao.insertEventHead(SyncEventHeadRow(USER, REPO, SYNC_CATEGORY, random, edit.eventId))
+            dao.upsertAlignment(SyncRecordAlignmentRow(USER, REPO, SYNC_CATEGORY, "lg2-cat",
+                random, edit.eventId, encodeExpectedHeads(setOf(edit.eventId)), null))
+            // An unrecorded write: the journal trigger fires without the coordinator running.
+            db.syncDao().saveCategory(row.copy(name = "Edited", nameKey = "Add:edited"))
+        }
+        return random to edit.eventId
+    }
+
+    @Test fun lg2RebindKeepsEveryOldEventEdgeAndHead() = runBlocking {
+        seedCategory("lg2-cat", "Old")
+        val (random, oldShown) = seedLegacyRandomLineage()
+        val before = eventCount()
+        assertEquals(2, before) // the old lineage: create + edit, nothing else
+        recorder.local(setOf(USER)) { }
+        val dao = db.syncEventDao()
+        val seal = alignment(SYNC_CATEGORY, "lg2-cat")!!
+        val target = logicalIdFor(RecordKey(USER, REPO, SYNC_CATEGORY, "lg2-cat"))
+        // The seal now names the deterministic identity and its own zero-parent boundary.
+        assertEquals(target, seal.logicalId)
+        assertNull(seal.reason)
+        val boundary = StoredWireEventCodec.load(dao.event(seal.eventId)!!, dao.parents(seal.eventId))
+        assertEquals("checkpoint", boundary.operation)
+        assertTrue(boundary.parents.isEmpty())
+        assertFalse(boundary.deleted)
+        // The old lineage is untouched: every old event, edge and head is still stored, and
+        // the unrecorded write's gap boundary stayed under the old identity (I4, D4-6).
+        assertNotNull(dao.event(oldShown))
+        val oldCreate = dao.parents(oldShown).single().parentEventId
+        assertNotNull(dao.event(oldCreate))
+        val oldHeads = dao.heads(USER, REPO, SYNC_CATEGORY, random).map { it.eventId }.toSet()
+        assertTrue(oldShown in oldHeads)
+        assertEquals(2, oldHeads.size) // the old edit head plus the unrecorded write's boundary
+        assertEquals(before + 2, eventCount()) // old-gap boundary + rebind boundary
+        // The gap boundary of the pending write is indexed against the old shown event, and
+        // the rebind boundary against the boundary that replaced it.
+        val oldGap = oldHeads.single { it != oldShown }
+        assertEquals(oldGap, dao.checkpoint(USER, REPO, SYNC_CATEGORY, "lg2-cat",
+            "gap:$oldShown", db.syncDao().device()!!.deviceId)!!.eventId)
+        assertEquals(seal.eventId, dao.checkpoint(USER, REPO, SYNC_CATEGORY, "lg2-cat",
+            "gap:$oldGap", db.syncDao().device()!!.deviceId)!!.eventId)
+        // Frontier, claims and projection all moved together; the workspace is unchanged.
+        assertEquals(setOf(seal.eventId), dao.heads(USER, REPO, SYNC_CATEGORY, target).map { it.eventId }.toSet())
+        assertEquals(2, dao.sources(USER, REPO, SYNC_CATEGORY, "lg2-cat").size)
+        assertEquals(target, dao.projectionForLocal(USER, REPO, SYNC_CATEGORY, "lg2-cat")!!.logicalId)
+        assertEquals("Edited", db.syncDao().categoryById("lg2-cat")!!.name)
+    }
+
+    @Test fun lg3RebindIsIdempotentAcrossRunsAndReopen() = runBlocking {
+        seedCategory("lg2-cat", "Old")
+        seedLegacyRandomLineage()
+        recorder.local(setOf(USER)) { }
+        val dao = db.syncEventDao()
+        val sealed = alignment(SYNC_CATEGORY, "lg2-cat")!!
+        val count = eventCount()
+        val claims = dao.sources(USER, REPO, SYNC_CATEGORY, "lg2-cat").size
+        // Repeated coordinator runs change nothing: the seal already names the deterministic
+        // identity, so no second boundary and no third source claim ever appear.
+        recorder.local(setOf(USER)) { }
+        recorder.local(setOf(USER)) { }
+        assertEquals(count, eventCount())
+        assertEquals(sealed, alignment(SYNC_CATEGORY, "lg2-cat"))
+        assertEquals(claims, dao.sources(USER, REPO, SYNC_CATEGORY, "lg2-cat").size)
+        db.close(); open()
+        recorder.local(setOf(USER)) { }
+        assertEquals(count, eventCount())
+        assertEquals(sealed.eventId, alignment(SYNC_CATEGORY, "lg2-cat")!!.eventId)
+        assertEquals(claims, db.syncEventDao().sources(USER, REPO, SYNC_CATEGORY, "lg2-cat").size)
     }
 
     @Test fun ck5FailedFirstChangeLeavesNoCheckpointEventHeadOrSeal() = runBlocking {

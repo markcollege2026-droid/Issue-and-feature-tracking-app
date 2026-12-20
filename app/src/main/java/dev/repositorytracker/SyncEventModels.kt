@@ -214,6 +214,11 @@ interface SyncEventDao {
     suspend fun deleteHead(user: Long, repo: Long, type: String, logical: String, event: String): Int
     @Query("SELECT * FROM sync_projections WHERE userId = :user AND repoId = :repo AND recordType = :type AND localRecordId = :local")
     suspend fun projectionForLocal(user: Long, repo: Long, type: String, local: String): SyncProjectionRow?
+    @Query("SELECT * FROM sync_logical_identities WHERE userId = :user AND repoId = :repo AND recordType = :type AND logicalId = :logical")
+    suspend fun logicalIdentity(user: Long, repo: Long, type: String, logical: String): SyncLogicalIdentityRow?
+    @Query("UPDATE sync_projections SET logicalId = :logical " +
+        "WHERE userId = :user AND repoId = :repo AND recordType = :type AND localRecordId = :local")
+    suspend fun repointProjection(user: Long, repo: Long, type: String, local: String, logical: String)
     @Query("SELECT * FROM sync_source_identities WHERE userId = :user AND repoId = :repo AND recordType = :type AND logicalId = :logical")
     suspend fun sourcesForLogical(user: Long, repo: Long, type: String, logical: String): List<SyncSourceIdentityRow>
     @Query("SELECT * FROM sync_event_heads WHERE userId = :user AND repoId = :repo AND recordType = :type AND logicalId = :logical")
