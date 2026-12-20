@@ -85,7 +85,7 @@ class SyncEventExportTest {
                     "device", 1_000L + j, false)
                 if (previous == null) recorder().persist(event, false)
                 else recorder().persist(event, false, previous)
-                previous?.let { eventDao.deleteHead(USER, REPO, SYNC_FEATURE, id, it.eventId) }
+                previous?.let { eventDao.deleteHead(USER, REPO, SYNC_FEATURE, logical, it.eventId) }
                 eventDao.insertEventHead(SyncEventHeadRow(USER, REPO, SYNC_FEATURE, logical, event.eventId))
                 previous = event
             }
@@ -257,7 +257,7 @@ class SyncEventExportTest {
         val text = SyncPackageCodec.encode(pkg)
         assertTrue("the file is schema 3",
             SyncPackageV3Codec.decodeAny(text.toByteArray()) is DecodedSyncPackage.Events)
-        val decoded = SyncPackageCodec.decode(text)
+        val decoded = SyncPackageCodec.decodeBytes(text.toByteArray())
         assertNotNull(decoded.eventGraph)
         assertEquals(1, decoded.records.size)
         assertEquals(pkg.records.single().recordId, decoded.records.single().recordId)
@@ -289,7 +289,7 @@ class SyncEventExportTest {
         seedCategory("ex4-cat", "One")
         val pkg = sync.exportPackage(USER)
         val text = SyncPackageCodec.encode(pkg)
-        val decoded = SyncPackageCodec.decode(text)
+        val decoded = SyncPackageCodec.decodeBytes(text.toByteArray())
         assertEquals("canonical round trip", text, SyncPackageCodec.encode(decoded))
         assertEquals("digest is deterministic",
             syncContentHash(text), syncContentHash(SyncPackageCodec.encode(decoded)))
@@ -313,7 +313,7 @@ class SyncEventExportTest {
         assertTrue(pkg.tombstones.isEmpty())
         // Nothing to prove ancestry for: an empty graph still round-trips losslessly.
         assertNotNull(pkg.eventGraph)
-        val decoded = SyncPackageCodec.decode(SyncPackageCodec.encode(pkg))
+        val decoded = SyncPackageCodec.decodeBytes(SyncPackageCodec.encode(pkg).toByteArray())
         assertTrue(decoded.records.isEmpty())
         assertNotNull(decoded.eventGraph)
         assertTrue(eventPathUsable(decoded))
@@ -348,7 +348,7 @@ class SyncEventExportTest {
         val featureLogical = logicalIdFor(RecordKey(USER, REPO, SYNC_FEATURE, "ex8-chain"))
         assertEquals("one frontier head for the chain", 1,
             graph.heads.count { it.logicalId == featureLogical })
-        val decoded = SyncPackageCodec.decode(SyncPackageCodec.encode(pkg))
+        val decoded = SyncPackageCodec.decodeBytes(SyncPackageCodec.encode(pkg).toByteArray())
         assertEquals(200, decoded.eventGraph!!.events.count { it.source.sourceId == "ex8-chain" })
         assertTrue(eventPathUsable(decoded))
     }

@@ -189,11 +189,6 @@ object SyncPackageCodec {
             throw SyncRejectException("This sync package is too large to import safely.")
         }
         rejectCredentialMaterial(text)
-        if (rootSchemaVersion(text) == SYNC_EVENT_SCHEMA_VERSION) {
-            val pkg = fromEventGraph(SyncPackageV3Codec.decode(text))
-            validate(pkg)
-            return pkg
-        }
         val pkg = try {
             syncJson.decodeFromString<SyncPackage>(text)
         } catch (e: Exception) {
@@ -201,6 +196,26 @@ object SyncPackageCodec {
         }
         validate(pkg)
         return pkg
+    }
+
+    /**
+     * The import entry point: byte size and credential scans first, then schema-3 files are
+     * decoded through the event codec while schema-1/2 files follow [decode] unchanged.
+     * [decode] itself stays the compatibility reader and still rejects newer versions, so
+     * callers that must not silently upgrade keep their guard.
+     */
+    fun decodeBytes(bytes: ByteArray): SyncPackage {
+        if (bytes.size > SYNC_MAX_PACKAGE_BYTES) {
+            throw SyncRejectException("This sync package is too large to import safely.")
+        }
+        val text = String(bytes, Charsets.UTF_8)
+        rejectCredentialMaterial(text)
+        if (rootSchemaVersion(text) == SYNC_EVENT_SCHEMA_VERSION) {
+            val pkg = fromEventGraph(SyncPackageV3Codec.decode(text))
+            validate(pkg)
+            return pkg
+        }
+        return decode(text)
     }
 
     /**
@@ -221,13 +236,6 @@ object SyncPackageCodec {
         while (i < text.length && text[i] in '0'..'9') i++
         if (i == begin) return null
         return text.substring(begin, i).toIntOrNull()
-    }
-
-    fun decodeBytes(bytes: ByteArray): SyncPackage {
-        if (bytes.size > SYNC_MAX_PACKAGE_BYTES) {
-            throw SyncRejectException("This sync package is too large to import safely.")
-        }
-        return decode(String(bytes, Charsets.UTF_8))
     }
 
     private fun rejectCredentialMaterial(text: String) {
