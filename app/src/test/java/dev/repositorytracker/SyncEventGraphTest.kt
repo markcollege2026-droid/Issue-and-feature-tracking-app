@@ -282,7 +282,7 @@ class SyncEventGraphTest {
         }
         // The original row is untouched (I13: the whole transaction rolled back).
         val row = db.syncEventDao().event("evt-1")!!
-        assertEquals(first.payloadHash, row.payloadHash)
+        assertEquals(first.payloadHash, row.payloadDigest)
     }
 
     @Test fun gr12DuplicateDeliveryIsIdempotent() = runBlocking {
