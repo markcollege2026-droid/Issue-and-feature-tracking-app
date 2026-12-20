@@ -102,6 +102,70 @@ class SyncEventExportTest {
     private fun eventCount(): Int = db.openHelper.readableDatabase
         .query("SELECT COUNT(*) FROM sync_events").use { it.moveToFirst(); it.getInt(0) }
 
+    /**
+     * Names the exact export gate an attached graph failed, mirroring eventGraphLocked's
+     * per-record checks (when the graph is absent) and the encode consistency gate
+     * (when it is present but unusable). Returns null when both would pass.
+     */
+    private fun diagnose(pkg: SyncPackage): String? {
+        val eventDao = db.syncEventDao()
+        if (pkg.eventGraph == null) {
+            for (envelope in pkg.records + pkg.tombstones) {
+                val seal = eventDao.alignment(envelope.gitHubUserId, envelope.gitHubRepositoryId,
+                    envelope.recordType, envelope.recordId)
+                    ?: return "no seal for ${envelope.recordType}/${envelope.recordId}"
+                if (seal.reason != null) return "seal unrecordable for ${envelope.recordId}: ${seal.reason}"
+                if (seal.logicalId != logicalIdFor(RecordKey(envelope.gitHubUserId,
+                        envelope.gitHubRepositoryId, envelope.recordType, envelope.recordId)))
+                    return "seal not deterministic for ${envelope.recordId}"
+                val eventId = seal.eventId ?: return "seal has no event for ${envelope.recordId}"
+                val shown = eventDao.event(eventId)
+                    ?: return "seal event missing for ${envelope.recordId}"
+                val frontier = Json.decodeFromString<List<String>>(seal.expectedHeads).toSet()
+                if (frontier.isEmpty() || eventId !in frontier)
+                    return "seal not on frontier for ${envelope.recordId}"
+                val stored = eventDao.heads(envelope.gitHubUserId, envelope.gitHubRepositoryId,
+                    envelope.recordType, seal.logicalId).map { it.eventId }.toSet()
+                if (stored != frontier) return "frontier drift for ${envelope.recordId}: stored=$stored frontier=$frontier"
+                val payload = envelope.payload ?: return "no envelope payload for ${envelope.recordId}"
+                if (SyncPackageV3Codec.canonicalPayload(shown.payload) !=
+                    SyncPackageV3Codec.canonicalPayload(payload))
+                    return "envelope payload != shown state for ${envelope.recordId}"
+            }
+            return "graph is null for another reason"
+        }
+        val graph = pkg.eventGraph
+        val eventsById = graph.events.associateBy { it.eventId }
+        val headsBySource = mutableMapOf<WireSource, MutableList<WireHead>>()
+        for (head in graph.heads) {
+            val event = eventsById[head.eventId] ?: return "head ${head.eventId} has no shipped event"
+            if (event.logicalId != head.logicalId) return "head ${head.eventId} logical mismatch"
+            headsBySource.getOrPut(event.source) { mutableListOf() } += head
+        }
+        val envelopeSources = mutableSetOf<WireSource>()
+        for (envelope in pkg.records + pkg.tombstones) {
+            val source = WireSource(envelope.gitHubUserId, envelope.gitHubRepositoryId,
+                envelope.recordType, envelope.recordId)
+            if (!envelopeSources.add(source)) return "duplicate envelope source $source"
+            val heads = headsBySource[source] ?: return "no graph heads for envelope $source"
+            val payload = envelope.payload ?: return "no payload for envelope $source"
+            val matches = heads.any { head ->
+                val event = eventsById[head.eventId] ?: return@any false
+                if (event.deleted != envelope.deleted) return@any false
+                try {
+                    SyncPackageV3Codec.canonicalPayload(event.payload) ==
+                        SyncPackageV3Codec.canonicalPayload(payload)
+                } catch (_: SyncRejectException) {
+                    false
+                }
+            }
+            if (!matches) return "no head matches envelope $source (heads=${heads.map { it.eventId }})"
+        }
+        if (headsBySource.keys != envelopeSources)
+            return "source sets differ: graph=${headsBySource.keys} envelopes=$envelopeSources"
+        return null
+    }
+
     // ---------------------------------------------------------------- capacity (F6)
 
     private fun feature(id: String, seed: Int, notesLength: Int) = Feature(
@@ -262,7 +326,7 @@ class SyncEventExportTest {
         val featureBefore = db.dao().feature("ex7-chain")
         try {
             sync.exportPackage(USER)
-            fail("expected the over-limit export to refuse")
+            fail("expected the over-limit export to refuse; export gate: ${diagnose(sync.exportPackage(USER))}")
         } catch (e: UserError) {
             assertTrue("message points at the legacy export: ${e.message}",
                 e.message!!.contains("legacy"))
@@ -276,6 +340,7 @@ class SyncEventExportTest {
     @Test fun ex8FullAncestryShipsEveryEditOfA200EventRecord() = runBlocking {
         seedFeatureChain("ex8-chain", edits = 199)
         val pkg = sync.exportPackage(USER)
+        assertNull("export gate refused: ${diagnose(pkg)}", diagnose(pkg))
         val graph = pkg.eventGraph!!
         val forRecord = graph.events.filter { it.source.sourceId == "ex8-chain" }
         assertEquals("create + 199 edits, full ancestry", 200, forRecord.size)
@@ -292,7 +357,7 @@ class SyncEventExportTest {
         seedFeatureChain("ex9-chain", edits = 119, notes = "x".repeat(160_000))
         try {
             sync.exportPackage(USER)
-            fail("expected the over-limit export to refuse")
+            fail("expected the over-limit export to refuse; export gate: ${diagnose(sync.exportPackage(USER))}")
         } catch (e: UserError) {
             // The compatibility export is the documented escape hatch (D4-5).
         }

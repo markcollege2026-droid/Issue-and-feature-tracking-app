@@ -203,11 +203,25 @@ object SyncPackageCodec {
         return pkg
     }
 
-    /** Canonical files carry the header first; anything unreadable follows the legacy path. */
-    private fun rootSchemaVersion(text: String): Int? =
-        Regex(""""schemaVersion"\s*:\s*(\d+)""")
-            .find(text.substring(0, minOf(text.length, 512)))
-            ?.groupValues?.get(1)?.toIntOrNull()
+    /**
+     * The root schema version. Canonical encoding sorts keys, so the root's own member can
+     * sit behind a large `events` or `records` array — scan for the first marker instead of
+     * a prefix window. In schema-1/2 files the first occurrence belongs to an envelope,
+     * which validate() requires to equal the root anyway; schema-3 files have no envelope
+     * schema versions at all.
+     */
+    private fun rootSchemaVersion(text: String): Int? {
+        val marker = text.indexOf("\"schemaVersion\"")
+        if (marker < 0) return null
+        val colon = text.indexOf(':', marker)
+        if (colon < 0) return null
+        var i = colon + 1
+        while (i < text.length && text[i] in " \t\n\r") i++
+        val begin = i
+        while (i < text.length && text[i] in '0'..'9') i++
+        if (i == begin) return null
+        return text.substring(begin, i).toIntOrNull()
+    }
 
     fun decodeBytes(bytes: ByteArray): SyncPackage {
         if (bytes.size > SYNC_MAX_PACKAGE_BYTES) {
