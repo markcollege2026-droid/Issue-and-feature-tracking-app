@@ -168,14 +168,12 @@ object SyncPackageCodec {
      */
     fun encode(pkg: SyncPackage): String {
         val graph = pkg.eventGraph ?: return syncJson.encodeToString(pkg)
-        // A tampered or inconsistent in-memory package must not be laundered into a
-        // schema-3 file that silently drops its records: validate the schema-2 view and
-        // require records and graph to agree before the graph becomes the wire document.
+        // Validate first so tampered packages (schema version, duplicate records, content
+        // hashes) fail exactly as schema 2 always did. When records and graph disagree —
+        // a filtered or reshaped in-memory package — keep the records and drop the graph
+        // instead of laundering a graph-only file that silently loses them.
         validate(pkg)
-        if (!eventPathUsable(pkg)) {
-            throw SyncRejectException(
-                "This package's records and event history disagree; it cannot be exported safely.")
-        }
+        if (!eventPathUsable(pkg)) return syncJson.encodeToString(pkg)
         return SyncPackageV3Codec.encode(graph.copy(
             packageId = pkg.packageId, sourceDeviceId = pkg.sourceDeviceId,
             gitHubUserId = pkg.gitHubUserId, createdAt = pkg.createdAt))

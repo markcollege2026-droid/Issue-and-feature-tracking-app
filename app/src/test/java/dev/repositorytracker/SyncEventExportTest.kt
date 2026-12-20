@@ -52,12 +52,18 @@ class SyncEventExportTest {
 
     private suspend fun seedCategory(id: String, name: String) {
         db.dao().saveCategory(Category(id = id, userId = USER, repoId = REPO, name = name,
-            nameKey = "Add:$id"))
+            nameKey = "$ADD:${categoryKey(name)}"))
         SyncEventRecorder(db).local(setOf(USER)) { }
     }
 
-    /** A feature whose history was built directly: [edits] edits over one create, then sealed. */
+    /**
+     * A feature whose history was built directly: [edits] edits over one create, then sealed.
+     * The referenced category is written raw first (no coordinator has run, so no journal
+     * fires), and a warm-up coordinator run baselines it before anything is exported.
+     */
     private suspend fun seedFeatureChain(id: String, edits: Int, notes: String = "note") {
+        db.dao().saveCategory(Category(id = "cat-1", userId = USER, repoId = REPO, name = "Cat",
+            nameKey = "$ADD:${categoryKey("Cat")}"))
         val feature = Feature(id = id, userId = USER, repoId = REPO, title = "Chain $id",
             categoryId = "cat-1", notes = notes, sortOrder = 1, createdAt = 100, updatedAt = 100)
         db.dao().saveFeatures(listOf(feature))
@@ -86,6 +92,9 @@ class SyncEventExportTest {
             eventDao.upsertAlignment(SyncRecordAlignmentRow(USER, REPO, SYNC_FEATURE, id,
                 logical, shown, encodeExpectedHeads(setOf(shown)), null))
         }
+        // Baseline the raw category so the export's graph covers every record; the sealed
+        // chain itself is untouched (its writes predate the triggers, so no journal fires).
+        SyncEventRecorder(db).local(setOf(USER)) { }
     }
 
     private fun recorder() = SyncEventRecorder(db)
@@ -271,7 +280,9 @@ class SyncEventExportTest {
         val forRecord = graph.events.filter { it.source.sourceId == "ex8-chain" }
         assertEquals("create + 199 edits, full ancestry", 200, forRecord.size)
         assertTrue("the root create ships", forRecord.any { it.parents.isEmpty() && it.operation == "create" })
-        assertEquals(1, graph.heads.size)
+        val featureLogical = logicalIdFor(RecordKey(USER, REPO, SYNC_FEATURE, "ex8-chain"))
+        assertEquals("one frontier head for the chain", 1,
+            graph.heads.count { it.logicalId == featureLogical })
         val decoded = SyncPackageCodec.decode(SyncPackageCodec.encode(pkg))
         assertEquals(200, decoded.eventGraph!!.events.count { it.source.sourceId == "ex8-chain" })
         assertTrue(eventPathUsable(decoded))
@@ -287,7 +298,8 @@ class SyncEventExportTest {
         }
         val legacy = sync.exportLegacyPackage(USER)
         assertNull(legacy.eventGraph)
-        assertEquals(1, legacy.records.size)
+        assertTrue(legacy.records.any { it.recordId == "ex9-chain" })
+        assertTrue(legacy.records.any { it.recordId == "cat-1" })
         assertTrue(SyncPackageV3Codec.decodeAny(SyncPackageCodec.encode(legacy).toByteArray())
             is DecodedSyncPackage.Legacy)
     }
