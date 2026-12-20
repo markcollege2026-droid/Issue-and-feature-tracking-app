@@ -232,11 +232,9 @@ class SyncEventGraphTest {
         } catch (e: SyncRejectException) {
             assertTrue(e.message!!.isNotBlank())
         }
-        // Ingestion: a parent that is neither contained nor declared external is refused.
+        // Ingestion: a parent that is neither contained nor declared external is refused —
+        // the child alone, before its parent exists anywhere locally.
         runBlocking {
-            db.withTransaction {
-                SyncEventIngest.ingest(db, listOf(remote), emptySet())
-            }
             try {
                 db.withTransaction {
                     SyncEventIngest.ingest(db, listOf(local), emptySet())
@@ -244,6 +242,9 @@ class SyncEventGraphTest {
                 throw AssertionError("expected a missing parent to be rejected by ingestion")
             } catch (e: SyncRejectException) {
                 assertTrue(e.message!!.contains("does not contain"))
+            }
+            db.withTransaction {
+                SyncEventIngest.ingest(db, listOf(remote), emptySet())
             }
             // Declared as an explicit boundary it is accepted, and the boundary edge is kept.
             db.withTransaction {

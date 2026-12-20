@@ -258,8 +258,11 @@ class SyncEventRecorderTest {
                 SyncEventRecorder(otherDb).local(setOf(USER)) { }
             }
             val here = headEvent(SYNC_CATEGORY, "lg1-cat")
-            val otherHead = otherDao.heads(USER, REPO, SYNC_CATEGORY,
-                otherDao.sources(USER, REPO, SYNC_CATEGORY, "lg1-cat").single().logicalId).single()
+            // The raw rename settles as a gap boundary, which keeps the old head beside the
+            // new one — read the shown event from the seal instead of expecting a single head.
+            val otherSeal = otherDao.alignment(USER, REPO, SYNC_CATEGORY, "lg1-cat")!!
+            val otherHead = StoredWireEventCodec.load(otherDao.event(otherSeal.eventId!!)!!,
+                otherDao.parents(otherSeal.eventId!!))
             assertEquals(baseline.logicalId, here.logicalId)
             assertEquals(baseline.logicalId, otherHead.logicalId)
             assertNotEquals(baseline.eventId, here.eventId)
@@ -279,6 +282,9 @@ class SyncEventRecorderTest {
      * plus an unrecorded write would leave it).
      */
     private suspend fun seedLegacyRandomLineage(): Pair<String, String> {
+        // Install the journal triggers with a no-op run for an unused account first: the raw
+        // write below must land in the journal exactly as it would on an existing installation.
+        recorder.local(setOf(999L)) { }
         val random = uuid()
         val key = RecordKey(USER, REPO, SYNC_CATEGORY, "lg2-cat")
         val row = db.syncDao().categoryById("lg2-cat")!!
