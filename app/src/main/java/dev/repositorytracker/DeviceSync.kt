@@ -487,6 +487,11 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
      * Resolves an open conflict. The chosen version becomes current with a fresh revision whose
      * base records the other version, so the resolution propagates on the next exchange instead of
      * re-conflicting. The losing version remains in the resolved conflict row.
+     *
+     * An event conflict (plan sections 5.5-5.6) additionally persists a `resolve` event whose
+     * parents are exactly the two reviewed heads: the choice is refused unless that captured head
+     * pair is still the record's shown frontier, and the frontier and seal move onto the new event
+     * so every device holding either parent converges on the chosen state.
      */
     suspend fun resolveConflict(conflictId: String, keepLocal: Boolean, at: Long = now()) {
         val seed = syncDao.conflict(conflictId) ?: throw UserError("This conflict no longer exists.")
@@ -494,7 +499,11 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
         // The whole resolution runs as one coordinator boundary: keep-local changes no
         // canonical row (metadata only), while accepting the remote writes a child of the
         // record's own seal, or a legacy conflict boundary when it has no seal yet.
-        eventRecorder.legacy(setOf(seed.userId), "conflict:$conflictId", mapOf(seedKey to null)) {
+        // An event conflict journals under its reviewed head-pair key (plan 5.5); the record's
+        // state matches the resolve event, so recording settles that entry against the new seal
+        // without writing a boundary or a child of it.
+        val index = if (seed.conflictKey.startsWith("event:")) seed.conflictKey else "conflict:$conflictId"
+        eventRecorder.legacy(setOf(seed.userId), index, mapOf(seedKey to null)) {
             val conflict = syncDao.conflict(conflictId) ?: throw UserError("This conflict no longer exists.")
             if (conflict.status != SyncConflict.OPEN) throw UserError("This conflict was already resolved.")
             repairMetasLocked(conflict.userId, at)
@@ -517,9 +526,17 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
             val stateMatches = if (conflict.localDeleted) liveHash == null && tombBefore != null
                 else liveHash != null && tombBefore == null
             val currentSnapshotHash = if (conflict.localDeleted) tombBefore?.payloadJson?.let(::syncContentHash) else liveHash
+            // Plan 5.6: an event conflict is decided only while the captured head pair is
+            // still the record's shown frontier. The resolve event is built and wire-validated
+            // against that live frontier here, before the shared snapshot guard below; nothing
+            // is written until both guards have passed.
+            val resolveEvent = if (conflict.conflictKey.startsWith("event:")) {
+                buildResolveEventLocked(conflict, keepLocal, at, deviceId)
+            } else null
             if (!stateMatches || currentRevision != conflict.localRevision || currentSnapshotHash != snapshotHash) {
                 throw UserError("This record changed after the conflict was created. Review a fresh conflict before deciding.")
             }
+            if (resolveEvent != null) persistResolveEventLocked(resolveEvent)
             if (keepLocal) {
                 when {
                     conflict.localDeleted -> {
@@ -595,9 +612,96 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
                     previousRevision = metaBefore?.revision ?: conflict.remotePreviousRevision,
                     ancestorHashesJson = encodeAncestorHashes(lineage)))
             }
+            if (resolveEvent != null) swapFrontierOntoResolveLocked(resolveEvent)
             syncDao.saveConflictResolved(conflict.copy(status = SyncConflict.RESOLVED,
                 resolution = if (keepLocal) SyncConflict.KEPT_LOCAL else SyncConflict.ACCEPTED_REMOTE, resolvedAt = at))
         }
+    }
+
+    /**
+     * Plan 5.6 for an event conflict: re-read the record's frontier, refuse a stale choice, and
+     * build the `resolve` event naming exactly the two reviewed heads - the captured local head
+     * (or, for a conflict captured before this record had any event, the baseline boundary that
+     * now holds that same state) and the incoming head. Pure apart from reads: the event is only
+     * wire-validated here and persisted after the shared snapshot guard has also passed.
+     */
+    private suspend fun buildResolveEventLocked(
+        conflict: SyncConflict, keepLocal: Boolean, at: Long, deviceId: String,
+    ): WireEvent {
+        fun stale(): Nothing = throw UserError(
+            "This record changed after the conflict was created. Review a fresh conflict before deciding.")
+        val user = conflict.userId
+        val repo = conflict.repoId
+        val type = conflict.recordType
+        val id = conflict.recordId
+        val dao = db.syncEventDao()
+        val parts = conflict.conflictKey.removePrefix("event:").split(":")
+        if (parts.size != 2 || parts.any { it.isEmpty() }) stale()
+        val capturedLocal = parts[0]
+        val incomingHead = parts[1]
+        val seal = dao.alignment(user, repo, type, id)
+        if (seal == null || seal.logicalId == null || seal.eventId == null) stale()
+        if (seal.reason != null) throw UserError(
+            "The recorded history of this record does not match its workspace state. " +
+                "Repair is required before it can change again; no other records were modified.")
+        val logical = seal.logicalId ?: stale()
+        // The captured local head must still be the shown head of an intact frontier (I16 guard
+        // extended to heads, plan 5.6); a conflict captured before any local event exists is
+        // decided against the baseline boundary that now holds that same captured state.
+        val localHead = if (capturedLocal == "unsealed") seal.eventId ?: stale() else capturedLocal
+        if (capturedLocal != "unsealed" && (seal.eventId != capturedLocal ||
+                dao.heads(user, repo, type, logical).none { it.eventId == capturedLocal })) stale()
+        val localEvent = loadWireEvent(localHead) ?: stale()
+        val incomingEvent = loadWireEvent(incomingHead) ?: stale()
+        val source = WireSource(user, repo, type, id)
+        if (localEvent.source != source || incomingEvent.source != source ||
+            localEvent.logicalId != logical || incomingEvent.logicalId != logical) stale()
+        val chosenJson = when {
+            keepLocal -> conflict.localPayloadJson ?: stale()
+            else -> conflict.remotePayloadJson
+                ?: throw UserError("This conflict has no imported version to accept.")
+        }
+        val payload = payloadJsonOf(type, chosenJson)
+        val event = WireEvent(
+            eventId = uuid(), source = source, logicalId = logical, operation = "resolve",
+            parents = listOf(localHead, incomingHead),
+            deleted = if (keepLocal) conflict.localDeleted else conflict.remoteDeleted,
+            payload = payload, payloadHash = SyncPackageV3Codec.payloadHash(payload),
+            originDeviceId = deviceId, createdAt = at, ancestryUnknown = false)
+        // The choice must be a reviewable, wire-valid event before anything is written: both
+        // reviewed heads travel as explicit boundaries for validation only (they are stored).
+        SyncPackageV3Codec.validate(SyncPackageV3(
+            SYNC_FORMAT, SYNC_EVENT_SCHEMA_VERSION, "resolve-validation", deviceId,
+            user, at, listOf(repo), listOf(event),
+            listOf(WireExternalEvent(localEvent.eventId, localEvent.source, localEvent.logicalId),
+                WireExternalEvent(incomingEvent.eventId, incomingEvent.source, incomingEvent.logicalId)),
+            emptyList(), emptyList()))
+        return event
+    }
+
+    /** Store the validated resolve event and both parent edges (I4: nothing is ever rewritten). */
+    private suspend fun persistResolveEventLocked(event: WireEvent) {
+        val dao = db.syncEventDao()
+        val stored = StoredWireEventCodec.store(event, legacyOrigin = false)
+        dao.insertEvent(stored.row)
+        stored.parents.forEach { dao.insertEventParent(it) }
+    }
+
+    /**
+     * Both reviewed heads leave the frontier because the resolve event names them; it becomes
+     * the only head and the shown event (plan 5.6). Existing events and edges are never touched.
+     */
+    private suspend fun swapFrontierOntoResolveLocked(event: WireEvent) {
+        val dao = db.syncEventDao()
+        val user = event.source.userId
+        val repo = event.source.repoId
+        val type = event.source.recordType
+        for (old in dao.heads(user, repo, type, event.logicalId)) {
+            dao.deleteHead(user, repo, type, event.logicalId, old.eventId)
+        }
+        dao.insertEventHead(SyncEventHeadRow(user, repo, type, event.logicalId, event.eventId))
+        dao.upsertAlignment(SyncRecordAlignmentRow(user, repo, type, event.source.sourceId,
+            event.logicalId, event.eventId, encodeExpectedHeads(setOf(event.eventId)), null))
     }
 
     /** Bind new import IDs to canonical package content. This digest is not authentication. */

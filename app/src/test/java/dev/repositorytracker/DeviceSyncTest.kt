@@ -1638,6 +1638,500 @@ class DeviceSyncTest {
         assertNull("no import record", b.db.syncDao().importById(pkg.packageId))
     }
 
+    // ------------------------------------------------- P5: CF1-CF12 (plan sections 5.5-5.6)
+    // Event conflict resolution: real entry points, two or three Room databases, asserting
+    // workspace rows, events, edges, frontier, seal, conflicts and the import record, then
+    // reopening the database and asserting the persisted state again.
+
+    /** The reviewed `(localHead, incomingHead)` pair encoded in an event conflict key. */
+    private fun reviewedHeads(conflictKey: String): Pair<String, String> {
+        assertTrue("event conflict key: $conflictKey", conflictKey.startsWith("event:"))
+        val parts = conflictKey.removePrefix("event:").split(":")
+        assertEquals("the key holds exactly the two reviewed heads", 2, parts.size)
+        assertTrue("reviewed heads are non-empty", parts.none { it.isEmpty() })
+        return parts[0] to parts[1]
+    }
+
+    private suspend fun frontierOf(db: TrackerDatabase, type: String, id: String): Set<String> {
+        val dao = db.syncEventDao()
+        val claim = dao.sources(USER, REPO, type, id).single()
+        return dao.heads(USER, REPO, type, claim.logicalId).map { it.eventId }.toSet()
+    }
+
+    private suspend fun assertSealAt(db: TrackerDatabase, type: String, id: String, eventId: String) {
+        val seal = db.syncEventDao().alignment(USER, REPO, type, id)!!
+        assertEquals(eventId, seal.eventId)
+        assertEquals(encodeExpectedHeads(setOf(eventId)), seal.expectedHeads)
+        assertNull("the seal is not faulted", seal.reason)
+    }
+
+    /** Close the device's handle and reopen the same database file for persisted-state asserts. */
+    private fun reopenDevice(label: String): TrackerDatabase {
+        device(label).db.close()
+        return Room.databaseBuilder(context, TrackerDatabase::class.java, "sync-test-$label.db")
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5,
+                MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
+            .build()
+    }
+
+    /** The user-visible `notes` value inside a stored canonical payload, for content comparisons. */
+    private fun notesIn(payloadJson: String?): String =
+        Regex("\"notes\":\"([^\"]*)\"").find(payloadJson ?: "")
+            ?.groupValues?.get(1) ?: error("payload has no notes: $payloadJson")
+
+    @Test fun cf1DeleteEditConflictCapturesReviewedHeadsOnBothDevices() = runBlocking {
+        val category = a.addCategory()
+        val feature = a.addFeature(category, "Shared", notes = "base")
+        a.exportTo(b)
+        a.store.delete(listOf(a.dao.feature(feature.id)!!))
+        b.store.save(b.dao.feature(feature.id)!!.copy(notes = "B edit"), category.name)
+        a.exportTo(b)
+        // B reviews A's deletion against its own edit head; the frontier must not move.
+        val onB = b.sync.openConflicts(USER).single { it.recordId == feature.id }
+        assertTrue(onB.remoteDeleted)
+        assertFalse(onB.localDeleted)
+        assertEquals(SyncConflict.OPEN, onB.status)
+        val (bLocal, bIncoming) = reviewedHeads(onB.conflictKey)
+        assertEquals(setOf(bLocal), frontierOf(b.db, SYNC_FEATURE, feature.id))
+        assertSealAt(b.db, SYNC_FEATURE, feature.id, bLocal)
+        assertEquals("B edit", b.dao.feature(feature.id)!!.notes)
+        assertNotNull("the reviewed incoming head is stored", b.db.syncEventDao().event(bIncoming))
+        // The same divergence reaches A, which reviews B's edit against its own deletion.
+        b.exportTo(a)
+        val onA = a.sync.openConflicts(USER).single { it.recordId == feature.id }
+        assertTrue(onA.localDeleted)
+        assertFalse(onA.remoteDeleted)
+        val (aLocal, aIncoming) = reviewedHeads(onA.conflictKey)
+        assertEquals("each side's incoming head is the other's local head", bIncoming, aLocal)
+        assertEquals(bLocal, aIncoming)
+        assertNull("A's row is still deleted", a.dao.feature(feature.id))
+        assertEquals(setOf(aLocal), frontierOf(a.db, SYNC_FEATURE, feature.id))
+        assertSealAt(a.db, SYNC_FEATURE, feature.id, aLocal)
+        // Reopen B: conflict, frontier, seal and import record all persist untouched.
+        val reopened = reopenDevice("b")
+        try {
+            assertEquals(1, reopened.syncDao().conflictList(USER).size)
+            assertEquals(SyncConflict.OPEN, reopened.syncDao().conflictList(USER).single().status)
+            assertEquals(setOf(bLocal), frontierOf(reopened, SYNC_FEATURE, feature.id))
+            assertSealAt(reopened, SYNC_FEATURE, feature.id, bLocal)
+            assertTrue(reopened.syncDao().imports(USER).isNotEmpty())
+        } finally { reopened.close() }
+    }
+
+    @Test fun cf2KeepLocalLiveChoiceConvergesAfterIncomingDelete() = runBlocking {
+        val category = a.addCategory()
+        val feature = a.addFeature(category, "Shared", notes = "base")
+        a.exportTo(b)
+        a.store.delete(listOf(a.dao.feature(feature.id)!!))
+        b.store.save(b.dao.feature(feature.id)!!.copy(notes = "B edit"), category.name)
+        val pkg = a.sync.exportPackage(USER)
+        b.sync.importPackage(pkg, USER)
+        val conflict = b.sync.openConflicts(USER).single { it.recordId == feature.id }
+        val (localHead, incomingHead) = reviewedHeads(conflict.conflictKey)
+        b.sync.resolveConflict(conflict.id, keepLocal = true)
+        // The resolve event keeps the local payload and names exactly the reviewed pair.
+        val resolveId = frontierOf(b.db, SYNC_FEATURE, feature.id).single()
+        assertNotEquals("a fresh event is created", localHead, resolveId)
+        val resolve = b.db.syncEventDao().event(resolveId)!!
+        assertEquals("resolve", resolve.operation)
+        assertEquals(2, b.db.syncEventDao().parents(resolveId).size)
+        assertEquals(setOf(localHead, incomingHead),
+            b.db.syncEventDao().parents(resolveId).map { it.parentEventId }.toSet())
+        assertFalse("keep-live stays live", resolve.deleted)
+        assertTrue(resolve.payloadJson.contains("B edit"))
+        assertSealAt(b.db, SYNC_FEATURE, feature.id, resolveId)
+        assertEquals("B edit", b.dao.feature(feature.id)!!.notes)
+        val resolved = b.db.syncDao().conflict(conflict.id)!!
+        assertEquals(SyncConflict.RESOLVED, resolved.status)
+        assertEquals(SyncConflict.KEPT_LOCAL, resolved.resolution)
+        assertTrue("the losing deletion payload is preserved",
+            resolved.remotePayloadJson!!.contains("base"))
+        assertNotNull(b.db.syncDao().importById(pkg.packageId))
+        // B's package converges on A: A's deletion head is a parent, so it fast-forwards.
+        b.exportTo(a)
+        assertEquals("B edit", a.dao.feature(feature.id)!!.notes)
+        assertTrue(a.sync.openConflicts(USER).isEmpty())
+        assertEquals(setOf(resolveId), frontierOf(a.db, SYNC_FEATURE, feature.id))
+        assertSealAt(a.db, SYNC_FEATURE, feature.id, resolveId)
+        // A's view flows back without reopening anything on B.
+        a.exportTo(b)
+        assertEquals("B edit", b.dao.feature(feature.id)!!.notes)
+        assertTrue(b.sync.openConflicts(USER).isEmpty())
+        assertEquals(setOf(resolveId), frontierOf(b.db, SYNC_FEATURE, feature.id))
+        // Reopen B: frontier, seal, resolved conflict and import record persist.
+        val reopened = reopenDevice("b")
+        try {
+            assertEquals(setOf(resolveId), frontierOf(reopened, SYNC_FEATURE, feature.id))
+            assertSealAt(reopened, SYNC_FEATURE, feature.id, resolveId)
+            assertEquals(SyncConflict.RESOLVED, reopened.syncDao().conflict(conflict.id)!!.status)
+            assertNotNull(reopened.syncDao().importById(pkg.packageId))
+        } finally { reopened.close() }
+    }
+
+    @Test fun cf3KeepIncomingLiveChoiceRestoresLocalDeleteAndConverges() = runBlocking {
+        val category = a.addCategory()
+        val feature = a.addFeature(category, "Shared", notes = "base")
+        a.exportTo(b)
+        b.store.delete(listOf(b.dao.feature(feature.id)!!))
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "A edit"), category.name)
+        val pkg = a.sync.exportPackage(USER)
+        b.sync.importPackage(pkg, USER)
+        val conflict = b.sync.openConflicts(USER).single { it.recordId == feature.id }
+        assertTrue(conflict.localDeleted)
+        assertFalse(conflict.remoteDeleted)
+        val (localHead, incomingHead) = reviewedHeads(conflict.conflictKey)
+        b.sync.resolveConflict(conflict.id, keepLocal = false)
+        val resolveId = frontierOf(b.db, SYNC_FEATURE, feature.id).single()
+        val resolve = b.db.syncEventDao().event(resolveId)!!
+        assertEquals("resolve", resolve.operation)
+        assertEquals(setOf(localHead, incomingHead),
+            b.db.syncEventDao().parents(resolveId).map { it.parentEventId }.toSet())
+        assertFalse("keep-live restores the record", resolve.deleted)
+        assertEquals("A edit", b.dao.feature(feature.id)!!.notes)
+        assertNull("the local tombstone is gone", b.db.syncDao().tombstone(SYNC_FEATURE, feature.id))
+        assertSealAt(b.db, SYNC_FEATURE, feature.id, resolveId)
+        val resolved = b.db.syncDao().conflict(conflict.id)!!
+        assertEquals(SyncConflict.ACCEPTED_REMOTE, resolved.resolution)
+        assertTrue("the losing deletion payload is preserved",
+            resolved.localPayloadJson!!.contains("base"))
+        // A already holds its own edit; the exchange only moves its frontier onto the resolve.
+        b.exportTo(a)
+        assertEquals("A edit", a.dao.feature(feature.id)!!.notes)
+        assertTrue(a.sync.openConflicts(USER).isEmpty())
+        assertEquals(setOf(resolveId), frontierOf(a.db, SYNC_FEATURE, feature.id))
+        assertSealAt(a.db, SYNC_FEATURE, feature.id, resolveId)
+        a.exportTo(b)
+        assertEquals(setOf(resolveId), frontierOf(b.db, SYNC_FEATURE, feature.id))
+        assertTrue(b.sync.openConflicts(USER).isEmpty())
+        val reopened = reopenDevice("b")
+        try {
+            assertEquals("A edit", reopened.dao().feature(feature.id)!!.notes)
+            assertNull(reopened.syncDao().tombstone(SYNC_FEATURE, feature.id))
+            assertEquals(setOf(resolveId), frontierOf(reopened, SYNC_FEATURE, feature.id))
+            assertSealAt(reopened, SYNC_FEATURE, feature.id, resolveId)
+            assertEquals(SyncConflict.RESOLVED, reopened.syncDao().conflict(conflict.id)!!.status)
+        } finally { reopened.close() }
+    }
+
+    @Test fun cf4KeepLocalDeleteChoiceStaysDeletedAndConverges() = runBlocking {
+        val category = a.addCategory()
+        val feature = a.addFeature(category, "Shared", notes = "base")
+        a.exportTo(b)
+        b.store.delete(listOf(b.dao.feature(feature.id)!!))
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "A edit"), category.name)
+        val pkg = a.sync.exportPackage(USER)
+        b.sync.importPackage(pkg, USER)
+        val conflict = b.sync.openConflicts(USER).single { it.recordId == feature.id }
+        val (localHead, incomingHead) = reviewedHeads(conflict.conflictKey)
+        b.sync.resolveConflict(conflict.id, keepLocal = true)
+        val resolveId = frontierOf(b.db, SYNC_FEATURE, feature.id).single()
+        val resolve = b.db.syncEventDao().event(resolveId)!!
+        assertEquals("resolve", resolve.operation)
+        assertEquals(setOf(localHead, incomingHead),
+            b.db.syncEventDao().parents(resolveId).map { it.parentEventId }.toSet())
+        assertTrue("keep-delete stays deleted", resolve.deleted)
+        assertNull(b.dao.feature(feature.id))
+        assertNotNull(b.db.syncDao().tombstone(SYNC_FEATURE, feature.id))
+        assertSealAt(b.db, SYNC_FEATURE, feature.id, resolveId)
+        val resolved = b.db.syncDao().conflict(conflict.id)!!
+        assertEquals(SyncConflict.KEPT_LOCAL, resolved.resolution)
+        assertTrue("the losing live payload is preserved",
+            resolved.remotePayloadJson!!.contains("A edit"))
+        // A's edit loses: the deletion fast-forwards onto A without a new conflict.
+        b.exportTo(a)
+        assertNull(a.dao.feature(feature.id))
+        assertNotNull(a.db.syncDao().tombstone(SYNC_FEATURE, feature.id))
+        assertTrue(a.sync.openConflicts(USER).isEmpty())
+        assertEquals(setOf(resolveId), frontierOf(a.db, SYNC_FEATURE, feature.id))
+        assertSealAt(a.db, SYNC_FEATURE, feature.id, resolveId)
+        val reopened = reopenDevice("b")
+        try {
+            assertNull(reopened.dao().feature(feature.id))
+            assertNotNull(reopened.syncDao().tombstone(SYNC_FEATURE, feature.id))
+            assertEquals(setOf(resolveId), frontierOf(reopened, SYNC_FEATURE, feature.id))
+            assertSealAt(reopened, SYNC_FEATURE, feature.id, resolveId)
+            assertEquals(SyncConflict.RESOLVED, reopened.syncDao().conflict(conflict.id)!!.status)
+        } finally { reopened.close() }
+    }
+
+    @Test fun cf5KeepIncomingDeleteChoiceDeletesLocalEditAndConverges() = runBlocking {
+        val category = a.addCategory()
+        val feature = a.addFeature(category, "Shared", notes = "base")
+        a.exportTo(b)
+        a.store.delete(listOf(a.dao.feature(feature.id)!!))
+        b.store.save(b.dao.feature(feature.id)!!.copy(notes = "B edit"), category.name)
+        val pkg = a.sync.exportPackage(USER)
+        b.sync.importPackage(pkg, USER)
+        val conflict = b.sync.openConflicts(USER).single { it.recordId == feature.id }
+        val (localHead, incomingHead) = reviewedHeads(conflict.conflictKey)
+        b.sync.resolveConflict(conflict.id, keepLocal = false)
+        val resolveId = frontierOf(b.db, SYNC_FEATURE, feature.id).single()
+        val resolve = b.db.syncEventDao().event(resolveId)!!
+        assertEquals("resolve", resolve.operation)
+        assertEquals(setOf(localHead, incomingHead),
+            b.db.syncEventDao().parents(resolveId).map { it.parentEventId }.toSet())
+        assertTrue("the incoming deletion wins", resolve.deleted)
+        assertNull(b.dao.feature(feature.id))
+        val tomb = b.db.syncDao().tombstone(SYNC_FEATURE, feature.id)!!
+        assertTrue("the chosen deletion payload is applied", tomb.payloadJson.contains("base"))
+        assertSealAt(b.db, SYNC_FEATURE, feature.id, resolveId)
+        val resolved = b.db.syncDao().conflict(conflict.id)!!
+        assertEquals(SyncConflict.ACCEPTED_REMOTE, resolved.resolution)
+        assertTrue("the losing edit payload is preserved",
+            resolved.localPayloadJson!!.contains("B edit"))
+        // A held the deletion already; the exchange moves its frontier onto the resolve.
+        b.exportTo(a)
+        assertNull(a.dao.feature(feature.id))
+        assertNotNull(a.db.syncDao().tombstone(SYNC_FEATURE, feature.id))
+        assertTrue(a.sync.openConflicts(USER).isEmpty())
+        assertEquals(setOf(resolveId), frontierOf(a.db, SYNC_FEATURE, feature.id))
+        assertSealAt(a.db, SYNC_FEATURE, feature.id, resolveId)
+        val reopened = reopenDevice("b")
+        try {
+            assertNull(reopened.dao().feature(feature.id))
+            assertNotNull(reopened.syncDao().tombstone(SYNC_FEATURE, feature.id))
+            assertEquals(setOf(resolveId), frontierOf(reopened, SYNC_FEATURE, feature.id))
+            assertSealAt(reopened, SYNC_FEATURE, feature.id, resolveId)
+            assertEquals(SyncConflict.RESOLVED, reopened.syncDao().conflict(conflict.id)!!.status)
+        } finally { reopened.close() }
+    }
+
+    @Test fun cf6ThreeDeviceConvergenceAfterResolveOnA() = runBlocking {
+        val c = newDevice("c", "device-c", Credential("ghu_cccccccccccccccccccccccccccccccccccc", AuthMethod.DEVICE, "Iv23fixture"))
+        val category = a.addCategory()
+        val feature = a.addFeature(category, "Shared", notes = "base")
+        a.exportTo(b)
+        a.exportTo(c)
+        a.store.delete(listOf(a.dao.feature(feature.id)!!))
+        b.store.save(b.dao.feature(feature.id)!!.copy(notes = "B edit"), category.name)
+        // A reviews B's edit against its own deletion and keeps the live edit.
+        b.exportTo(a)
+        val conflict = a.sync.openConflicts(USER).single { it.recordId == feature.id }
+        assertTrue(conflict.localDeleted)
+        val (localHead, incomingHead) = reviewedHeads(conflict.conflictKey)
+        a.sync.resolveConflict(conflict.id, keepLocal = false)
+        val resolveId = frontierOf(a.db, SYNC_FEATURE, feature.id).single()
+        val resolve = a.db.syncEventDao().event(resolveId)!!
+        assertEquals("resolve", resolve.operation)
+        assertEquals(setOf(localHead, incomingHead),
+            a.db.syncEventDao().parents(resolveId).map { it.parentEventId }.toSet())
+        assertFalse(resolve.deleted)
+        assertEquals("B edit", a.dao.feature(feature.id)!!.notes)
+        assertEquals(SyncConflict.ACCEPTED_REMOTE, a.db.syncDao().conflict(conflict.id)!!.resolution)
+        // Both other devices converge on the resolve event without any conflict.
+        a.exportTo(b)
+        a.exportTo(c)
+        for (peer in listOf(b, c)) {
+            assertEquals("B edit", peer.dao.feature(feature.id)!!.notes)
+            assertTrue(peer.sync.openConflicts(USER).isEmpty())
+            assertEquals(setOf(resolveId), frontierOf(peer.db, SYNC_FEATURE, feature.id))
+            assertSealAt(peer.db, SYNC_FEATURE, feature.id, resolveId)
+        }
+        assertSealAt(a.db, SYNC_FEATURE, feature.id, resolveId)
+        // Reopen A and C: the converged row, frontier and seal persist.
+        val reopenedA = reopenDevice("a")
+        try {
+            assertEquals("B edit", reopenedA.dao().feature(feature.id)!!.notes)
+            assertEquals(setOf(resolveId), frontierOf(reopenedA, SYNC_FEATURE, feature.id))
+            assertSealAt(reopenedA, SYNC_FEATURE, feature.id, resolveId)
+        } finally { reopenedA.close() }
+        val reopenedC = reopenDevice("c")
+        try {
+            assertEquals("B edit", reopenedC.dao().feature(feature.id)!!.notes)
+            assertEquals(setOf(resolveId), frontierOf(reopenedC, SYNC_FEATURE, feature.id))
+            assertSealAt(reopenedC, SYNC_FEATURE, feature.id, resolveId)
+            assertTrue(reopenedC.syncDao().imports(USER).isNotEmpty())
+        } finally { reopenedC.close() }
+    }
+
+    @Test fun cf7ResolveThenEditPropagatesAsAnOrdinaryChild() = runBlocking {
+        val category = a.addCategory()
+        val feature = a.addFeature(category, "Shared", notes = "base")
+        a.exportTo(b)
+        a.store.delete(listOf(a.dao.feature(feature.id)!!))
+        b.store.save(b.dao.feature(feature.id)!!.copy(notes = "B edit"), category.name)
+        a.exportTo(b)
+        val conflict = b.sync.openConflicts(USER).single { it.recordId == feature.id }
+        b.sync.resolveConflict(conflict.id, keepLocal = true)
+        val resolveId = frontierOf(b.db, SYNC_FEATURE, feature.id).single()
+        b.store.save(b.dao.feature(feature.id)!!.copy(notes = "after resolve"), category.name)
+        val editHead = frontierOf(b.db, SYNC_FEATURE, feature.id).single()
+        assertNotEquals(resolveId, editHead)
+        val edit = b.db.syncEventDao().event(editHead)!!
+        assertEquals("edit", edit.operation)
+        assertEquals(listOf(resolveId), b.db.syncEventDao().parents(editHead).map { it.parentEventId })
+        b.exportTo(a)
+        assertEquals("after resolve", a.dao.feature(feature.id)!!.notes)
+        assertTrue(a.sync.openConflicts(USER).isEmpty())
+        assertEquals(setOf(editHead), frontierOf(a.db, SYNC_FEATURE, feature.id))
+        assertSealAt(a.db, SYNC_FEATURE, feature.id, editHead)
+        val reopened = reopenDevice("b")
+        try {
+            assertEquals("after resolve", reopened.dao().feature(feature.id)!!.notes)
+            assertEquals(setOf(editHead), frontierOf(reopened, SYNC_FEATURE, feature.id))
+            assertSealAt(reopened, SYNC_FEATURE, feature.id, editHead)
+        } finally { reopened.close() }
+    }
+
+    @Test fun cf8ResolveThenDeletePropagatesAsADeletion() = runBlocking {
+        val category = a.addCategory()
+        val feature = a.addFeature(category, "Shared", notes = "base")
+        a.exportTo(b)
+        a.store.delete(listOf(a.dao.feature(feature.id)!!))
+        b.store.save(b.dao.feature(feature.id)!!.copy(notes = "B edit"), category.name)
+        a.exportTo(b)
+        val conflict = b.sync.openConflicts(USER).single { it.recordId == feature.id }
+        b.sync.resolveConflict(conflict.id, keepLocal = true)
+        val resolveId = frontierOf(b.db, SYNC_FEATURE, feature.id).single()
+        b.store.delete(listOf(b.dao.feature(feature.id)!!))
+        val deleteHead = frontierOf(b.db, SYNC_FEATURE, feature.id).single()
+        val deletion = b.db.syncEventDao().event(deleteHead)!!
+        assertEquals("delete", deletion.operation)
+        assertTrue(deletion.deleted)
+        assertEquals(listOf(resolveId), b.db.syncEventDao().parents(deleteHead).map { it.parentEventId })
+        assertNull(b.dao.feature(feature.id))
+        // A still holds the resolve event; the new deletion fast-forwards over it.
+        b.exportTo(a)
+        assertNull(a.dao.feature(feature.id))
+        assertNotNull(a.db.syncDao().tombstone(SYNC_FEATURE, feature.id))
+        assertTrue(a.sync.openConflicts(USER).isEmpty())
+        assertEquals(setOf(deleteHead), frontierOf(a.db, SYNC_FEATURE, feature.id))
+        assertSealAt(a.db, SYNC_FEATURE, feature.id, deleteHead)
+        val reopened = reopenDevice("a")
+        try {
+            assertNull(reopened.dao().feature(feature.id))
+            assertNotNull(reopened.syncDao().tombstone(SYNC_FEATURE, feature.id))
+            assertEquals(setOf(deleteHead), frontierOf(reopened, SYNC_FEATURE, feature.id))
+            assertSealAt(reopened, SYNC_FEATURE, feature.id, deleteHead)
+        } finally { reopened.close() }
+    }
+
+    @Test fun cf9StaleChoiceAfterLocalEditIsRefusedAndChangesNothing() = runBlocking {
+        val category = a.addCategory()
+        val feature = a.addFeature(category, "Shared", notes = "base")
+        a.exportTo(b)
+        a.store.delete(listOf(a.dao.feature(feature.id)!!))
+        b.store.save(b.dao.feature(feature.id)!!.copy(notes = "B edit"), category.name)
+        a.exportTo(b)
+        val conflict = b.sync.openConflicts(USER).single { it.recordId == feature.id }
+        val (localHead, _) = reviewedHeads(conflict.conflictKey)
+        assertEquals(setOf(localHead), frontierOf(b.db, SYNC_FEATURE, feature.id))
+        b.store.save(b.dao.feature(feature.id)!!.copy(notes = "newer local edit"), category.name)
+        val afterEdit = frontierOf(b.db, SYNC_FEATURE, feature.id)
+        assertNotEquals("the local edit moved the frontier", setOf(localHead), afterEdit)
+        val result = runCatching { b.sync.resolveConflict(conflict.id, keepLocal = false) }
+        assertTrue("a stale choice is refused", result.exceptionOrNull() is UserError)
+        assertEquals("newer local edit", b.dao.feature(feature.id)!!.notes)
+        assertEquals(SyncConflict.OPEN, b.db.syncDao().conflict(conflict.id)!!.status)
+        // No resolve event exists and the frontier still holds only the post-edit head.
+        assertEquals(afterEdit, frontierOf(b.db, SYNC_FEATURE, feature.id))
+        assertTrue(afterEdit.none { b.db.syncEventDao().event(it)!!.operation == "resolve" })
+        assertSealAt(b.db, SYNC_FEATURE, feature.id, afterEdit.single())
+        val reopened = reopenDevice("b")
+        try {
+            assertEquals("newer local edit", reopened.dao().feature(feature.id)!!.notes)
+            assertEquals(afterEdit, frontierOf(reopened, SYNC_FEATURE, feature.id))
+            assertEquals(SyncConflict.OPEN, reopened.syncDao().conflict(conflict.id)!!.status)
+            assertTrue(reopened.syncDao().conflictList(USER).single().status == SyncConflict.OPEN)
+        } finally { reopened.close() }
+    }
+
+    @Test fun cf10ReimportOfAResolvedConflictChangesNothing() = runBlocking {
+        val category = a.addCategory()
+        val feature = a.addFeature(category, "Shared", notes = "base")
+        a.exportTo(b)
+        a.store.delete(listOf(a.dao.feature(feature.id)!!))
+        b.store.save(b.dao.feature(feature.id)!!.copy(notes = "B edit"), category.name)
+        val pkg = a.sync.exportPackage(USER)
+        b.sync.importPackage(pkg, USER)
+        val conflict = b.sync.openConflicts(USER).single { it.recordId == feature.id }
+        b.sync.resolveConflict(conflict.id, keepLocal = true)
+        val resolveId = frontierOf(b.db, SYNC_FEATURE, feature.id).single()
+        val before = b.snapshot()
+        val again = b.sync.importPackage(pkg, USER)
+        assertTrue("the replay is a duplicate", again.duplicatePackage)
+        assertEquals("nothing changed by the replay", before, b.snapshot())
+        assertTrue(b.sync.openConflicts(USER).isEmpty())
+        assertEquals(1, b.db.syncDao().conflictList(USER).size)
+        assertEquals(SyncConflict.RESOLVED, b.db.syncDao().conflict(conflict.id)!!.status)
+        assertEquals(setOf(resolveId), frontierOf(b.db, SYNC_FEATURE, feature.id))
+        assertSealAt(b.db, SYNC_FEATURE, feature.id, resolveId)
+        val reopened = reopenDevice("b")
+        try {
+            assertEquals(setOf(resolveId), frontierOf(reopened, SYNC_FEATURE, feature.id))
+            assertSealAt(reopened, SYNC_FEATURE, feature.id, resolveId)
+            assertEquals(SyncConflict.RESOLVED, reopened.syncDao().conflict(conflict.id)!!.status)
+            assertTrue(reopened.syncDao().imports(USER).isNotEmpty())
+        } finally { reopened.close() }
+    }
+
+    @Test fun cf11LaterDistinctConflictWithIdenticalContentIsNotSuppressed() = runBlocking {
+        val category = a.addCategory()
+        val feature = a.addFeature(category, "Shared", notes = "base")
+        a.exportTo(b)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "A1"), category.name)
+        b.store.save(b.dao.feature(feature.id)!!.copy(notes = "B1"), category.name)
+        a.exportTo(b)
+        val first = b.sync.openConflicts(USER).single { it.recordId == feature.id }
+        b.sync.resolveConflict(first.id, keepLocal = true)
+        assertEquals("B1", b.dao.feature(feature.id)!!.notes)
+        // Both sides round-trip back to the very contents of the first conflict under fresh heads.
+        b.store.save(b.dao.feature(feature.id)!!.copy(notes = "B2"), category.name)
+        b.store.save(b.dao.feature(feature.id)!!.copy(notes = "B1"), category.name)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "A2"), category.name)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "A1"), category.name)
+        a.exportTo(b)
+        val conflicts = b.db.syncDao().conflictList(USER)
+        assertEquals("the resolved row stays history", 2, conflicts.size)
+        val second = b.sync.openConflicts(USER).single { it.recordId == feature.id }
+        assertNotEquals("different reviewed heads make a different conflict",
+            first.conflictKey, second.conflictKey)
+        assertTrue(second.conflictKey.startsWith("event:"))
+        // Same visible content on both sides, yet the resolved conflict never suppresses it.
+        assertEquals("B1", notesIn(first.localPayloadJson))
+        assertEquals("B1", notesIn(second.localPayloadJson))
+        assertEquals("A1", notesIn(first.remotePayloadJson))
+        assertEquals("A1", notesIn(second.remotePayloadJson))
+        assertEquals(SyncConflict.RESOLVED, b.db.syncDao().conflict(first.id)!!.status)
+        assertEquals(SyncConflict.OPEN, second.status)
+        assertEquals("B1", b.dao.feature(feature.id)!!.notes)
+        val reopened = reopenDevice("b")
+        try {
+            assertEquals(2, reopened.syncDao().conflictList(USER).size)
+            assertEquals(SyncConflict.RESOLVED, reopened.syncDao().conflict(first.id)!!.status)
+            assertEquals(SyncConflict.OPEN, reopened.syncDao().conflict(second.id)!!.status)
+            assertEquals("B1", reopened.dao().feature(feature.id)!!.notes)
+        } finally { reopened.close() }
+    }
+
+    @Test fun cf12DependencyRemovedBetweenConflictAndResolutionRefusesTheChoice() = runBlocking {
+        val category = a.addCategory()
+        val feature = a.addFeature(category, "Target")
+        val bug = a.addBug("Crash")
+        a.exportTo(b)
+        a.store.saveBug(a.dao.bug(bug.id)!!.copy(notes = "remote", linkedItemId = feature.id))
+        b.store.saveBug(b.dao.bug(bug.id)!!.copy(notes = "local"))
+        a.exportTo(b)
+        val conflict = b.sync.openConflicts(USER).single { it.recordId == bug.id }
+        assertTrue(conflict.conflictKey.startsWith("event:"))
+        b.store.delete(listOf(b.dao.feature(feature.id)!!))
+        val headsAfterDelete = frontierOf(b.db, SYNC_BUG, bug.id)
+        val result = runCatching { b.sync.resolveConflict(conflict.id, keepLocal = false) }
+        assertTrue("the choice is refused without its dependency", result.exceptionOrNull() is UserError)
+        assertEquals("local", b.dao.bug(bug.id)!!.notes)
+        assertNull(b.dao.bug(bug.id)!!.linkedItemId)
+        assertEquals(SyncConflict.OPEN, b.db.syncDao().conflict(conflict.id)!!.status)
+        // No resolve event was written and nothing about the bug moved.
+        assertEquals(headsAfterDelete, frontierOf(b.db, SYNC_BUG, bug.id))
+        assertTrue(headsAfterDelete.none { b.db.syncEventDao().event(it)!!.operation == "resolve" })
+        val reopened = reopenDevice("b")
+        try {
+            assertEquals("local", reopened.dao().bug(bug.id)!!.notes)
+            assertEquals(SyncConflict.OPEN, reopened.syncDao().conflict(conflict.id)!!.status)
+            assertEquals(headsAfterDelete, frontierOf(reopened, SYNC_BUG, bug.id))
+        } finally { reopened.close() }
+    }
+
     companion object {
         const val USER = 10L
         const val REPO = 42L
