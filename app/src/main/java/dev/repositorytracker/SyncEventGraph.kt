@@ -155,6 +155,9 @@ internal fun envelopeMatchingHead(
  * falls back to the schema-2 planner with byte-identical behaviour.
  */
 internal fun eventPathUsable(pkg: SyncPackage): Boolean {
+    // I16: schema-1/2 packages keep the legacy planner. Only the schema-2 carrier that a
+    // schema-3 file decodes into may take the event path, even when a graph rides along.
+    if (pkg.schemaVersion != SYNC_SCHEMA_VERSION) return false
     val graph = pkg.eventGraph ?: return false
     val eventsById = graph.events.associateBy { it.eventId }
     val headsBySource = mutableMapOf<WireSource, MutableList<WireHead>>()

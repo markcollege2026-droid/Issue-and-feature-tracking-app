@@ -694,26 +694,26 @@ class DeviceSyncTest {
 
     @Test fun boundedHistoryPrunesOldBaseButUnknownVersionsAndTombstonesStayConservative() = runBlocking {
         val (feature, category) = a.syncedFeature()
-        val v0 = a.sync.exportPackage(USER)
+        val v0 = a.sync.exportLegacyPackage(USER)
         val v0Hash = syncContentHash(canonicalPayloadJson(SYNC_FEATURE, feature))
         b.sync.importPackage(v0, USER)
         // A successful identical import establishes V0 as an actual common base on A.
-        a.sync.importPackage(b.sync.exportPackage(USER), USER)
+        a.sync.importPackage(b.sync.exportLegacyPackage(USER), USER)
         assertEquals(v0Hash, a.db.syncDao().meta(SYNC_FEATURE, feature.id)?.baseHash)
 
         var v1: SyncPackage? = null
         repeat(SYNC_MAX_ANCESTORS_PER_RECORD + 1) { index ->
             val current = a.dao.feature(feature.id)!!
             a.store.save(current.copy(notes = "A version ${index + 1}"), category.name)
-            if (index == 0) v1 = a.sync.exportPackage(USER)
+            if (index == 0) v1 = a.sync.exportLegacyPackage(USER)
         }
-        val v129 = a.sync.exportPackage(USER)
+        val v129 = a.sync.exportLegacyPackage(USER)
         val v129Envelope = v129.records.single { it.recordId == feature.id }
         assertEquals(SYNC_MAX_ANCESTORS_PER_RECORD, v129Envelope.ancestorHashes.size)
         assertEquals(v0Hash, v129Envelope.baseHash)
         assertTrue(v0Hash !in v129Envelope.ancestorHashes)
-        // exportPackage calls the real codec validation; reaching here proves the full package,
-        // including the pruned-but-valid base, passes the production validator.
+        // exportLegacyPackage calls the real codec validation; reaching here proves the full
+        // package, including the pruned-but-valid base, passes the production validator.
 
         // B changed independently from V0. A's full history cannot prove which side descends
         // from the old base, so import must preserve B's data in a conflict, never overwrite it.
@@ -741,14 +741,14 @@ class DeviceSyncTest {
 
         // Immediate predecessor is still enough to fast-forward after the pruning boundary.
         a.store.save(a.dao.feature(feature.id)!!.copy(notes = "A version 130"), category.name)
-        val v130 = a.sync.exportPackage(USER)
+        val v130 = a.sync.exportLegacyPackage(USER)
         assertEquals(1, c.sync.importPackage(v130, USER).updates)
         assertEquals("A version 130", c.dao.feature(feature.id)?.notes)
 
         // The deletion carries the same bounded lineage and the old base remains separately
         // present. An independent edit is not in that ancestry and therefore conflicts.
         a.store.delete(listOf(a.dao.feature(feature.id)!!))
-        val deletion = a.sync.exportPackage(USER)
+        val deletion = a.sync.exportLegacyPackage(USER)
         val tomb = deletion.tombstones.single { it.recordId == feature.id }
         assertEquals(v0Hash, tomb.baseHash)
         assertEquals(SYNC_MAX_ANCESTORS_PER_RECORD, tomb.ancestorHashes.size)
@@ -919,7 +919,7 @@ class DeviceSyncTest {
         val oldHead = heads.single()
         val oldParents = b.db.syncEventDao().parents(oldHead.eventId).map { it.parentEventId }.sorted()
         a.store.save(a.dao.feature(feature.id)!!.copy(notes = "imported legacy"), category.name)
-        val pkg = a.sync.exportPackage(USER)
+        val pkg = a.sync.exportLegacyPackage(USER)
         val plan = b.sync.preview(pkg, USER)
         // The temporary guard is gone: preview is not blocked, and because both sides
         // changed the schema-2 planner records a conflict instead of refusing the file.
@@ -952,7 +952,7 @@ class DeviceSyncTest {
         val headsBefore = b.db.syncEventDao().heads(USER, REPO, SYNC_FEATURE, claim.logicalId)
             .map { it.eventId }.sorted()
         val sealBefore = b.db.syncEventDao().alignment(USER, REPO, SYNC_FEATURE, feature.id)!!.eventId
-        val sameContent = b.sync.exportPackage(USER)
+        val sameContent = b.sync.exportLegacyPackage(USER)
         val plan = b.sync.preview(sameContent, USER)
         // Equal content is not blocked: the planner skips it as identical and no history
         // question arises, so the import applies as a recorded no-op.
@@ -1075,7 +1075,7 @@ class DeviceSyncTest {
         val claim = b.db.syncEventDao().sources(USER, REPO, SYNC_FEATURE, feature.id).single()
         val heads = b.db.syncEventDao().heads(USER, REPO, SYNC_FEATURE, claim.logicalId)
         a.store.save(a.dao.feature(feature.id)!!.copy(notes = "remote"), category.name)
-        val pkg = a.sync.exportPackage(USER)
+        val pkg = a.sync.exportLegacyPackage(USER)
         b.db.close()
         val reopened = Room.databaseBuilder(context, TrackerDatabase::class.java, "sync-test-${b.label}.db")
             .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8).build()
