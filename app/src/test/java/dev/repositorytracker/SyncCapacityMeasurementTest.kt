@@ -105,7 +105,7 @@ class SyncCapacityMeasurementTest {
         assertEquals(999, b.dao().features(USER).first().size)
         println(
             "capacity: 1,000-record package = ${graph!!.events.size} events, " +
-                "%.0f bytes; export %.0f ms, import %.0f ms (additions=${summary.additions})".format(bytes, exportMs, importMs)
+                "%d bytes; export %.0f ms, import %.0f ms (additions=${summary.additions})".format(bytes, exportMs, importMs)
         )
     }
 
@@ -142,7 +142,9 @@ class SyncCapacityMeasurementTest {
         }
         // Exact count: rows and reachable events are the same set here (each record's chain
         // hangs off its baselined checkpoint).
-        val base = db.query("SELECT COUNT(*) FROM sync_events", null).use { c -> c.moveToFirst(); c.getInt(0) }
+        val base = db.withTransaction {
+            db.query("SELECT COUNT(*) FROM sync_events", null).use { c -> c.moveToFirst(); c.getInt(0) }
+        }
         val need = 10_000 - base
         assertTrue("seed produced $base events; expected fewer than 10,000", need > 0)
         val perRecord = need / records.size
@@ -186,7 +188,7 @@ class SyncCapacityMeasurementTest {
         val bytes = SyncPackageCodec.encode(pkg).toByteArray(Charsets.UTF_8).size
         println(
             "capacity: synthetic large workspace export = ${graph.events.size} events, " +
-                "%.0f bytes in %.0f ms".format(bytes, exportMs)
+                "%d bytes in %.0f ms".format(bytes, exportMs)
         )
 
         // One event past the limit: the full export fails safely and names the legacy export
