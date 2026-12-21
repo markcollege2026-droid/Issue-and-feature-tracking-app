@@ -1,10 +1,12 @@
 # Device sync: manual workspace transfer between Android devices
 
-> **Reliability warning:** Exchanged packages still use content hashes for ancestry, not unique
-> version events, so repeated content (X → Y → X), deletion/restoration and remapped histories can
-> be ambiguous *across devices*. Each device now records its own local event history (Stage 3,
-> see below), but that history is not transported in schema-2 packages. Do not rely on device sync
-> as a backup or assume every delayed exchange is safe. Keep independent copies of important data.
+> **Status:** The default exchange is the schema-3 event package (Stage 4): both devices exchange
+> the recorded event graph, so ancestry is proven, equal states join their histories, and
+> concurrent or unknown versions become explicit conflicts instead of timestamp guesses. The older
+> schema-2 content-hash exchange is still accepted on import and still available as an explicit
+> **legacy export** for older installations; across that legacy path, repeated content (X → Y → X),
+> deletion/restoration and remapped histories can still be ambiguous. Do not rely on device sync as
+> a backup. Keep independent copies of important data.
 
 ## Stage 3: local event history (shipped)
 
@@ -24,6 +26,32 @@ than deleting data. The export keeps your records; it does not keep event histor
 
 Physical-device verification of the upgrade, first edit, import and reopen is still required from
 the owner; JVM/Robolectric and emulator runs do not substitute for it.
+
+## Stage 4: event-graph exchange (shipped)
+
+Schema-3 packages carry every record's event history (create/edit/delete/restore/resolve events
+and their parent edges), so the receiving device compares **frontiers** (each record's full set of
+heads) instead of guessing ancestry from content hashes:
+
+- Incoming history that is a proven ancestor of what this device already has is a no-op; an
+  already-seen head with identical content is a no-op. Re-importing a completed package never
+  changes anything.
+- When both devices hold the same canonical payload **and** the same live/deleted state for
+  concurrent versions, the histories **join** without a conflict. The same payload with differing
+  live/deleted state is a conflict, never a silent merge.
+- Unknown or concurrent ancestry with any content difference becomes an **event conflict** keyed
+  by the two reviewed head events (`event:<local>:<incoming>`). Timestamps, revisions and device
+  IDs never break ties; both versions stay stored until the user decides.
+- Resolving **Keep this device's** or **Use imported** writes a resolve event whose parents are
+  exactly the two reviewed heads, so the decision itself becomes history and propagates by
+  ordinary fast-forward on the next exchange. Delete-versus-edit conflicts resolve the same way.
+- Each device's own pre-sync baseline checkpoints are anchors of local history only; they never
+  cause automatic joins with incoming history.
+- Every import and every resolution commits in one transaction: a failed import leaves the
+  workspace exactly as it was.
+
+Repeated content, deletion/restoration and remapped IDs are unambiguous on this path because
+versions have unique event IDs. The hash-based rules below describe the legacy schema-2 path.
 
 Repo Ledger can exchange locally maintained workspace data between two Android devices without a
 server, an account service or Firebase. You export a checksum-verified sync package on one device,
@@ -96,9 +124,18 @@ scoped GitHub issue ID; schema-2 remapped ancestry has known limitations. A pack
 new live record and an older tombstone with the same natural key. Older schema-2 installations
 reject such files as conflicting; upgrade the receiving installation before importing them.
 
-## Package format (schema version 2; schema-1 imports supported)
+## Package formats: schema 3 (default), schema 2 (legacy export), schema 1/2 (accepted on import)
 
-UTF-8 JSON, currently limited to 16 MB and 100,000 envelopes:
+The **default export** is schema 3: the schema-2 record and tombstone envelopes shown below plus
+the full event graph (events with parents and payload hashes, declared heads, and explicit
+external boundary references). See `docs/sync-package-v3.md` for the codec contract and its
+limits. The **legacy export** writes schema 2 exactly as documented below, without the event
+graph, for older installations; it is also the export the over-limit rejection message points at.
+Imports accept schema 3, schema 2 and schema 1. Schema-1/2 content keeps its original hash-based
+merge semantics and becomes unknown-ancestry boundary history in the event graph.
+
+The schema-2 envelope shape (legacy export and accepted imports), UTF-8 JSON, currently limited
+to 16 MB and 100,000 envelopes:
 
 ```json
 {
@@ -156,14 +193,16 @@ UTF-8 JSON, currently limited to 16 MB and 100,000 envelopes:
 
 ## Merge and conflict rules
 
-Import never wholesale-replaces the receiving workspace. For each record the planner compares
-content hashes and recorded bases (never timestamps alone):
+Import never wholesale-replaces the receiving workspace. For schema-3 packages the planner
+compares event frontiers and exact event bytes; for schema-1/2 packages it compares content
+hashes and recorded bases. Timestamps alone never decide anything:
 
 | Situation | Result |
 |---|---|
 | Record unknown locally | Added with its original ID and relationships |
 | Identical content | Skipped (idempotent) |
-| One side's content hash appears in retained ancestry | The current planner uses this as ancestry evidence; repeated content can make the result ambiguous |
+| Concurrent versions with the same payload and the same live/deleted state | The histories join without a conflict (schema 3; requires both to match — payload **and** deleted flag) |
+| One side's content hash appears in retained ancestry | Legacy schema-2 path only: the planner uses this as ancestry evidence; repeated content can make the result ambiguous |
 | A package's ancestry does not establish a relationship | It is not assumed to be older or newer; if both sides may have changed, both versions are preserved as a conflict |
 | Only one side changed since the common version | That change is applied |
 | Both sides changed since the common version | Conflict; both versions preserved, nothing overwritten |
@@ -183,20 +222,28 @@ Rules and safeguards:
   Tombstones are exported with every package and are **retained indefinitely** in this version —
   they are only ever replaced by a newer tombstone for the same record. A future cleanup may drop
   a tombstone only after all known devices have acknowledged it.
-- Conflicts are stored with both payloads, revisions, timestamps and origin devices. Resolve them
-  in **Workspace settings → Device sync** with **Keep this device's** or **Use imported**. The
-  losing version stays in the resolved conflict row. Resolution creates a fresh revision based on
-  the other version, so the decision propagates on the next exchange instead of re-conflicting.
-- Each schema-2 envelope carries the retained ancestor hashes for its record lineage, plus the
-  existing immediate predecessor fields. Records and tombstones retain at most 128 ancestor hashes
+- Conflicts are stored with both payloads, revisions, timestamps and origin devices; schema-3
+  event conflicts are keyed by the two reviewed head events (`event:<local>:<incoming>`), and no
+  timestamp, revision or device ID ever breaks a tie. Resolve them in **Workspace settings →
+  Device sync** with **Keep this device's** or **Use imported**. The losing version stays in the
+  resolved conflict row. On the schema-3 path, resolution writes a resolve event whose parents are
+  exactly the two reviewed heads and the chosen state becomes the record's new head, so the
+  decision propagates by fast-forward on the next exchange; on the legacy path, resolution creates
+  a fresh revision based on the other version.
+- On the legacy schema-2 path, each envelope carries the retained ancestor hashes for its record
+  lineage, plus the existing immediate predecessor fields. Records and tombstones retain at most 128 ancestor hashes
   (nearest known ancestors first); anything older than that horizon is treated as unknown and may
   require conflict review rather than being guessed. Packages are also bounded by the existing
-  16 MiB limit, 100,000-record limit, and a 20,000-total-ancestry-entry budget. Exporting — including
+  16 MiB limit, 100,000-record limit, and a 20,000-total-ancestry-entry budget (schema 3 adds
+  the event-graph limits in `docs/sync-package-v3.md`: 10,000 events, 50,000 edges/reviewed
+  heads, 10,000 external references, 64 nesting levels and 16 MiB, with bounded graph
+  traversal). Exporting — including
   saving, sharing, cancelling or abandoning a package — never advances a record's common base,
   because creating a file proves nothing about receipt. Bases advance only when a version is
-  successfully imported or a conflict is resolved. The hash-based planner can recognize some delayed distinct-content versions, but repeated
-  content and remapped IDs are ambiguous. These hashes must not be treated as a general proof of
-  event identity or as a lossless synchronization guarantee.
+  successfully imported or a conflict is resolved. The legacy hash-based planner can recognize some delayed distinct-content versions, but
+  repeated content and remapped IDs are ambiguous there; these hashes must not be treated as a
+  general proof of event identity or as a lossless synchronization guarantee. Schema-3 exchange
+  identifies versions by unique event IDs instead.
 - Tombstones carry the last genuinely common version as their base, not the version that was
   deleted, and retain the same bounded ancestor history as live records. If the deleter had
   unsynchronized edits, those edits are included in the deleted payload and known lineage; an
@@ -209,8 +256,12 @@ Rules and safeguards:
   transaction, so a stale preview cannot authorize an unsafe import.
 - Imports are atomic: validation, preview, then one Room transaction. A failure (corrupt file,
   account mismatch, constraint error) leaves the workspace unchanged and is not recorded as a
-  successful import; the reason is shown in Device sync status.
-- Successfully applied package IDs are recorded; re-importing the same package is a no-op.
+  successful import; the reason is shown in Device sync status. Event ingest, conflict rows,
+  frontier moves, seals and workspace rows all roll back together.
+- Successfully applied package IDs are recorded with a content digest; re-importing the same
+  package is a no-op, and reusing a package ID with different contents is rejected. A repeated
+  event ID with identical bytes is an idempotent skip; the same event ID with different bytes is
+  rejected before anything is applied.
 
 All local mutation paths (create/edit/archive/restore/reorder/merge/delete for categories,
 features and bugs, plus bug publish-state changes) update sync metadata. Records created before
@@ -222,9 +273,14 @@ migration itself.
 Schema version 3 (`MIGRATION_2_3`) only adds sync tables; `MIGRATION_1_2` and all existing
 workspace tables are untouched. Schema version 4 (`MIGRATION_3_4`) adds nullable/defaulted
 immediate-predecessor and remote-base columns. Schema version 5 (`MIGRATION_4_5`) adds retained
-ancestry JSON columns to record metadata, tombstones and conflicts. All migrations are additive;
-existing v4 rows start with empty retained history and continue to use their base/immediate
-predecessor metadata. No destructive migration is used.
+ancestry JSON columns to record metadata, tombstones and conflicts. Schema version 6
+(`MIGRATION_5_6`) adds the event-graph tables (events, parent edges, source/logical identities,
+heads, identity decision/member/proposal rows, legacy checkpoints and import receipts) without
+rewriting old rows. Version 7 (`MIGRATION_6_7`) isolates import receipts per account, and version
+8 (`MIGRATION_7_8`) adds the write journal and record-alignment seals used by the recording
+coordinator. All migrations are additive; existing rows keep their base/immediate predecessor
+metadata. No destructive migration is used, Room stays at version 8 (D4-4), and a downgrade is
+refused rather than destructive: export a package before an older build opens a newer database.
 
 - `sync_meta` — per-record revision, base revision/hash, content hash, predecessor hash/revision,
   bounded retained ancestor hashes, modified time, origin device.
@@ -235,6 +291,13 @@ predecessor metadata. No destructive migration is used.
 - `sync_imports` — applied package IDs with source device, schema version and result summary.
 - `sync_device` — this installation's stable random device ID (generated once).
 - `sync_state` — last export/import times and last rejection, shown in the UI.
+- `sync_events`, `sync_event_parents`, `sync_event_heads` — the recorded event graph: immutable
+  events with canonical payload bytes and digest, one row per parent edge, and each record's full
+  head set.
+- `sync_record_alignment` — the per-record seal: logical ID, shown event and exact expected heads.
+- `sync_write_journal` — keys written outside the coordinator, settled at the next recording.
+- `sync_legacy_checkpoints`, `sync_source_identities`, `sync_logical_identities` — baseline
+  checkpoints and the identity rows behind the event graph.
 
 ## Architecture and future Firebase transport
 
@@ -271,6 +334,8 @@ validation and `SyncMergePlanner`. Room entities and merge rules contain no Fire
   there is no deep-link/view-intent registration for sync files.
 - Repository-specific export is not offered yet; the format already scopes every envelope by
   repository ID so it can be added without a format change.
+- Independently created categories with the same name are never silently merged (see Identity
+  above); automatically reconciling such identities is intentionally deferred to Stage 5.
 - Automated tests simulate two devices with independent databases. They are not a substitute for
   the physical two-device checklist in `docs/device-testing.md`.
 
