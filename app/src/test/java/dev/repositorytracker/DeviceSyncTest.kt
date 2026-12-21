@@ -2697,7 +2697,7 @@ class DeviceSyncTest {
         val legacyPkg = b.sync.exportLegacyPackage(USER)
         a.sync.importPackage(legacyPkg, USER)
         val boundary = frontierOf(a.db, SYNC_FEATURE, feature.id).single()
-        assertEquals("base", a.dao().feature(feature.id)!!.notes)
+        assertEquals("base", a.dao.feature(feature.id)!!.notes)
         // B progresses to a real edit; the boundary has no proven relation to it.
         b.store.save(b.dao.feature(feature.id)!!.copy(notes = "B1"), x.name)
         val eB = frontierOf(b.db, SYNC_FEATURE, feature.id).single()
@@ -2707,7 +2707,7 @@ class DeviceSyncTest {
         val conflict = a.sync.openConflicts(USER).single { it.recordId == feature.id }
         assertEquals("event:$boundary:$eB", conflict.conflictKey)
         assertEquals(SyncConflict.OPEN, conflict.status)
-        assertEquals("base", a.dao().feature(feature.id)!!.notes)
+        assertEquals("base", a.dao.feature(feature.id)!!.notes)
         // The user accepts the imported version: the resolve event joins the unknown boundary
         // into the record's history instead of discarding either parent.
         a.sync.resolveConflict(conflict.id, keepLocal = false)
@@ -2717,7 +2717,7 @@ class DeviceSyncTest {
         assertEquals(setOf(boundary, eB), resolve.parents.toSet())
         assertEquals(a.sync.deviceId(), resolve.originDeviceId)
         assertFalse(resolve.deleted)
-        assertEquals("B1", a.dao().feature(feature.id)!!.notes)
+        assertEquals("B1", a.dao.feature(feature.id)!!.notes)
         assertSealAt(a.db, SYNC_FEATURE, feature.id, head)
         assertNotNull("the boundary is kept as history", a.db.syncEventDao().event(boundary))
         assertNull(a.db.syncDao().tombstone(SYNC_FEATURE, feature.id))
