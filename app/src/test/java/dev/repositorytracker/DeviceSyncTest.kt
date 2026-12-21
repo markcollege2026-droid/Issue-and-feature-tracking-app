@@ -2394,6 +2394,22 @@ class DeviceSyncTest {
         }
     }
 
+    /** Reports the first differing fingerprint lines compactly: CI annotations truncate. */
+    private fun assertFingerprintsEqual(context: String, expected: List<String>, actual: List<String>) {
+        if (expected == actual) return
+        val diffs = mutableListOf<String>()
+        for (i in expected.indices) {
+            val a = expected[i].lines()
+            val b = actual[i].lines()
+            if (a.size != b.size) diffs += "dump$i line-count ${a.size} vs ${b.size}"
+            for (j in a.indices) {
+                val other = b.getOrNull(j) ?: "<missing>"
+                if (a[j] != other) diffs += "dump$i line$j E:${a[j].take(150)} A:${other.take(150)}"
+            }
+        }
+        fail("$context fingerprint differs: ${diffs.take(3).joinToString(" || ")}")
+    }
+
     private fun eventCount(db: TrackerDatabase, type: String, sourceId: String): Int =
         db.openHelper.readableDatabase.query(
             "SELECT COUNT(*) FROM sync_events WHERE recordType = ? AND sourceRecordId = ?",
@@ -2560,8 +2576,8 @@ class DeviceSyncTest {
             val state = runTwoDeviceSchedule(order)
             val reference = expected
             if (reference == null) expected = state
-            else assertEquals("delivery order $order converges to the same persisted state",
-                reference, state)
+            else assertFingerprintsEqual("delivery order $order", listOf(reference.first, reference.second),
+                listOf(state.first, state.second))
         }
         assertNotNull("at least one schedule ran", expected)
     }
@@ -2686,7 +2702,7 @@ class DeviceSyncTest {
     @Test fun cv2ThreeDeviceDelayedDeliveryConverges() = runBlocking {
         val inOrder = runThreeDeviceSchedule(listOf(0, 1, 2, 3, 4, 5))
         val delayed = runThreeDeviceSchedule(listOf(4, 2, 5, 0, 3, 1))
-        assertEquals("delayed out-of-order delivery converges to the in-order state", inOrder, delayed)
+        assertFingerprintsEqual("delayed out-of-order delivery", inOrder, delayed)
     }
 
     @Test fun cv3ResolveJoinsAnUnknownBoundary() = runBlocking {
