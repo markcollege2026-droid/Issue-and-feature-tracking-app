@@ -927,6 +927,7 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
             // D4-3: the planner compares every head's stored payload and deleted flag, so
             // each local head's state travels with the frontier (a head that cannot be
             // decoded has unknown state and never joins).
+            val baselineHeads = heads.filterTo(mutableSetOf()) { dao.baselineCheckpoint(it) != null }
             val headStates = heads.mapNotNull { id ->
                 val wire = loadWireEvent(id) ?: return@mapNotNull null
                 val canonical = runCatching {
@@ -935,7 +936,7 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
                 id to EventHeadState(canonical, wire.deleted)
             }.toMap()
             frontiers[envelope.recordType to envelope.recordId] =
-                LocalEventFrontier(logical, seal.eventId, heads, headStates)
+                LocalEventFrontier(logical, seal.eventId, heads, headStates, baselineHeads)
             seedIds += heads
         }
         val externalIds = graph.externalParents.mapTo(mutableSetOf()) { it.eventId }

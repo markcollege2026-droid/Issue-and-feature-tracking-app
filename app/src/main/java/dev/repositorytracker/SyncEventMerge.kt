@@ -28,6 +28,13 @@ internal data class LocalEventFrontier(
      * (plan D4-3): a head missing from the map has unknown state and never joins.
      */
     val headStates: Map<String, EventHeadState> = emptyMap(),
+    /**
+     * Local heads that are baseline anchors (checkpoint kind live/deleted) rather than
+     * recorded changes. A baseline pins pre-existing content; it never produced a state,
+     * so it is not a D4-3 fork participant: identical content keeps its identical-skip
+     * (a plan taken before the baseline must stay confirmable after it).
+     */
+    val baselineHeads: Set<String> = emptySet(),
 )
 
 /** Read-only inputs for [SyncEventMerge.plan]. */
@@ -264,41 +271,52 @@ internal object SyncEventMerge {
                     val joinHeads = frontier.heads + incomingHeadIds
                     val sharedLogical = frontier.logicalId
                     val incomingPayload = envelope.payload
-                    val headsShareState = contentEqual && sharedLogical != null &&
-                        incomingPayload != null && joinHeads.size >= 2 &&
+                    fun headStateOf(id: String): EventHeadState? =
+                        frontier.headStates[id] ?: eventsById[id]?.let { event ->
+                            EventHeadState(runCatching {
+                                SyncPackageV3Codec.canonicalPayload(event.payload)
+                            }.getOrNull(), event.deleted)
+                        }
+                    val headsAllEqual = sharedLogical != null && incomingPayload != null &&
+                        joinHeads.size >= 2 &&
                         headsBySource[source].orEmpty().all { it.logicalId == sharedLogical } &&
                         joinHeads.all { id ->
-                            val state = frontier.headStates[id]
-                                ?: eventsById[id]?.let { event ->
-                                    EventHeadState(runCatching {
-                                        SyncPackageV3Codec.canonicalPayload(event.payload)
-                                    }.getOrNull(), event.deleted)
-                                } ?: return@all false
-                            val payload = state.canonicalPayload ?: return@all false
+                            val state = headStateOf(id) ?: return@all false
                             joinHeads.all { other ->
-                                val otherState = when {
-                                    other in frontier.headStates -> frontier.headStates[other]
-                                    else -> eventsById[other]?.let { event ->
-                                        EventHeadState(runCatching {
-                                            SyncPackageV3Codec.canonicalPayload(event.payload)
-                                        }.getOrNull(), event.deleted)
-                                    }
-                                } ?: return@all false
+                                val otherState = headStateOf(other) ?: return@all false
                                 otherState.deleted == state.deleted &&
-                                    otherState.canonicalPayload == payload
+                                    otherState.canonicalPayload == state.canonicalPayload
                             }
                         }
-                    if (headsShareState && sharedLogical != null && incomingPayload != null) {
-                        joins += PlannedJoin(
-                            recordType = type, recordId = canonical,
-                            repoId = envelope.gitHubRepositoryId, gitHubUserId = envelope.gitHubUserId,
-                            logicalId = sharedLogical, localHeads = frontier.heads.sorted(),
-                            incomingHeads = incomingHeadIds.sorted(),
-                            payload = incomingPayload, deleted = envelope.deleted,
-                        )
-                    } else {
-                        conflictFromLocalState(envelope, planned, frontier.shownEventId, incomingShown,
-                            localRecord, localTombstone)
+                    val headsKnownDifferent = joinHeads.any { id ->
+                        val state = headStateOf(id) ?: return@any false
+                        joinHeads.any { other ->
+                            val otherState = headStateOf(other) ?: return@any false
+                            otherState.deleted != state.deleted ||
+                                otherState.canonicalPayload != state.canonicalPayload
+                        }
+                    }
+                    when {
+                        contentEqual && headsAllEqual && sharedLogical != null &&
+                            incomingPayload != null &&
+                            frontier.heads.none { it in frontier.baselineHeads } ->
+                            joins += PlannedJoin(
+                                recordType = type, recordId = canonical,
+                                repoId = envelope.gitHubRepositoryId, gitHubUserId = envelope.gitHubUserId,
+                                logicalId = sharedLogical, localHeads = frontier.heads.sorted(),
+                                incomingHeads = incomingHeadIds.sorted(),
+                                payload = incomingPayload, deleted = envelope.deleted,
+                            )
+                        contentEqual && !headsKnownDifferent ->
+                            // Identical content and nothing proven different to reconcile:
+                            // baseline anchors and undecodable heads keep the schema-2
+                            // "identical" skip, so a preview taken before a baseline still
+                            // confirms after it (plan 5.5).
+                            skipped += SkippedRecord(type, canonical, envelope, planned.contentHash,
+                                familyReason())
+                        else ->
+                            conflictFromLocalState(envelope, planned, frontier.shownEventId,
+                                incomingShown, localRecord, localTombstone)
                     }
                 }
             }
