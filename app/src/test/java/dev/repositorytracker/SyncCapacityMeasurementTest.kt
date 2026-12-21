@@ -1,22 +1,21 @@
 package dev.repositorytracker
 
-import androidx.arch.core.executor.testing.InstantTaskExecutorRule
+import android.app.Application
+import android.content.Context
 import androidx.room.Room
 import androidx.room.withTransaction
 import androidx.test.core.app.ApplicationProvider
-import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
 /**
  * Stage 4 §11 capacity evidence (plan §9 PF row): frontier comparison at 10,000 events, import of
@@ -26,13 +25,11 @@ import org.junit.runner.RunWith
  * The numbers are REPORTED through the test infrastructure and asserted only for correctness
  * (relations, counts, safe failure), never against wall-clock thresholds.
  */
-@RunWith(AndroidJUnit4::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(application = Application::class, sdk = [34])
 class SyncCapacityMeasurementTest {
-    @get:Rule val instant = InstantTaskExecutorRule()
-
-    private val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+    private val context get() = ApplicationProvider.getApplicationContext<Context>()
     private val opened = mutableListOf<TrackerDatabase>()
-    private val payloadJson = Json { encodeDefaults = true }
 
     companion object {
         private const val USER = 5150L
