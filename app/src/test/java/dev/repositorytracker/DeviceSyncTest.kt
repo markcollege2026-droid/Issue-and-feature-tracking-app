@@ -2477,7 +2477,7 @@ class DeviceSyncTest {
             versions.putIfAbsent(syncContentHash(declJson), normalized(declJson))
         }
         for (row in tableRows(db, "sync_events")) {
-            val envelope = Json.parseToJsonElement(row.getValue("payloadJson")).jsonObject
+            val envelope = Json.parseToJsonElement(row.getValue("payloadJson")!!).jsonObject
             val event = envelope.jsonObject["event"]!!.jsonObject
             val payload = event["payload"]!!.jsonObject
             val decl = when (row["recordType"]) {
@@ -2488,7 +2488,7 @@ class DeviceSyncTest {
             offer(decl)
             versions.putIfAbsent(SyncPackageV3Codec.payloadHash(payload), normalized(decl))
         }
-        for (row in tableRows(db, "sync_tombstones")) offer(row.getValue("payloadJson"))
+        for (row in tableRows(db, "sync_tombstones")) offer(row.getValue("payloadJson")!!)
         for (row in tableRows(db, "sync_conflicts")) {
             row["localPayloadJson"]?.let { offer(it) }
             row["remotePayloadJson"]?.let { offer(it) }
@@ -2570,7 +2570,7 @@ class DeviceSyncTest {
     /** payloadDigest must be the digest of the stored envelope's embedded payload bytes. */
     private fun assertEventDigestsDeriveFromStoredBytes(db: TrackerDatabase) {
         for (row in tableRows(db, "sync_events")) {
-            val envelope = Json.parseToJsonElement(row.getValue("payloadJson")).jsonObject
+            val envelope = Json.parseToJsonElement(row.getValue("payloadJson")!!).jsonObject
             val payload = envelope.jsonObject["event"]!!.jsonObject["payload"]!!.jsonObject
             assertEquals("payloadDigest derives from the immutable event bytes",
                 SyncPackageV3Codec.payloadHash(payload), row["payloadDigest"])
