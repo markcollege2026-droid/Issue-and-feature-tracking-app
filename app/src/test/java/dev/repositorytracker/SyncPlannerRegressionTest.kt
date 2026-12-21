@@ -142,11 +142,15 @@ class SyncPlannerRegressionTest {
 
     @Test fun staleAncestorMatchConflictsInsteadOfFastForwarding() {
         val alpha = category("a", "Alpha")
+        val beta = alpha.copy(name = "Beta", nameKey = "$ADD:beta")
         val gamma = alpha.copy(name = "Gamma", nameKey = "$ADD:gamma")
-        // This device is already at revision 3 with Alpha content again; the incoming Gamma is
-        // an older revision-2 edit whose ancestor list contains Alpha's hash.
+        // This device went Alpha -> Beta -> Alpha and is at revision 3 with Alpha content
+        // again. The incoming Gamma is a concurrent revision-2 edit from the original Alpha;
+        // its ancestor/base/previous hashes all match the current Alpha content, but it is
+        // not a descendant of the revision-3 revert, so it must not fast-forward over it.
         val localState = localCategory(alpha).copy(revision = 3L, baseRevision = 1L,
-            ancestorHashes = listOf(syncContentHash(categoryPayloadJson(gamma))))
+            previousHash = syncContentHash(categoryPayloadJson(beta)), previousRevision = 2L,
+            ancestorHashes = listOf(syncContentHash(categoryPayloadJson(beta))))
         val plan = SyncMergePlanner.plan(pkg(envelope(SYNC_CATEGORY, alpha.id, repo,
             categoryPayloadJson(gamma), 2, categoryPayloadJson(alpha))), local(localState))
         assertTrue(plan.updates.isEmpty())
@@ -155,17 +159,20 @@ class SyncPlannerRegressionTest {
 
     @Test fun newerRepeatedContentIsNotSkippedAsKnownAncestor() {
         val alpha = category("a", "Alpha")
+        val beta = alpha.copy(name = "Beta", nameKey = "$ADD:beta")
         val gamma = alpha.copy(name = "Gamma", nameKey = "$ADD:gamma")
-        // Local Gamma (revision 2) lists Alpha as an ancestor, but the incoming Alpha is a
-        // newer revision-3 revert, not the old ancestor version.
+        // Local Gamma (revision 2) lists Alpha as an ancestor. The incoming Alpha is a
+        // concurrent revision-3 revert (Alpha -> Beta -> Alpha) whose lineage does not
+        // include Gamma, so it is not the old ancestor version and must not be skipped.
         val localState = localCategory(gamma).copy(revision = 2L, baseRevision = 1L,
             baseHash = syncContentHash(categoryPayloadJson(alpha)),
             previousHash = syncContentHash(categoryPayloadJson(alpha)), previousRevision = 1L,
             ancestorHashes = listOf(syncContentHash(categoryPayloadJson(alpha))))
-        val plan = SyncMergePlanner.plan(pkg(envelope(SYNC_CATEGORY, alpha.id, repo,
-            categoryPayloadJson(alpha), 3, categoryPayloadJson(gamma))), local(localState))
+        val incoming = envelope(SYNC_CATEGORY, alpha.id, repo,
+            categoryPayloadJson(alpha), 3, categoryPayloadJson(beta))
+        val plan = SyncMergePlanner.plan(pkg(incoming), local(localState))
         assertTrue(plan.updates.isEmpty())
-        assertTrue(plan.skipped.none { it.reason == "known-ancestor" })
+        assertTrue(plan.skipped.none { it.reason == "known-ancestor" || it.reason == "keep-local" })
         assertEquals(1, plan.conflicts.size)
     }
 

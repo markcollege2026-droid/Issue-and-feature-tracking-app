@@ -247,7 +247,18 @@ object SyncMergePlanner {
                     }
                 }
                 localTombstone != null -> {
-                    if (remote.envelope.revision < localTombstone.revision &&
+                    // A live version that explicitly descends from this deletion (its base is
+                    // the tombstone revision and deleted payload, as conflict resolution
+                    // records) resurrects the record. A merely newer live version with no
+                    // such lineage is a concurrent edit and conflicts instead.
+                    val descendsFromDeletion = remote.envelope.revision > localTombstone.revision &&
+                        remote.envelope.baseRevision >= localTombstone.revision &&
+                        (remote.envelope.baseHash == localTombstone.contentHash ||
+                            remote.envelope.previousHash == localTombstone.contentHash ||
+                            localTombstone.contentHash in remote.envelope.ancestorHashes)
+                    if (descendsFromDeletion) {
+                        updates += remote
+                    } else if (remote.envelope.revision < localTombstone.revision &&
                         (remote.contentHash == localTombstone.baseHash ||
                         remote.contentHash == localTombstone.contentHash ||
                         remote.contentHash == localTombstone.previousHash ||
