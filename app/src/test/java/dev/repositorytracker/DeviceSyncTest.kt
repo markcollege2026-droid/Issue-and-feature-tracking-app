@@ -2331,7 +2331,706 @@ class DeviceSyncTest {
         } finally { reopened.close() }
     }
 
+    // ------------------------------------------------- P7: CV convergence permutations (plan section 9)
+    // Delivery-order permutations over two and three devices, and resolution that joins an
+    // unknown boundary. Every scenario runs through the real exportPackage/importPackage/
+    // resolveConflict entry points against Room databases and compares persisted logical
+    // state: rows, tombstones, immutable event bytes, parent edges, frontiers, seals,
+    // conflicts and import records.
+
+    /** Raw dump of every app table for exact before/after equality proofs. */
+    private fun fullDump(db: TrackerDatabase): String = buildString {
+        for (table in listOf(
+            "users", "repos", "categories", "features", "heavy_bugs", "links", "remote_issues",
+            "sync_tombstones", "sync_meta", "sync_events", "sync_event_parents", "sync_event_heads",
+            "sync_logical_identities", "sync_source_identities", "sync_projections",
+            "sync_identity_decisions", "sync_identity_members", "sync_identity_proposals",
+            "sync_legacy_checkpoints", "sync_record_alignment", "sync_write_journal",
+            "sync_conflicts", "sync_imports", "sync_import_receipts", "sync_state", "sync_device",
+        )) {
+            appendLine("-- $table")
+            db.openHelper.readableDatabase.query("SELECT * FROM $table ORDER BY rowid").use { c ->
+                while (c.moveToNext()) {
+                    appendLine((0 until c.columnCount).joinToString("|") { c.getString(it) ?: "<null>" })
+                }
+            }
+        }
+    }
+
+    private fun normalizeLine(line: String, ids: Map<String, String>): String {
+        var s = line
+        for ((id, label) in ids.entries.sortedByDescending { it.key.length }) s = s.replace(id, label)
+        s = s.replace(Regex("[0-9a-f]{64}"), "H").replace(Regex("[0-9]{13}"), "T")
+        // What one import did at its moment is delivery-order trace, not logical state:
+        // a package that arrives late skips what earlier packages already delivered.
+        return s.replace(
+            Regex("additions=[0-9]+;updates=[0-9]+;deletions=[0-9]+;conflicts=[0-9]+;skipped=[0-9]+;problems=[0-9]+"),
+            "counts=*")
+    }
+
+    /**
+     * Schedule-independent logical fingerprint: every table's rows with volatile identifiers
+     * (record, event, package, conflict and logical IDs) mapped to their roles, content hashes
+     * and millisecond timestamps collapsed, and rows sorted so insertion order cannot leak in.
+     */
+    private fun canonicalDump(db: TrackerDatabase, ids: Map<String, String>): String {
+        val grouped = LinkedHashMap<String, MutableList<String>>()
+        var header = ""
+        for (line in fullDump(db).lines()) {
+            if (line.startsWith("-- ")) {
+                header = line
+                grouped.getOrPut(header) { mutableListOf() }
+            } else {
+                grouped.getValue(header).add(normalizeLine(line, ids))
+            }
+        }
+        return buildString {
+            for ((table, rows) in grouped) {
+                appendLine(table)
+                rows.sorted().forEach {
+                    appendLine(if (table == "-- sync_state") Regex("PK[A-Z0-9]+").replace(it, "PKG*") else it)
+                }
+            }
+        }
+    }
+
+    private fun eventCount(db: TrackerDatabase, type: String, sourceId: String): Int =
+        db.openHelper.readableDatabase.query(
+            "SELECT COUNT(*) FROM sync_events WHERE recordType = ? AND sourceRecordId = ?",
+            arrayOf(type, sourceId)).use { c -> c.moveToFirst(); c.getInt(0) }
+
+    private fun parentCount(db: TrackerDatabase): Int =
+        db.openHelper.readableDatabase.query("SELECT COUNT(*) FROM sync_event_parents")
+            .use { c -> c.moveToFirst(); c.getInt(0) }
+
+    private fun permutationsOf(n: Int): List<List<Int>> {
+        val result = mutableListOf<List<Int>>()
+        fun build(prefix: List<Int>, rest: List<Int>) {
+            if (rest.isEmpty()) {
+                result += prefix
+                return
+            }
+            for (i in rest.indices) build(prefix + rest[i], rest.filterIndexed { j, _ -> j != i })
+        }
+        build(emptyList(), (0 until n).toList())
+        return result
+    }
+
+    /**
+     * One two-device schedule of the five fixed operations: A creates feature Z (create), B
+     * edits Y (edit), A deletes Y (delete), B edits Y again (edit), A restores Y (restore).
+     * Each operation exports immediately, and the five packages are then delivered to the
+     * other device in [order] (a permutation of 0..4, so every valid delivery ordering runs).
+     * The first delivery is repeated for idempotency and both databases are closed and
+     * reopened after the third delivery. Returns the two devices' canonical fingerprints.
+     */
+    private suspend fun runTwoDeviceSchedule(order: List<Int>): Pair<String, String> {
+        devices.forEach { it.db.close() }
+        devices.clear()
+        context.deleteDatabase("sync-test-a.db")
+        context.deleteDatabase("sync-test-b.db")
+        val av = newDevice("a", "device-a", Credential("github_pat_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", AuthMethod.PAT))
+        val bv = newDevice("b", "device-b", Credential("ghu_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", AuthMethod.DEVICE, "Iv23fixture"))
+        var reopenedA: TrackerDatabase? = null
+        var reopenedB: TrackerDatabase? = null
+        try {
+            val x = av.addCategory("Timers")
+            val y = av.addFeature(x, "Shared", notes = "original")
+            val setupPkg = av.sync.exportPackage(USER)
+            assertEquals(2, bv.sync.importPackage(setupPkg, USER).additions)
+            val setupX = frontierOf(av.db, SYNC_CATEGORY, x.id).single()
+            val setupY = frontierOf(av.db, SYNC_FEATURE, y.id).single()
+            val logicalX = av.db.syncEventDao().sources(USER, REPO, SYNC_CATEGORY, x.id).single().logicalId
+            val logicalY = av.db.syncEventDao().sources(USER, REPO, SYNC_FEATURE, y.id).single().logicalId
+
+            val z = av.addFeature(x, "Second", notes = "created")
+            val e1 = frontierOf(av.db, SYNC_FEATURE, z.id).single()
+            val p1 = av.sync.exportPackage(USER)
+            bv.store.save(bv.dao.feature(y.id)!!.copy(notes = "B1"), x.name)
+            val e2 = frontierOf(bv.db, SYNC_FEATURE, y.id).single()
+            val p2 = bv.sync.exportPackage(USER)
+            av.store.delete(listOf(av.dao.feature(y.id)!!))
+            val e3 = frontierOf(av.db, SYNC_FEATURE, y.id).single()
+            val p3 = av.sync.exportPackage(USER)
+            bv.store.save(bv.dao.feature(y.id)!!.copy(notes = "B2"), x.name)
+            val e4 = frontierOf(bv.db, SYNC_FEATURE, y.id).single()
+            val p4 = bv.sync.exportPackage(USER)
+            av.store.save(y.copy(notes = "restored"), x.name)
+            val e5 = frontierOf(av.db, SYNC_FEATURE, y.id).single()
+            val p5 = av.sync.exportPackage(USER)
+
+            // The fixed op script: create, edit, delete, edit, restore with these exact edges.
+            assertEquals(listOf(setupY), wireEvent(av.db, e3).parents)
+            assertEquals(listOf(e3), wireEvent(av.db, e5).parents)
+            assertEquals(listOf(setupY), wireEvent(bv.db, e2).parents)
+            assertEquals(listOf(e2), wireEvent(bv.db, e4).parents)
+            assertTrue(wireEvent(av.db, e3).deleted)
+            assertFalse(wireEvent(av.db, e5).deleted)
+
+            val logicalZ = av.db.syncEventDao().sources(USER, REPO, SYNC_FEATURE, z.id).single().logicalId
+            val ids = mutableMapOf(
+                x.id to "REC_X", y.id to "REC_Y", z.id to "REC_Z",
+                logicalX to "L_X", logicalY to "L_Y", logicalZ to "L_Z",
+                setupX to "SETUP_X", setupY to "SETUP_Y",
+                e1 to "OP1", e2 to "OP2", e3 to "OP3", e4 to "OP4", e5 to "OP5",
+                setupPkg.packageId to "PKG0", p1.packageId to "PKG1", p2.packageId to "PKG2",
+                p3.packageId to "PKG3", p4.packageId to "PKG4", p5.packageId to "PKG5",
+            )
+            val packages = listOf(p1 to true, p2 to false, p3 to true, p4 to false, p5 to true)
+
+            var delivered = 0
+            for (index in order) {
+                val (pkg, toB) = packages[index]
+                if (delivered == 0) {
+                    // Repeated delivery: the first package lands twice and must write once.
+                    val first = if (toB) bv.sync else av.sync
+                    assertFalse(first.importPackage(pkg, USER).duplicatePackage)
+                }
+                val summary = when {
+                    toB -> reopenedB?.let { DeviceSyncService(it) } ?: bv.sync
+                    else -> reopenedA?.let { DeviceSyncService(it) } ?: av.sync
+                }.importPackage(pkg, USER)
+                assertFalse("no delivery is dependency-blocked", summary.blocked)
+                assertEquals("exactly one recorded import per package", delivered == 0,
+                    summary.duplicatePackage)
+                delivered++
+                if (delivered == 3) {
+                    // Restart at a meaningful intermediate point: the persisted state must
+                    // reconstruct the same behaviour on reopened handles.
+                    val midA = canonicalDump(av.db, ids)
+                    val midB = canonicalDump(bv.db, ids)
+                    reopenedA = reopenDevice("a")
+                    reopenedB = reopenDevice("b")
+                    assertEquals("reopened state is byte-identical", midA, canonicalDump(reopenedA!!, ids))
+                    assertEquals("reopened state is byte-identical", midB, canonicalDump(reopenedB!!, ids))
+                }
+            }
+            val dbA = reopenedA ?: av.db
+            val dbB = reopenedB ?: bv.db
+            // Rows and tombstones: Z converges; Y stays an unresolved fork in every schedule.
+            assertEquals("restored", dbA.dao().feature(y.id)!!.notes)
+            assertEquals("B2", dbB.dao().feature(y.id)!!.notes)
+            for (db in listOf(dbA, dbB)) {
+                assertEquals("created", db.dao().feature(z.id)!!.notes)
+                assertEquals("Timers", db.syncDao().categoryById(x.id)!!.name)
+                assertNull("restored records hold no tombstone", db.syncDao().tombstone(SYNC_FEATURE, y.id))
+                assertNull(db.syncDao().tombstone(SYNC_FEATURE, z.id))
+            }
+            // Full frontiers and seals.
+            assertEquals(setOf(e5), frontierOf(dbA, SYNC_FEATURE, y.id))
+            assertEquals(setOf(e4), frontierOf(dbB, SYNC_FEATURE, y.id))
+            assertEquals(setOf(e1), frontierOf(dbA, SYNC_FEATURE, z.id))
+            assertEquals(setOf(e1), frontierOf(dbB, SYNC_FEATURE, z.id))
+            assertEquals(setOf(setupX), frontierOf(dbA, SYNC_CATEGORY, x.id))
+            assertSealAt(dbA, SYNC_FEATURE, y.id, e5)
+            assertSealAt(dbB, SYNC_FEATURE, y.id, e4)
+            assertSealAt(dbB, SYNC_FEATURE, z.id, e1)
+            // Conflicts: one per concurrently delivered head pair, whatever the delivery order.
+            val conflictsA = dbA.syncDao().conflictList(USER).map { it.conflictKey }.toSet()
+            val conflictsB = dbB.syncDao().conflictList(USER).map { it.conflictKey }.toSet()
+            assertEquals(setOf("event:$e5:$e2", "event:$e5:$e4"), conflictsA)
+            assertEquals(setOf("event:$e4:$e3", "event:$e4:$e5"), conflictsB)
+            // Import records: the repeated delivery recorded nothing extra.
+            assertEquals(setOf(p2.packageId, p4.packageId),
+                dbA.syncDao().imports(USER).map { it.packageId }.toSet())
+            assertEquals(setOf(setupPkg.packageId, p1.packageId, p3.packageId, p5.packageId),
+                dbB.syncDao().imports(USER).map { it.packageId }.toSet())
+            assertTrue(dbA.syncEventDao().allJournalEntries().isEmpty())
+            assertTrue(dbB.syncEventDao().allJournalEntries().isEmpty())
+            val allConflicts = (dbA.syncDao().conflictList(USER) + dbB.syncDao().conflictList(USER))
+                .sortedBy { normalizeLine(it.conflictKey, ids) }
+            allConflicts.forEachIndexed { i, c -> ids[c.id] = "CONF${i + 1}" }
+            return canonicalDump(dbA, ids) to canonicalDump(dbB, ids)
+        } finally {
+            reopenedA?.close()
+            reopenedB?.close()
+            av.db.close()
+            bv.db.close()
+            devices.clear()
+            context.deleteDatabase("sync-test-a.db")
+            context.deleteDatabase("sync-test-b.db")
+        }
+    }
+
+    @Test fun cv1TwoDeviceDeliveryPermutationsConverge() = runBlocking {
+        var expected: Pair<String, String>? = null
+        val permutations = permutationsOf(5)
+        assertEquals("five operations give 120 delivery orderings", 120, permutations.size)
+        for (order in permutations) {
+            val state = runTwoDeviceSchedule(order)
+            val reference = expected
+            if (reference == null) expected = state
+            else assertEquals("delivery order $order converges to the same persisted state",
+                reference, state)
+        }
+        assertNotNull("at least one schedule ran", expected)
+    }
+
+    /**
+     * One three-device schedule: A, B and C hold the same feature and independently edit it
+     * (E4 conflicts pairwise). The six deliveries go out in [deliveryOrder] (a permutation),
+     * the first is repeated, all databases reopen mid-run, and the fixed tail resolves
+     * (eA,eB) on A and (eC,R_AB) on C so all three devices converge on the chosen state.
+     * Returns the three devices' canonical fingerprints.
+     */
+    private suspend fun runThreeDeviceSchedule(deliveryOrder: List<Int>): List<String> {
+        devices.forEach { it.db.close() }
+        devices.clear()
+        for (label in listOf("a", "b", "c")) context.deleteDatabase("sync-test-$label.db")
+        val av = newDevice("a", "device-a", Credential("github_pat_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", AuthMethod.PAT))
+        val bv = newDevice("b", "device-b", Credential("ghu_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", AuthMethod.DEVICE, "Iv23fixture"))
+        val cv = newDevice("c", "device-c", Credential("ghu_cccccccccccccccccccccccccccccccccccc", AuthMethod.DEVICE, "Iv23fixture"))
+        var dbA: TrackerDatabase = av.db
+        var dbB: TrackerDatabase = bv.db
+        var dbC: TrackerDatabase = cv.db
+        val reopened = mutableListOf<TrackerDatabase>()
+        try {
+            val x = av.addCategory("Timers")
+            val f = av.addFeature(x, "Shared", notes = "base")
+            av.exportTo(bv)
+            av.exportTo(cv)
+            val setupX = frontierOf(dbA, SYNC_CATEGORY, x.id).single()
+            val setupF = frontierOf(dbA, SYNC_FEATURE, f.id).single()
+            val logicalX = dbA.syncEventDao().sources(USER, REPO, SYNC_CATEGORY, x.id).single().logicalId
+            val logicalF = dbA.syncEventDao().sources(USER, REPO, SYNC_FEATURE, f.id).single().logicalId
+            av.store.save(av.dao.feature(f.id)!!.copy(notes = "A1"), x.name)
+            val eA = frontierOf(dbA, SYNC_FEATURE, f.id).single()
+            bv.store.save(bv.dao.feature(f.id)!!.copy(notes = "B1"), x.name)
+            val eB = frontierOf(dbB, SYNC_FEATURE, f.id).single()
+            cv.store.save(cv.dao.feature(f.id)!!.copy(notes = "C1"), x.name)
+            val eC = frontierOf(dbC, SYNC_FEATURE, f.id).single()
+            val pA = av.sync.exportPackage(USER)
+            val pB = bv.sync.exportPackage(USER)
+            val pC = cv.sync.exportPackage(USER)
+            val deliveries = listOf(pA to "b", pA to "c", pB to "a", pB to "c", pC to "a", pC to "b")
+            val ids = mutableMapOf(
+                x.id to "REC_X", f.id to "REC_F", logicalX to "L_X", logicalF to "L_F",
+                setupX to "SETUP_X", setupF to "SETUP_F",
+                eA to "EA", eB to "EB", eC to "EC",
+                pA.packageId to "PKA", pB.packageId to "PKB", pC.packageId to "PKC",
+            )
+            var done = 0
+            for (index in deliveryOrder) {
+                val (pkg, target) = deliveries[index]
+                if (done == 0) {
+                    val first = when (target) {
+                        "a" -> DeviceSyncService(dbA)
+                        "b" -> DeviceSyncService(dbB)
+                        else -> DeviceSyncService(dbC)
+                    }
+                    assertFalse(first.importPackage(pkg, USER).duplicatePackage)
+                }
+                val summary = when (target) {
+                    "a" -> DeviceSyncService(dbA)
+                    "b" -> DeviceSyncService(dbB)
+                    else -> DeviceSyncService(dbC)
+                }.importPackage(pkg, USER)
+                assertFalse(summary.blocked)
+                done++
+                if (done == 3) {
+                    val mid = listOf(dbA, dbB, dbC).map { canonicalDump(it, ids) }
+                    val rA = reopenDevice("a")
+                    val rB = reopenDevice("b")
+                    val rC = reopenDevice("c")
+                    reopened += rA
+                    reopened += rB
+                    reopened += rC
+                    dbA = rA
+                    dbB = rB
+                    dbC = rC
+                    assertEquals("reopened state is byte-identical",
+                        mid, listOf(dbA, dbB, dbC).map { canonicalDump(it, ids) })
+                }
+            }
+            // Tail: two explicit user choices, identical in every schedule, converge all three.
+            val conflictAB = dbA.syncDao().conflictList(USER).single { it.conflictKey == "event:$eA:$eB" }
+            assertEquals(SyncConflict.OPEN, conflictAB.status)
+            DeviceSyncService(dbA).resolveConflict(conflictAB.id, keepLocal = false)
+            val rAB = frontierOf(dbA, SYNC_FEATURE, f.id).single()
+            assertEquals("resolve joins both reviewed heads", setOf(eA, eB),
+                wireEvent(dbA, rAB).parents.toSet())
+            val pR1 = DeviceSyncService(dbA).exportPackage(USER)
+            ids[pR1.packageId] = "PKR1"
+            DeviceSyncService(dbB).importPackage(pR1, USER)
+            DeviceSyncService(dbC).importPackage(pR1, USER)
+            val conflictC = dbC.syncDao().conflictList(USER).single { it.conflictKey == "event:$eC:$rAB" }
+            DeviceSyncService(dbC).resolveConflict(conflictC.id, keepLocal = false)
+            val rC = frontierOf(dbC, SYNC_FEATURE, f.id).single()
+            assertEquals(setOf(eC, rAB), wireEvent(dbC, rC).parents.toSet())
+            ids[rAB] = "R_AB"
+            ids[rC] = "R_C"
+            val pR2 = DeviceSyncService(dbC).exportPackage(USER)
+            ids[pR2.packageId] = "PKR2"
+            DeviceSyncService(dbA).importPackage(pR2, USER)
+            DeviceSyncService(dbB).importPackage(pR2, USER)
+            for (db in listOf(dbA, dbB, dbC)) {
+                assertEquals("B1", db.dao().feature(f.id)!!.notes)
+                assertEquals(setOf(rC), frontierOf(db, SYNC_FEATURE, f.id))
+                assertSealAt(db, SYNC_FEATURE, f.id, rC)
+                assertTrue(db.syncEventDao().allJournalEntries().isEmpty())
+            }
+            val allConflicts = listOf(dbA, dbB, dbC).flatMap { it.syncDao().conflictList(USER) }
+                .sortedBy { normalizeLine(it.conflictKey, ids) }
+            allConflicts.forEachIndexed { i, c -> ids[c.id] = "CONF${i + 1}" }
+            return listOf(dbA, dbB, dbC).map { canonicalDump(it, ids) }
+        } finally {
+            reopened.forEach { it.close() }
+            av.db.close()
+            bv.db.close()
+            cv.db.close()
+            devices.clear()
+            for (label in listOf("a", "b", "c")) context.deleteDatabase("sync-test-$label.db")
+        }
+    }
+
+    @Test fun cv2ThreeDeviceDelayedDeliveryConverges() = runBlocking {
+        val inOrder = runThreeDeviceSchedule(listOf(0, 1, 2, 3, 4, 5))
+        val delayed = runThreeDeviceSchedule(listOf(4, 2, 5, 0, 3, 1))
+        assertEquals("delayed out-of-order delivery converges to the in-order state", inOrder, delayed)
+    }
+
+    @Test fun cv3ResolveJoinsAnUnknownBoundary() = runBlocking {
+        val x = b.addCategory("Timers")
+        val feature = b.addFeature(x, "Shared", notes = "base")
+        // A receives the schema-2 legacy export: the record lands as a zero-parent boundary
+        // whose ancestry is unknown.
+        val legacyPkg = b.sync.exportLegacyPackage(USER)
+        a.sync.importPackage(legacyPkg, USER)
+        val boundary = frontierOf(a.db, SYNC_FEATURE, feature.id).single()
+        assertEquals("base", a.dao().feature(feature.id)!!.notes)
+        // B progresses to a real edit; the boundary has no proven relation to it.
+        b.store.save(b.dao.feature(feature.id)!!.copy(notes = "B1"), x.name)
+        val eB = frontierOf(b.db, SYNC_FEATURE, feature.id).single()
+        val pkg = b.sync.exportPackage(USER)
+        val imported = a.sync.importPackage(pkg, USER)
+        assertEquals(1, imported.conflictsCreated)
+        val conflict = a.sync.openConflicts(USER).single { it.recordId == feature.id }
+        assertEquals("event:$boundary:$eB", conflict.conflictKey)
+        assertEquals(SyncConflict.OPEN, conflict.status)
+        assertEquals("base", a.dao().feature(feature.id)!!.notes)
+        // The user accepts the imported version: the resolve event joins the unknown boundary
+        // into the record's history instead of discarding either parent.
+        a.sync.resolveConflict(conflict.id, keepLocal = false)
+        val head = frontierOf(a.db, SYNC_FEATURE, feature.id).single()
+        val resolve = wireEvent(a.db, head)
+        assertEquals("resolve", resolve.operation)
+        assertEquals(setOf(boundary, eB), resolve.parents.toSet())
+        assertEquals(a.sync.deviceId(), resolve.originDeviceId)
+        assertFalse(resolve.deleted)
+        assertEquals("B1", a.dao().feature(feature.id)!!.notes)
+        assertSealAt(a.db, SYNC_FEATURE, feature.id, head)
+        assertNotNull("the boundary is kept as history", a.db.syncEventDao().event(boundary))
+        assertNull(a.db.syncDao().tombstone(SYNC_FEATURE, feature.id))
+        // The joined history travels: B fast-forwards onto the resolve event.
+        b.sync.importPackage(a.sync.exportPackage(USER), USER)
+        assertEquals("B1", b.dao.feature(feature.id)!!.notes)
+        assertEquals(setOf(head), frontierOf(b.db, SYNC_FEATURE, feature.id))
+        assertSealAt(b.db, SYNC_FEATURE, feature.id, head)
+        val reopened = reopenDevice("a")
+        try {
+            assertEquals(setOf(head), frontierOf(reopened, SYNC_FEATURE, feature.id))
+            assertSealAt(reopened, SYNC_FEATURE, feature.id, head)
+            assertEquals("B1", reopened.dao().feature(feature.id)!!.notes)
+            assertNotNull(reopened.syncEventDao().event(boundary))
+            assertEquals(SyncConflict.RESOLVED, reopened.syncDao().conflictList(USER).single().status)
+            assertEquals(setOf(legacyPkg.packageId, pkg.packageId),
+                reopened.syncDao().imports(USER).map { it.packageId }.toSet())
+            assertTrue(reopened.syncEventDao().allJournalEntries().isEmpty())
+        } finally {
+            reopened.close()
+        }
+    }
+
+    // ------------------------------------------------- P7: AT fault injection (plan section 9)
+    // A `CREATE TRIGGER ... RAISE(ABORT)` failure is injected at one write boundary of a real
+    // importPackage or resolveConflict run. Each case proves the intended write was attempted
+    // and aborted, the transaction rolled back to the exact prior state (rows, tombstones,
+    // events, edges, heads, seals, conflicts, imports, journal and metadata), the reopened
+    // database reconstructs that state, and a retry after removing the fault succeeds without
+    // duplicating anything.
+
+    private fun assertFaultAborted(failure: Throwable, label: String) {
+        assertTrue("the $label write was attempted and aborted: $failure",
+            generateSequence<Throwable>(failure) { it.cause }
+                .any { it?.message?.contains(label) == true })
+    }
+
+    /**
+     * Injects the fault trigger, runs [op] through its real production entry point, then
+     * proves rollback, reopen fidelity and [retry] on the reopened database.
+     */
+    private suspend fun assertFaultRollsBack(
+        deviceLabel: String,
+        label: String,
+        triggerSql: String,
+        op: suspend () -> Unit,
+        retry: suspend (TrackerDatabase) -> Unit,
+    ) {
+        val device = device(deviceLabel)
+        val before = fullDump(device.db)
+        device.db.openHelper.writableDatabase.execSQL(triggerSql)
+        val failure = assertThrows(Exception::class.java) { runBlocking { op() } }
+        device.db.openHelper.writableDatabase.execSQL("DROP TRIGGER IF EXISTS ${label}_fail")
+        assertFaultAborted(failure, label)
+        assertEquals("rollback leaves no partial state", before, fullDump(device.db))
+        val reopened = reopenDevice(deviceLabel)
+        try {
+            assertEquals("reopen reconstructs the exact prior state", before, fullDump(reopened))
+            retry(reopened)
+        } finally {
+            reopened.close()
+        }
+    }
+
+    @Test fun at1FaultAtResolveEventInsertRollsBackResolution() = runBlocking {
+        // A delete/edit event conflict on B; the fault lands at the resolve event insert.
+        val (feature, category) = a.syncedFeature()
+        a.exportTo(b)
+        a.store.delete(listOf(a.dao.feature(feature.id)!!))
+        b.store.save(b.dao.feature(feature.id)!!.copy(notes = "B edit"), category.name)
+        a.exportTo(b)
+        val conflict = b.sync.openConflicts(USER).single { it.recordId == feature.id }
+        val (localHead, incomingHead) = reviewedHeads(conflict.conflictKey)
+        val eventsBefore = eventCount(b.db, SYNC_FEATURE, feature.id)
+        val parentsBefore = parentCount(b.db)
+        assertFaultRollsBack("b", "at1",
+            "CREATE TRIGGER at1_fail BEFORE INSERT ON sync_events BEGIN SELECT RAISE(ABORT, 'at1'); END",
+            op = { b.sync.resolveConflict(conflict.id, keepLocal = true) },
+            retry = { db ->
+                DeviceSyncService(db).resolveConflict(conflict.id, keepLocal = true)
+                val resolved = db.syncDao().conflict(conflict.id)!!
+                assertEquals(SyncConflict.RESOLVED, resolved.status)
+                assertEquals(SyncConflict.KEPT_LOCAL, resolved.resolution)
+                val head = frontierOf(db, SYNC_FEATURE, feature.id).single()
+                val resolve = wireEvent(db, head)
+                assertEquals("resolve", resolve.operation)
+                assertEquals(setOf(localHead, incomingHead), resolve.parents.toSet())
+                assertFalse(resolve.deleted)
+                assertEquals("B edit", db.dao().feature(feature.id)!!.notes)
+                assertSealAt(db, SYNC_FEATURE, feature.id, head)
+                assertEquals("retry records exactly one resolve event",
+                    eventsBefore + 1, eventCount(db, SYNC_FEATURE, feature.id))
+                assertEquals("retry records exactly two parent edges",
+                    parentsBefore + 2, parentCount(db))
+                assertEquals("the conflict is resolved in place, not duplicated",
+                    1, db.syncDao().conflictList(USER).size)
+                assertTrue(db.syncEventDao().allJournalEntries().isEmpty())
+            })
+    }
+
+    @Test fun at2FaultAtParentEdgeInsertRollsBackImport() = runBlocking {
+        // Two edits produce several events and edges; the ingest aborts at the first edge.
+        val (feature, category) = a.syncedFeature()
+        val setup = a.exportTo(b)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "A1"), category.name)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "A2"), category.name)
+        val pkg = a.sync.exportPackage(USER)
+        val head = frontierOf(a.db, SYNC_FEATURE, feature.id).single()
+        val eventsBefore = eventCount(b.db, SYNC_FEATURE, feature.id)
+        val parentsBefore = parentCount(b.db)
+        assertFaultRollsBack("b", "at2",
+            "CREATE TRIGGER at2_fail BEFORE INSERT ON sync_event_parents BEGIN SELECT RAISE(ABORT, 'at2'); END",
+            op = { b.sync.importPackage(pkg, USER) },
+            retry = { db ->
+                val summary = DeviceSyncService(db).importPackage(pkg, USER)
+                assertEquals(1, summary.updates)
+                assertEquals("A2", db.dao().feature(feature.id)!!.notes)
+                assertEquals("retry lands each event exactly once",
+                    eventsBefore + 2, eventCount(db, SYNC_FEATURE, feature.id))
+                assertEquals("retry lands each edge exactly once",
+                    parentsBefore + 2, parentCount(db))
+                assertEquals(setOf(head), frontierOf(db, SYNC_FEATURE, feature.id))
+                assertSealAt(db, SYNC_FEATURE, feature.id, head)
+                assertEquals(setOf(setup.packageId, pkg.packageId),
+                    db.syncDao().imports(USER).map { it.packageId }.toSet())
+                val after = fullDump(db)
+                assertTrue("a second retry is a duplicate",
+                    DeviceSyncService(db).importPackage(pkg, USER).duplicatePackage)
+                assertEquals("a second retry changes nothing", after, fullDump(db))
+            })
+    }
+
+    @Test fun at3FaultAtHeadChangeRollsBackImport() = runBlocking {
+        // Fast-forward moves the frontier; the abort lands at the new head insert, after the
+        // old head row was already deleted inside the transaction.
+        val (feature, category) = a.syncedFeature()
+        val setup = a.exportTo(b)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "A1"), category.name)
+        val pkg = a.sync.exportPackage(USER)
+        val head = frontierOf(a.db, SYNC_FEATURE, feature.id).single()
+        val eventsBefore = eventCount(b.db, SYNC_FEATURE, feature.id)
+        assertFaultRollsBack("b", "at3",
+            "CREATE TRIGGER at3_fail BEFORE INSERT ON sync_event_heads BEGIN SELECT RAISE(ABORT, 'at3'); END",
+            op = { b.sync.importPackage(pkg, USER) },
+            retry = { db ->
+                val summary = DeviceSyncService(db).importPackage(pkg, USER)
+                assertEquals(1, summary.updates)
+                assertEquals("A1", db.dao().feature(feature.id)!!.notes)
+                assertEquals(eventsBefore + 1, eventCount(db, SYNC_FEATURE, feature.id))
+                assertEquals(setOf(head), frontierOf(db, SYNC_FEATURE, feature.id))
+                assertSealAt(db, SYNC_FEATURE, feature.id, head)
+                assertEquals(setOf(setup.packageId, pkg.packageId),
+                    db.syncDao().imports(USER).map { it.packageId }.toSet())
+                val after = fullDump(db)
+                assertTrue(DeviceSyncService(db).importPackage(pkg, USER).duplicatePackage)
+                assertEquals("a second retry changes nothing", after, fullDump(db))
+            })
+    }
+
+    @Test fun at4FaultAtSealWriteRollsBackImport() = runBlocking {
+        // The frontier rows are already swapped when the seal write aborts.
+        val (feature, category) = a.syncedFeature()
+        val setup = a.exportTo(b)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "A1"), category.name)
+        val pkg = a.sync.exportPackage(USER)
+        val head = frontierOf(a.db, SYNC_FEATURE, feature.id).single()
+        assertFaultRollsBack("b", "at4",
+            "CREATE TRIGGER at4_fail BEFORE INSERT ON sync_record_alignment BEGIN SELECT RAISE(ABORT, 'at4'); END",
+            op = { b.sync.importPackage(pkg, USER) },
+            retry = { db ->
+                val summary = DeviceSyncService(db).importPackage(pkg, USER)
+                assertEquals(1, summary.updates)
+                assertEquals("A1", db.dao().feature(feature.id)!!.notes)
+                assertEquals(setOf(head), frontierOf(db, SYNC_FEATURE, feature.id))
+                assertSealAt(db, SYNC_FEATURE, feature.id, head)
+                assertEquals(setOf(setup.packageId, pkg.packageId),
+                    db.syncDao().imports(USER).map { it.packageId }.toSet())
+                val after = fullDump(db)
+                assertTrue(DeviceSyncService(db).importPackage(pkg, USER).duplicatePackage)
+                assertEquals("a second retry changes nothing", after, fullDump(db))
+            })
+    }
+
+    @Test fun at5FaultAtWorkspaceRowInsertRollsBackImport() = runBlocking {
+        // An addition is the workspace-row insert write of an import.
+        val category = a.addCategory("Timers")
+        a.exportTo(b)
+        val created = a.addFeature(category, "Second", notes = "created")
+        val pkg = a.sync.exportPackage(USER)
+        val head = frontierOf(a.db, SYNC_FEATURE, created.id).single()
+        assertFaultRollsBack("b", "at5a",
+            "CREATE TRIGGER at5a_fail BEFORE INSERT ON features BEGIN SELECT RAISE(ABORT, 'at5a'); END",
+            op = { b.sync.importPackage(pkg, USER) },
+            retry = { db ->
+                val summary = DeviceSyncService(db).importPackage(pkg, USER)
+                assertEquals(1, summary.additions)
+                assertEquals("created", db.dao().feature(created.id)!!.notes)
+                assertEquals(1, eventCount(db, SYNC_FEATURE, created.id))
+                assertEquals(setOf(head), frontierOf(db, SYNC_FEATURE, created.id))
+                assertSealAt(db, SYNC_FEATURE, created.id, head)
+                val after = fullDump(db)
+                assertTrue(DeviceSyncService(db).importPackage(pkg, USER).duplicatePackage)
+                assertEquals("a second retry changes nothing", after, fullDump(db))
+            })
+    }
+
+    @Test fun at5bFaultAtWorkspaceRowUpdateRollsBackImport() = runBlocking {
+        // A fast-forward over an existing row is the workspace-row update write of an import.
+        val (feature, category) = a.syncedFeature()
+        val setup = a.exportTo(b)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "A1"), category.name)
+        val pkg = a.sync.exportPackage(USER)
+        val head = frontierOf(a.db, SYNC_FEATURE, feature.id).single()
+        assertFaultRollsBack("b", "at5b",
+            "CREATE TRIGGER at5b_fail BEFORE UPDATE ON features BEGIN SELECT RAISE(ABORT, 'at5b'); END",
+            op = { b.sync.importPackage(pkg, USER) },
+            retry = { db ->
+                val summary = DeviceSyncService(db).importPackage(pkg, USER)
+                assertEquals(1, summary.updates)
+                assertEquals("A1", db.dao().feature(feature.id)!!.notes)
+                assertEquals(setOf(head), frontierOf(db, SYNC_FEATURE, feature.id))
+                assertSealAt(db, SYNC_FEATURE, feature.id, head)
+                assertEquals(setOf(setup.packageId, pkg.packageId),
+                    db.syncDao().imports(USER).map { it.packageId }.toSet())
+                val after = fullDump(db)
+                assertTrue(DeviceSyncService(db).importPackage(pkg, USER).duplicatePackage)
+                assertEquals("a second retry changes nothing", after, fullDump(db))
+            })
+    }
+
+    @Test fun at6FaultAtTombstoneWriteRollsBackImport() = runBlocking {
+        // A deletion of content equal to the live row writes a tombstone during the import.
+        val (feature, category) = a.syncedFeature()
+        val setup = a.exportTo(b)
+        a.store.delete(listOf(a.dao.feature(feature.id)!!))
+        val pkg = a.sync.exportPackage(USER)
+        val head = frontierOf(a.db, SYNC_FEATURE, feature.id).single()
+        assertFaultRollsBack("b", "at6",
+            "CREATE TRIGGER at6_fail BEFORE INSERT ON sync_tombstones BEGIN SELECT RAISE(ABORT, 'at6'); END",
+            op = { b.sync.importPackage(pkg, USER) },
+            retry = { db ->
+                val summary = DeviceSyncService(db).importPackage(pkg, USER)
+                assertEquals(1, summary.deletions)
+                assertNull(db.dao().feature(feature.id))
+                assertNotNull(db.syncDao().tombstone(SYNC_FEATURE, feature.id))
+                assertEquals(setOf(head), frontierOf(db, SYNC_FEATURE, feature.id))
+                assertSealAt(db, SYNC_FEATURE, feature.id, head)
+                assertTrue(wireEvent(db, head).deleted)
+                assertEquals(setOf(setup.packageId, pkg.packageId),
+                    db.syncDao().imports(USER).map { it.packageId }.toSet())
+                val after = fullDump(db)
+                assertTrue(DeviceSyncService(db).importPackage(pkg, USER).duplicatePackage)
+                assertEquals("a second retry changes nothing", after, fullDump(db))
+            })
+    }
+
+    @Test fun at7FaultAtConflictWriteRollsBackImport() = runBlocking {
+        // Concurrent edits create an event conflict; the abort lands at the conflict insert
+        // after the incoming history was already ingested.
+        val (feature, category) = a.syncedFeature()
+        val setup = a.exportTo(b)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "A1"), category.name)
+        b.store.save(b.dao.feature(feature.id)!!.copy(notes = "B1"), category.name)
+        val pkg = a.sync.exportPackage(USER)
+        val eventsBefore = eventCount(b.db, SYNC_FEATURE, feature.id)
+        assertFaultRollsBack("b", "at7",
+            "CREATE TRIGGER at7_fail BEFORE INSERT ON sync_conflicts BEGIN SELECT RAISE(ABORT, 'at7'); END",
+            op = { b.sync.importPackage(pkg, USER) },
+            retry = { db ->
+                val summary = DeviceSyncService(db).importPackage(pkg, USER)
+                assertEquals(1, summary.conflictsCreated)
+                assertEquals("B1", db.dao().feature(feature.id)!!.notes)
+                val conflict = db.syncDao().conflictList(USER).single()
+                assertEquals(SyncConflict.OPEN, conflict.status)
+                assertTrue(conflict.conflictKey.startsWith("event:"))
+                assertEquals("the incoming history lands exactly once despite the abort",
+                    eventsBefore + 1, eventCount(db, SYNC_FEATURE, feature.id))
+                assertEquals(setOf(setup.packageId, pkg.packageId),
+                    db.syncDao().imports(USER).map { it.packageId }.toSet())
+                val after = fullDump(db)
+                assertTrue(DeviceSyncService(db).importPackage(pkg, USER).duplicatePackage)
+                assertEquals("a second retry changes nothing", after, fullDump(db))
+            })
+    }
+
+    @Test fun at8FaultAtImportRecordWriteRollsBackImport() = runBlocking {
+        // The import record is the last write of a successful apply: everything else (events,
+        // edges, row, meta, head, seal, import state) is already written when it aborts.
+        val (feature, category) = a.syncedFeature()
+        val setup = a.exportTo(b)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "A1"), category.name)
+        val pkg = a.sync.exportPackage(USER)
+        val head = frontierOf(a.db, SYNC_FEATURE, feature.id).single()
+        assertFaultRollsBack("b", "at8",
+            "CREATE TRIGGER at8_fail BEFORE INSERT ON sync_imports BEGIN SELECT RAISE(ABORT, 'at8'); END",
+            op = { b.sync.importPackage(pkg, USER) },
+            retry = { db ->
+                val summary = DeviceSyncService(db).importPackage(pkg, USER)
+                assertEquals(1, summary.updates)
+                assertEquals("A1", db.dao().feature(feature.id)!!.notes)
+                assertEquals(setOf(head), frontierOf(db, SYNC_FEATURE, feature.id))
+                assertSealAt(db, SYNC_FEATURE, feature.id, head)
+                assertEquals(setOf(setup.packageId, pkg.packageId),
+                    db.syncDao().imports(USER).map { it.packageId }.toSet())
+                assertEquals(pkg.packageId, db.syncDao().state()!!.lastImportPackageId)
+                val after = fullDump(db)
+                assertTrue(DeviceSyncService(db).importPackage(pkg, USER).duplicatePackage)
+                assertEquals("a second retry changes nothing", after, fullDump(db))
+            })
+    }
+
     companion object {
+
         const val USER = 10L
         const val REPO = 42L
         const val REPO2 = 43L
