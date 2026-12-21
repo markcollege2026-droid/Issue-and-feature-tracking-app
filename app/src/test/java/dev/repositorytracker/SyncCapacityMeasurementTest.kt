@@ -83,7 +83,7 @@ class SyncCapacityMeasurementTest {
         val sync = DeviceSyncService(a)
         sync.setDeviceIdForTests("capacity-source")
         // Synthetic large workspace: 1 category + 999 features, seeded as raw rows.
-        val category = Category(id = "cap-cat", userId = USER, repoId = REPO, name = "C0", nameKey = "c0")
+        val category = Category(id = "cap-cat", userId = USER, repoId = REPO, name = "C0", nameKey = "$ADD:${categoryKey("C0")}")
         a.dao().saveCategory(category)
         a.dao().saveFeatures((1 until 1_000).map { i ->
             Feature(id = "cap-f-$i", userId = USER, repoId = REPO, title = "F$i", categoryId = category.id)
@@ -118,7 +118,7 @@ class SyncCapacityMeasurementTest {
         val events = db.syncEventDao()
 
         // 500 records seeded as raw rows; the coordinator baselines them on first export.
-        val category = Category(id = "cap-cat", userId = USER, repoId = REPO, name = "C0", nameKey = "c0")
+        val category = Category(id = "cap-cat", userId = USER, repoId = REPO, name = "C0", nameKey = "$ADD:${categoryKey("C0")}")
         db.dao().saveCategory(category)
         val records = mutableListOf<Pair<String, String>>() // (recordType, recordId)
         records += "category" to category.id
