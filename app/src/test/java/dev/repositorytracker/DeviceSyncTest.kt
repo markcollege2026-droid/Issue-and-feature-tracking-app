@@ -1679,6 +1679,10 @@ class DeviceSyncTest {
         Regex("\"notes\":\"([^\"]*)\"").find(payloadJson ?: "")
             ?.groupValues?.get(1) ?: error("payload has no notes: $payloadJson")
 
+    /** The stored wire form of an event, which carries the deleted flag and payload state. */
+    private fun wireEvent(db: TrackerDatabase, eventId: String): WireEvent =
+        StoredWireEventCodec.load(db.syncEventDao().event(eventId)!!, db.syncEventDao().parents(eventId))
+
     @Test fun cf1DeleteEditConflictCapturesReviewedHeadsOnBothDevices() = runBlocking {
         val category = a.addCategory()
         val feature = a.addFeature(category, "Shared", notes = "base")
@@ -1737,7 +1741,7 @@ class DeviceSyncTest {
         assertEquals(2, b.db.syncEventDao().parents(resolveId).size)
         assertEquals(setOf(localHead, incomingHead),
             b.db.syncEventDao().parents(resolveId).map { it.parentEventId }.toSet())
-        assertFalse("keep-live stays live", resolve.deleted)
+        assertFalse("keep-live stays live", wireEvent(b.db, resolveId).deleted)
         assertTrue(resolve.payloadJson.contains("B edit"))
         assertSealAt(b.db, SYNC_FEATURE, feature.id, resolveId)
         assertEquals("B edit", b.dao.feature(feature.id)!!.notes)
@@ -1786,7 +1790,7 @@ class DeviceSyncTest {
         assertEquals("resolve", resolve.operation)
         assertEquals(setOf(localHead, incomingHead),
             b.db.syncEventDao().parents(resolveId).map { it.parentEventId }.toSet())
-        assertFalse("keep-live restores the record", resolve.deleted)
+        assertFalse("keep-live restores the record", wireEvent(b.db, resolveId).deleted)
         assertEquals("A edit", b.dao.feature(feature.id)!!.notes)
         assertNull("the local tombstone is gone", b.db.syncDao().tombstone(SYNC_FEATURE, feature.id))
         assertSealAt(b.db, SYNC_FEATURE, feature.id, resolveId)
@@ -1829,7 +1833,7 @@ class DeviceSyncTest {
         assertEquals("resolve", resolve.operation)
         assertEquals(setOf(localHead, incomingHead),
             b.db.syncEventDao().parents(resolveId).map { it.parentEventId }.toSet())
-        assertTrue("keep-delete stays deleted", resolve.deleted)
+        assertTrue("keep-delete stays deleted", wireEvent(b.db, resolveId).deleted)
         assertNull(b.dao.feature(feature.id))
         assertNotNull(b.db.syncDao().tombstone(SYNC_FEATURE, feature.id))
         assertSealAt(b.db, SYNC_FEATURE, feature.id, resolveId)
@@ -1870,7 +1874,7 @@ class DeviceSyncTest {
         assertEquals("resolve", resolve.operation)
         assertEquals(setOf(localHead, incomingHead),
             b.db.syncEventDao().parents(resolveId).map { it.parentEventId }.toSet())
-        assertTrue("the incoming deletion wins", resolve.deleted)
+        assertTrue("the incoming deletion wins", wireEvent(b.db, resolveId).deleted)
         assertNull(b.dao.feature(feature.id))
         val tomb = b.db.syncDao().tombstone(SYNC_FEATURE, feature.id)!!
         assertTrue("the chosen deletion payload is applied", tomb.payloadJson.contains("base"))
@@ -1915,7 +1919,7 @@ class DeviceSyncTest {
         assertEquals("resolve", resolve.operation)
         assertEquals(setOf(localHead, incomingHead),
             a.db.syncEventDao().parents(resolveId).map { it.parentEventId }.toSet())
-        assertFalse(resolve.deleted)
+        assertFalse(wireEvent(a.db, resolveId).deleted)
         assertEquals("B edit", a.dao.feature(feature.id)!!.notes)
         assertEquals(SyncConflict.ACCEPTED_REMOTE, a.db.syncDao().conflict(conflict.id)!!.resolution)
         // Both other devices converge on the resolve event without any conflict.
@@ -1987,7 +1991,7 @@ class DeviceSyncTest {
         val deleteHead = frontierOf(b.db, SYNC_FEATURE, feature.id).single()
         val deletion = b.db.syncEventDao().event(deleteHead)!!
         assertEquals("delete", deletion.operation)
-        assertTrue(deletion.deleted)
+        assertTrue(wireEvent(b.db, deleteHead).deleted)
         assertEquals(listOf(resolveId), b.db.syncEventDao().parents(deleteHead).map { it.parentEventId })
         assertNull(b.dao.feature(feature.id))
         // A still holds the resolve event; the new deletion fast-forwards over it.
