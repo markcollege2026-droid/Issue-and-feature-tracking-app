@@ -15,7 +15,9 @@ import javax.inject.Singleton
 data class ImportSummary(
     val packageId: String, val additions: Int = 0, val updates: Int = 0, val deletions: Int = 0,
     val conflictsCreated: Int = 0, val skipped: Int = 0, val problems: Int = 0,
-    val duplicatePackage: Boolean = false, val blocked: Boolean = false
+    val duplicatePackage: Boolean = false, val blocked: Boolean = false,
+    /** D4-3 identical-state joins this import performed (plan E10); always 0 for schema 2. */
+    val joins: Int = 0
 )
 
 data class ExchangeStatus(
@@ -435,6 +437,7 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
                     repairMetasLocked(targetUserId, now())
                     val summary = applyPlanLocked(pkg, plan, targetUserId, now())
                     moveFrontiersLocked(pkg, plan, targetUserId)
+                    applyJoinsLocked(plan, now())
                     summary
                 }
             } else {
@@ -704,6 +707,74 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
             event.logicalId, event.eventId, encodeExpectedHeads(setOf(event.eventId)), null))
     }
 
+    /**
+     * D4-3 (plan section 5.3, E10): wire-validate the `resolve` event that joins a fork
+     * whose heads already carry identical state. The captured frontier must still hold,
+     * every joined parent must still carry the shared canonical payload and deleted flag,
+     * and the event passes the same single-event package validation as an explicit
+     * resolution before anything is written. Pure apart from reads.
+     */
+    private suspend fun buildJoinEventLocked(join: PlannedJoin, at: Long, deviceId: String): WireEvent {
+        fun stale(): Nothing = throw UserError(
+            "This record changed while the package was being imported. No data was changed.")
+        val user = join.gitHubUserId
+        val repo = join.repoId
+        val type = join.recordType
+        val id = join.recordId
+        val dao = db.syncEventDao()
+        val seal = dao.alignment(user, repo, type, id)
+        if (seal == null || seal.logicalId == null || seal.eventId == null) stale()
+        if (seal.reason != null) throw UserError(
+            "The recorded history of this record does not match its workspace state. " +
+                "Repair is required before it can change again; no other records were modified.")
+        if (seal.logicalId != join.logicalId) stale()
+        val current = dao.heads(user, repo, type, join.logicalId).map { it.eventId }.toSet()
+        if (current != join.localHeads.toSet()) stale()
+        val parentIds = join.localHeads + join.incomingHeads
+        if (parentIds.size < 2 || parentIds.toSet().size != parentIds.size) stale()
+        val source = WireSource(user, repo, type, id)
+        val payload = join.payload
+        val sharedCanonical = SyncPackageV3Codec.canonicalPayload(payload)
+        val parentEvents = parentIds.map { parentId ->
+            val parent = loadWireEvent(parentId) ?: stale()
+            if (parent.source != source || parent.logicalId != join.logicalId) stale()
+            // Recheck D4-3 at write time: both states must still be byte-identical.
+            if (parent.deleted != join.deleted) stale()
+            val canonical = runCatching { SyncPackageV3Codec.canonicalPayload(parent.payload) }.getOrNull()
+            if (canonical == null || canonical != sharedCanonical) stale()
+            parent
+        }
+        val event = WireEvent(
+            eventId = uuid(), source = source, logicalId = join.logicalId, operation = "resolve",
+            parents = parentIds, deleted = join.deleted, payload = payload,
+            payloadHash = SyncPackageV3Codec.payloadHash(payload),
+            originDeviceId = deviceId, createdAt = at, ancestryUnknown = false)
+        // The join must be a reviewable, wire-valid event before anything is written: every
+        // joined head travels as an explicit boundary for validation only (they are stored).
+        SyncPackageV3Codec.validate(SyncPackageV3(
+            SYNC_FORMAT, SYNC_EVENT_SCHEMA_VERSION, "join-validation", deviceId,
+            user, at, listOf(repo), listOf(event),
+            parentEvents.map { WireExternalEvent(it.eventId, it.source, it.logicalId) },
+            emptyList(), emptyList()))
+        return event
+    }
+
+    /**
+     * Apply the plan's D4-3 joins inside the import transaction: one validated `resolve`
+     * event per fork, stored through the existing event path, then the frontier and seal
+     * move onto it. The workspace row and tombstone are untouched because the joined
+     * states already matched; a failure anywhere rolls the whole import back (I13).
+     */
+    private suspend fun applyJoinsLocked(plan: MergePlan, at: Long) {
+        if (plan.joins.isEmpty()) return
+        val deviceId = recorder.deviceId()
+        for (join in plan.joins) {
+            val event = buildJoinEventLocked(join, at, deviceId)
+            persistResolveEventLocked(event)
+            swapFrontierOntoResolveLocked(event)
+        }
+    }
+
     /** Bind new import IDs to canonical package content. This digest is not authentication. */
     private suspend fun validateExistingImportLocked(pkg: SyncPackage, targetUserId: Long): SyncImport? {
         val previous = syncDao.importById(pkg.packageId) ?: return null
@@ -853,8 +924,18 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
             if (seal == null || logical == null) continue
             val heads = dao.heads(envelope.gitHubUserId, envelope.gitHubRepositoryId,
                 envelope.recordType, logical).map { it.eventId }.toSet()
+            // D4-3: the planner compares every head's stored payload and deleted flag, so
+            // each local head's state travels with the frontier (a head that cannot be
+            // decoded has unknown state and never joins).
+            val headStates = heads.mapNotNull { id ->
+                val wire = loadWireEvent(id) ?: return@mapNotNull null
+                val canonical = runCatching {
+                    SyncPackageV3Codec.canonicalPayload(wire.payload)
+                }.getOrNull()
+                id to EventHeadState(canonical, wire.deleted)
+            }.toMap()
             frontiers[envelope.recordType to envelope.recordId] =
-                LocalEventFrontier(logical, seal.eventId, heads)
+                LocalEventFrontier(logical, seal.eventId, heads, headStates)
             seedIds += heads
         }
         val externalIds = graph.externalParents.mapTo(mutableSetOf()) { it.eventId }
@@ -991,6 +1072,7 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
         (plan.additions + plan.updates).forEach { add(it.envelope.gitHubRepositoryId, it.envelope.recordType, it.canonicalId) }
         (plan.deletions + plan.tombstoneStores).forEach { add(it.envelope.gitHubRepositoryId, it.envelope.recordType, it.canonicalId) }
         plan.conflicts.forEach { add(it.repoId, it.recordType, it.recordId) }
+        plan.joins.forEach { join -> add(join.repoId, join.recordType, join.recordId) }
         plan.skipped.forEach { skip -> skip.envelope?.let { add(it.gitHubRepositoryId, skip.recordType, skip.recordId) } }
         for (deletion in plan.deletions) {
             val repo = deletion.envelope.gitHubRepositoryId
@@ -1129,7 +1211,8 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
             }
         }
         val summary = ImportSummary(pkg.packageId, plan.additions.size, plan.updates.size,
-            plan.deletionCount, plan.conflicts.size, plan.skipped.size, plan.problems.size)
+            plan.deletionCount, plan.conflicts.size, plan.skipped.size, plan.problems.size,
+            joins = plan.joins.size)
         syncDao.saveImport(SyncImport(pkg.packageId, pkg.sourceDeviceId, targetUserId, pkg.schemaVersion, at,
             "additions=${summary.additions};updates=${summary.updates};deletions=${summary.deletions};" +
                 "conflicts=${summary.conflictsCreated};skipped=${summary.skipped};problems=${summary.problems};" +

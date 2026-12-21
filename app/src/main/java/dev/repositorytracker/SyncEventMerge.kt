@@ -11,11 +11,23 @@ package dev.repositorytracker
  * byte-identical behaviour (section 5.1, I16).
  */
 
+/** The stored state one event head represents, for D4-3 equal-state comparison. */
+internal data class EventHeadState(
+    /** The head's payload in canonical form, or null when it cannot be canonicalised. */
+    val canonicalPayload: String?,
+    val deleted: Boolean,
+)
+
 /** One source record's local event frontier as of planning time. */
 internal data class LocalEventFrontier(
     val logicalId: String?,
     val shownEventId: String?,
     val heads: Set<String>,
+    /**
+     * The stored payload and deleted flag of every local head this view could decode
+     * (plan D4-3): a head missing from the map has unknown state and never joins.
+     */
+    val headStates: Map<String, EventHeadState> = emptyMap(),
 )
 
 /** Read-only inputs for [SyncEventMerge.plan]. */
@@ -245,10 +257,44 @@ internal object SyncEventMerge {
                     }
                 }
                 FrontierRelation.CONCURRENT, FrontierRelation.UNKNOWN -> {
-                    if (contentEqual) {
-                        // Equal content with unrelated heads never conflicts (D4-3 will
-                        // join these forks properly in P6).
-                        skipped += SkippedRecord(type, canonical, envelope, planned.contentHash, familyReason())
+                    // D4-3 (plan 5.3/E10): unrelated heads that already carry exactly the
+                    // same canonical payload and deleted flag join with a local `resolve`
+                    // event instead of a decision; anything unequal stays a conflict.
+                    val joinHeads = frontier.heads + incomingHeadIds
+                    val sharedLogical = frontier.logicalId
+                    val incomingPayload = envelope.payload
+                    val headsShareState = contentEqual && sharedLogical != null &&
+                        incomingPayload != null && joinHeads.size >= 2 &&
+                        headsBySource[source].orEmpty().all { it.logicalId == sharedLogical } &&
+                        joinHeads.all { id ->
+                            val state = frontier.headStates[id]
+                                ?: eventsById[id]?.let { event ->
+                                    EventHeadState(runCatching {
+                                        SyncPackageV3Codec.canonicalPayload(event.payload)
+                                    }.getOrNull(), event.deleted)
+                                } ?: return@all false
+                            val payload = state.canonicalPayload ?: return@all false
+                            joinHeads.all { other ->
+                                val otherState = when {
+                                    other in frontier.headStates -> frontier.headStates[other]
+                                    else -> eventsById[other]?.let { event ->
+                                        EventHeadState(runCatching {
+                                            SyncPackageV3Codec.canonicalPayload(event.payload)
+                                        }.getOrNull(), event.deleted)
+                                    }
+                                } ?: return@all false
+                                otherState.deleted == state.deleted &&
+                                    otherState.canonicalPayload == payload
+                            }
+                        }
+                    if (headsShareState && sharedLogical != null && incomingPayload != null) {
+                        joins += PlannedJoin(
+                            recordType = type, recordId = canonical,
+                            repoId = envelope.gitHubRepositoryId, gitHubUserId = envelope.gitHubUserId,
+                            logicalId = sharedLogical, localHeads = frontier.heads.sorted(),
+                            incomingHeads = incomingHeadIds.sorted(),
+                            payload = incomingPayload, deleted = envelope.deleted,
+                        )
                     } else {
                         conflictFromLocalState(envelope, planned, frontier.shownEventId, incomingShown,
                             localRecord, localTombstone)

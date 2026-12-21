@@ -54,6 +54,20 @@ data class PlannedConflict(
     val remoteAncestorHashes: List<String> = emptyList()
 )
 
+/**
+ * A D4-3 identical-state fork (plan section 5.3, transition E10): the record's local
+ * frontier heads and the package's heads for it carry exactly the same canonical payload
+ * and the same deleted flag while neither side descends from the other, so a `resolve`
+ * event joins them without a user decision. Anything unequal stays a conflict. The head
+ * lists are sorted so the generated event is deterministic; [payload] and [deleted] are
+ * the shared state every joined head already holds.
+ */
+data class PlannedJoin(
+    val recordType: String, val recordId: String, val repoId: Long, val gitHubUserId: Long,
+    val logicalId: String, val localHeads: List<String>, val incomingHeads: List<String>,
+    val payload: kotlinx.serialization.json.JsonObject, val deleted: Boolean,
+)
+
 data class SkippedRecord(
     val recordType: String, val recordId: String, val envelope: SyncEnvelope?,
     val contentHash: String?, val reason: String
@@ -88,7 +102,14 @@ data class MergePlan(
      * whose token is null (no seal, or only a baseline) record an empty set, so a baseline
      * taken between preview and confirmation never invalidates the preview.
      */
-    val previewFrontier: Map<String, List<String>> = emptyMap()
+    val previewFrontier: Map<String, List<String>> = emptyMap(),
+    /**
+     * D4-3 identical-state joins this plan performs instead of a conflict (plan E10):
+     * one entry per forked record, applied by creating a `resolve` event that names the
+     * joined heads, moving the frontier and seal onto it and leaving the workspace row or
+     * tombstone untouched. Empty for every schema-2 plan.
+     */
+    val joins: List<PlannedJoin> = emptyList()
 ) {
     /** Deletion records applied by this plan, including tombstones for already-absent records. */
     val deletionCount get() = deletions.size + tombstoneStores.size

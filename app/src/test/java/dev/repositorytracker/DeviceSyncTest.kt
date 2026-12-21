@@ -2136,6 +2136,201 @@ class DeviceSyncTest {
         } finally { reopened.close() }
     }
 
+    // ------------------------------------------------- Stage 4 P6: JN1-JN4 (D4-3, E10)
+    // Identical-state joins: unrelated heads that already carry exactly the same canonical
+    // payload and deleted flag are joined by a local `resolve` event instead of a user
+    // decision. Real export/import entry points and two Room databases; each test asserts
+    // persisted events, parent edges, frontier, seal, conflicts and the import record, then
+    // closes and reopens the database and asserts the persisted state again.
+
+    @Test fun jn1IdenticalLiveStatesJoinAutomatically() = runBlocking {
+        val category = a.addCategory("Timers")
+        a.exportTo(b)
+        // The same change made independently on both devices: identical canonical payloads,
+        // independent event IDs, neither head an ancestor of the other.
+        a.store.rename(category, "Shared")
+        b.store.rename(b.categoryById(category.id)!!, "Shared")
+        val localHead = frontierOf(b.db, SYNC_CATEGORY, category.id).single()
+        val incomingHead = frontierOf(a.db, SYNC_CATEGORY, category.id).single()
+        val pkg = a.sync.exportPackage(USER)
+        val plan = b.sync.preview(pkg, USER)
+        assertEquals("one identical-state fork joins", 1, plan.joins.size)
+        val join = plan.joins.single()
+        assertEquals(SYNC_CATEGORY, join.recordType)
+        assertEquals(category.id, join.recordId)
+        assertEquals(listOf(localHead), join.localHeads)
+        assertEquals(listOf(incomingHead), join.incomingHeads)
+        assertEquals(frontierOf(b.db, SYNC_CATEGORY, category.id), join.localHeads.toSet())
+        val rowBefore = b.categoryById(category.id)
+        val result = b.sync.importPackage(pkg, USER, plan)
+        assertFalse(result.blocked)
+        assertEquals(1, result.joins)
+        assertEquals(0, result.conflictsCreated)
+        assertTrue("no conflict for an equal-state fork",
+            b.sync.openConflicts(USER).none { it.recordType == SYNC_CATEGORY && it.recordId == category.id })
+        // The workspace row is untouched: both states were already identical.
+        assertEquals(rowBefore, b.categoryById(category.id))
+        // The generated resolve event: correct parents, local origin, resolve reason,
+        // and the exact shared payload and deleted state.
+        val joined = frontierOf(b.db, SYNC_CATEGORY, category.id)
+        assertEquals("the joined heads leave only their resolve child", 1, joined.size)
+        val resolveId = joined.single()
+        val row = b.db.syncEventDao().event(resolveId)!!
+        assertEquals("resolve", row.operation)
+        assertEquals("the join is recorded by this device", b.sync.deviceId(), row.originDeviceId)
+        assertFalse("a join is a local event, not a legacy boundary", row.legacyOrigin)
+        assertEquals(setOf(localHead, incomingHead),
+            b.db.syncEventDao().parents(resolveId).map { it.parentEventId }.toSet())
+        val wire = wireEvent(b.db, resolveId)
+        assertFalse(wire.deleted)
+        assertEquals(SyncPackageV3Codec.canonicalPayload(wireEvent(a.db, incomingHead).payload),
+            SyncPackageV3Codec.canonicalPayload(wire.payload))
+        assertSealAt(b.db, SYNC_CATEGORY, category.id, resolveId)
+        assertNotNull("import recorded", b.db.syncDao().importById(pkg.packageId))
+        // A repeated import never joins again: the incoming head is now an ancestor.
+        val again = b.sync.importPackage(a.sync.exportPackage(USER).copy(packageId = uuid()), USER)
+        assertEquals(0, again.joins)
+        assertEquals(0, again.conflictsCreated)
+        assertEquals(setOf(resolveId), frontierOf(b.db, SYNC_CATEGORY, category.id))
+        assertSealAt(b.db, SYNC_CATEGORY, category.id, resolveId)
+        // Both devices converge on the resolve event.
+        b.exportTo(a)
+        assertEquals(setOf(resolveId), frontierOf(a.db, SYNC_CATEGORY, category.id))
+        assertSealAt(a.db, SYNC_CATEGORY, category.id, resolveId)
+        assertEquals(setOf(resolveId), frontierOf(b.db, SYNC_CATEGORY, category.id))
+        assertEquals(rowBefore, b.categoryById(category.id))
+        // The result survives close and reopen.
+        val reopened = reopenDevice("b")
+        try {
+            assertEquals(setOf(resolveId), frontierOf(reopened, SYNC_CATEGORY, category.id))
+            assertSealAt(reopened, SYNC_CATEGORY, category.id, resolveId)
+            assertEquals(rowBefore, reopened.syncDao().categoryById(category.id))
+            assertEquals(setOf(localHead, incomingHead),
+                reopened.syncEventDao().parents(resolveId).map { it.parentEventId }.toSet())
+        } finally { reopened.close() }
+    }
+
+    @Test fun jn2IdenticalDeletedStatesJoinAutomatically() = runBlocking {
+        val (feature, _) = a.syncedFeature()
+        a.exportTo(b)
+        // Both devices delete the same unchanged record: identical payload, identical
+        // deleted flag, independent delete heads.
+        a.store.delete(listOf(a.dao.feature(feature.id)!!))
+        b.store.delete(listOf(b.dao.feature(feature.id)!!))
+        val localHead = frontierOf(b.db, SYNC_FEATURE, feature.id).single()
+        val incomingHead = frontierOf(a.db, SYNC_FEATURE, feature.id).single()
+        val tombBefore = b.db.syncDao().tombstone(SYNC_FEATURE, feature.id)
+        assertNotNull(tombBefore)
+        val pkg = a.sync.exportPackage(USER)
+        val plan = b.sync.preview(pkg, USER)
+        assertEquals(1, plan.joins.size)
+        val result = b.sync.importPackage(pkg, USER, plan)
+        assertEquals(1, result.joins)
+        assertEquals(0, result.conflictsCreated)
+        assertTrue(b.sync.openConflicts(USER).none { it.recordId == feature.id })
+        // The tombstone is untouched: both sides were already deleted with the same state.
+        assertEquals(tombBefore, b.db.syncDao().tombstone(SYNC_FEATURE, feature.id))
+        val joined = frontierOf(b.db, SYNC_FEATURE, feature.id)
+        assertEquals(1, joined.size)
+        val resolveId = joined.single()
+        val row = b.db.syncEventDao().event(resolveId)!!
+        assertEquals("resolve", row.operation)
+        assertEquals(b.sync.deviceId(), row.originDeviceId)
+        assertFalse(row.legacyOrigin)
+        assertEquals(setOf(localHead, incomingHead),
+            b.db.syncEventDao().parents(resolveId).map { it.parentEventId }.toSet())
+        assertTrue("the join keeps the deleted state", wireEvent(b.db, resolveId).deleted)
+        assertSealAt(b.db, SYNC_FEATURE, feature.id, resolveId)
+        assertNotNull(b.db.syncDao().importById(pkg.packageId))
+        // Convergence: B's package fast-forwards A onto the same resolve event.
+        b.exportTo(a)
+        assertEquals(setOf(resolveId), frontierOf(a.db, SYNC_FEATURE, feature.id))
+        assertSealAt(a.db, SYNC_FEATURE, feature.id, resolveId)
+        assertNull(a.dao.feature(feature.id))
+        assertEquals(setOf(resolveId), frontierOf(b.db, SYNC_FEATURE, feature.id))
+        // The result survives close and reopen.
+        val reopened = reopenDevice("b")
+        try {
+            assertEquals(setOf(resolveId), frontierOf(reopened, SYNC_FEATURE, feature.id))
+            assertSealAt(reopened, SYNC_FEATURE, feature.id, resolveId)
+            assertEquals(tombBefore, reopened.syncDao().tombstone(SYNC_FEATURE, feature.id))
+            assertEquals(setOf(localHead, incomingHead),
+                reopened.syncEventDao().parents(resolveId).map { it.parentEventId }.toSet())
+        } finally { reopened.close() }
+    }
+
+    @Test fun jn3EqualPayloadWithDifferentDeletedStateDoesNotJoin() = runBlocking {
+        val category = a.addCategory("Timers")
+        a.exportTo(b)
+        // A returns the category to its original content (a live head carrying the base
+        // payload) while B deletes it: the payload bytes match, the deleted flag does not.
+        a.store.rename(category, "Shared")
+        a.store.rename(a.categoryById(category.id)!!, "Timers")
+        b.store.merge(b.categoryById(category.id)!!, null)
+        val headsBefore = frontierOf(b.db, SYNC_CATEGORY, category.id)
+        val pkg = a.sync.exportPackage(USER)
+        val plan = b.sync.preview(pkg, USER)
+        assertEquals("different deleted states never join", 0, plan.joins.size)
+        assertEquals(1, plan.conflicts.size)
+        val planned = plan.conflicts.single()
+        assertTrue("event conflict key: ${planned.conflictKey}",
+            planned.conflictKey.startsWith("event:"))
+        assertEquals("the payloads are equal; only the deleted flag differs",
+            planned.localPayloadJson, planned.remotePayloadJson)
+        assertTrue(planned.localDeleted)
+        assertFalse(planned.remoteDeleted)
+        val result = b.sync.importPackage(pkg, USER, plan)
+        assertEquals(1, result.conflictsCreated)
+        assertEquals(0, result.joins)
+        assertEquals("the fork stays a conflict; no head moves", headsBefore,
+            frontierOf(b.db, SYNC_CATEGORY, category.id))
+        assertTrue("no resolve event was written",
+            headsBefore.none { b.db.syncEventDao().event(it)!!.operation == "resolve" })
+        assertNull("the deleted state stays deleted", b.categoryById(category.id))
+        val open = b.sync.openConflicts(USER).single { it.recordId == category.id }
+        assertEquals(SyncConflict.OPEN, open.status)
+        assertTrue(open.localDeleted)
+        assertFalse(open.remoteDeleted)
+        assertNotNull(b.db.syncDao().importById(pkg.packageId))
+        val reopened = reopenDevice("b")
+        try {
+            assertEquals(SyncConflict.OPEN, reopened.syncDao().conflict(open.id)!!.status)
+            assertEquals(headsBefore, frontierOf(reopened, SYNC_CATEGORY, category.id))
+            assertNull(reopened.syncDao().categoryById(category.id))
+        } finally { reopened.close() }
+    }
+
+    @Test fun jn4DifferentCanonicalPayloadsDoNotJoin() = runBlocking {
+        val category = a.addCategory("Timers")
+        a.exportTo(b)
+        a.store.rename(category, "Shared")
+        b.store.rename(b.categoryById(category.id)!!, "Local only")
+        val headsBefore = frontierOf(b.db, SYNC_CATEGORY, category.id)
+        val rowBefore = b.categoryById(category.id)
+        val pkg = a.sync.exportPackage(USER)
+        val plan = b.sync.preview(pkg, USER)
+        assertEquals("unequal states never join", 0, plan.joins.size)
+        assertEquals(1, plan.conflicts.size)
+        assertNotEquals("different canonical payloads",
+            plan.conflicts.single().localPayloadJson, plan.conflicts.single().remotePayloadJson)
+        val result = b.sync.importPackage(pkg, USER, plan)
+        assertEquals(1, result.conflictsCreated)
+        assertEquals(0, result.joins)
+        assertEquals(headsBefore, frontierOf(b.db, SYNC_CATEGORY, category.id))
+        assertEquals(rowBefore, b.categoryById(category.id))
+        assertTrue("no resolve event was written",
+            headsBefore.none { b.db.syncEventDao().event(it)!!.operation == "resolve" })
+        val conflict = b.sync.openConflicts(USER).single { it.recordId == category.id }
+        assertEquals(SyncConflict.OPEN, conflict.status)
+        assertNotNull(b.db.syncDao().importById(pkg.packageId))
+        val reopened = reopenDevice("b")
+        try {
+            assertEquals(SyncConflict.OPEN, reopened.syncDao().conflict(conflict.id)!!.status)
+            assertEquals(headsBefore, frontierOf(reopened, SYNC_CATEGORY, category.id))
+            assertEquals(rowBefore, reopened.syncDao().categoryById(category.id))
+        } finally { reopened.close() }
+    }
+
     companion object {
         const val USER = 10L
         const val REPO = 42L
