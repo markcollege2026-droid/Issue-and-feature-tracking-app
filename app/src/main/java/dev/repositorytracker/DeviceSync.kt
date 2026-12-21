@@ -433,8 +433,9 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
                     SyncEventIngest.ingest(db, graph.events,
                         graph.externalParents.mapTo(mutableSetOf()) { it.eventId })
                     repairMetasLocked(targetUserId, now())
-                    applyPlanLocked(pkg, plan, targetUserId, now())
+                    val summary = applyPlanLocked(pkg, plan, targetUserId, now())
                     moveFrontiersLocked(pkg, plan, targetUserId)
+                    summary
                 }
             } else {
                 // Record history for every changed record through the coordinator: baseline
