@@ -122,6 +122,33 @@ internal object SyncEventGraph {
 }
 
 /**
+ * The head of [envelope]'s source whose event carries exactly the envelope's state — the
+ * head the shown state came from (plan section 5.2). Ties break by event ID so every caller
+ * (planner, frontier move, import proof) picks the same head. Null means the package's
+ * records and graph disagree, which [eventPathUsable] prevents before any caller asks.
+ */
+internal fun envelopeMatchingHead(
+    eventsById: Map<String, WireEvent>,
+    headsBySource: Map<WireSource, List<WireHead>>,
+    envelope: SyncEnvelope,
+): WireHead? {
+    val source = WireSource(envelope.gitHubUserId, envelope.gitHubRepositoryId,
+        envelope.recordType, envelope.recordId)
+    val payload = envelope.payload ?: return null
+    return headsBySource[source].orEmpty()
+        .filter { head ->
+            val event = eventsById[head.eventId] ?: return@filter false
+            event.deleted == envelope.deleted &&
+                event.payload != null &&
+                runCatching {
+                    SyncPackageV3Codec.canonicalPayload(event.payload) ==
+                        SyncPackageV3Codec.canonicalPayload(payload)
+                }.getOrDefault(false)
+        }
+        .minByOrNull { it.eventId }
+}
+
+/**
  * The plan section 5.2 gate for taking the event path: the package's records and its graph
  * must describe exactly the same state — the same source sets, and every envelope equal to
  * one of its source's heads (same canonical payload and live/deleted flag). Anything else

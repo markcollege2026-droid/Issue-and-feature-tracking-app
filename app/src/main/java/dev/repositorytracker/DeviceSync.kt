@@ -365,10 +365,19 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
         if (pkg.gitHubUserId != targetUserId) {
             throw SyncRejectException("This package belongs to a different GitHub account and cannot be imported into this workspace.")
         }
+        // §5.1 (I16): only a package whose records and event history agree takes the event
+        // path; anything else keeps the schema-2 planner and its byte-identical behaviour.
+        val eventPath = eventPathUsable(pkg)
+        if (eventPath) validateEventGraphScope(pkg, targetUserId)
         return db.withTransaction {
             validateExistingImportLocked(pkg, targetUserId)
             validateGlobalOwnershipLocked(pkg)
-            fillPreviewTokensLocked(SyncMergePlanner.plan(pkg, loadLocalStateLocked(targetUserId)), targetUserId)
+            val plan = if (eventPath) {
+                SyncEventMerge.plan(pkg, loadEventViewLocked(pkg, targetUserId))
+            } else {
+                SyncMergePlanner.plan(pkg, loadLocalStateLocked(targetUserId))
+            }
+            fillPreviewTokensLocked(plan, targetUserId)
         }
     }
 
@@ -386,13 +395,22 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
         if (pkg.gitHubUserId != targetUserId) {
             throw SyncRejectException("This package belongs to a different GitHub account and cannot be imported into this workspace.")
         }
+        // §5.1 (I16): same gate as preview — a package whose records and event history
+        // disagree keeps the schema-2 path and its byte-identical behaviour.
+        val eventPath = eventPathUsable(pkg)
+        if (eventPath) validateEventGraphScope(pkg, targetUserId)
         return db.withTransaction {
             val previousImport = validateExistingImportLocked(pkg, targetUserId)
             validateGlobalOwnershipLocked(pkg)
             // Plan before repair, using the same in-memory synthesis as preview. Both steps
             // run in the write transaction, so an approved plan cannot become stale while applied.
+            // The event path plans from causal frontiers; either way the plan is computed
+            // BEFORE the recorder's settle/baseline steps (§5.2 step 4: not even a baseline
+            // may change the plan behind the confirmation).
             val plan = fillPreviewTokensLocked(
-                SyncMergePlanner.plan(pkg, loadLocalStateLocked(targetUserId)), targetUserId)
+                if (eventPath) SyncEventMerge.plan(pkg, loadEventViewLocked(pkg, targetUserId))
+                else SyncMergePlanner.plan(pkg, loadLocalStateLocked(targetUserId)),
+                targetUserId)
             if (expectedPlan != null && plan != expectedPlan) throw SyncPreviewChangedException(plan)
             if (previousImport != null || plan.duplicatePackage)
                 return@withTransaction ImportSummary(pkg.packageId, duplicatePackage = true)
@@ -401,13 +419,32 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
             if (plan.problems.isNotEmpty())
                 return@withTransaction ImportSummary(pkg.packageId, problems = plan.problems.size,
                     skipped = plan.skipped.size, blocked = true)
-            // Record history for every changed record through the coordinator: baseline the
-            // old state, apply the merge, then a legacy boundary per changed record (or a
-            // child of the record's own seal when it is unchanged). Nothing here can refuse:
-            // the old guard's refusals were the bug this stage fixes.
-            eventRecorder.legacy(setOf(targetUserId), "import:${pkg.packageId}", appliedKeysOf(plan, targetUserId)) {
-                repairMetasLocked(targetUserId, now())
-                applyPlanLocked(pkg, plan, targetUserId, now())
+            if (eventPath) {
+                // §5.2: ingest the package's own history, apply the plan, move the local
+                // frontiers onto the incoming heads, then — inside the recorder, after its
+                // settle/baseline steps — verify every applied key against its incoming
+                // event and clear its journal (§5.7: applied keys record no boundaries).
+                // The recorder wraps everything in one transaction (I13): any failure rolls
+                // back the ingest, the plan and the frontier move together.
+                val graph = pkg.eventGraph ?: throw SyncRejectException(
+                    "This package's records and event history disagree; it cannot be imported safely.")
+                eventRecorder.eventImport(setOf(targetUserId), "import:${pkg.packageId}",
+                    eventImportProofs(pkg, plan, targetUserId)) {
+                    SyncEventIngest.ingest(db, graph.events,
+                        graph.externalParents.mapTo(mutableSetOf()) { it.eventId })
+                    repairMetasLocked(targetUserId, now())
+                    applyPlanLocked(pkg, plan, targetUserId, now())
+                    moveFrontiersLocked(pkg, plan, targetUserId)
+                }
+            } else {
+                // Record history for every changed record through the coordinator: baseline
+                // the old state, apply the merge, then a legacy boundary per changed record
+                // (or a child of the record's own seal when it is unchanged). Nothing here
+                // can refuse: the old guard's refusals were the bug this stage fixes.
+                eventRecorder.legacy(setOf(targetUserId), "import:${pkg.packageId}", appliedKeysOf(plan, targetUserId)) {
+                    repairMetasLocked(targetUserId, now())
+                    applyPlanLocked(pkg, plan, targetUserId, now())
+                }
             }
         }
     }
@@ -663,6 +700,176 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
             syncDao.imports(userId).map { it.packageId }.toSet())
     }
 
+    /** §5.2 scope: every event belongs to the target account and a repository the package declares. */
+    private fun validateEventGraphScope(pkg: SyncPackage, targetUserId: Long) {
+        val graph = pkg.eventGraph ?: return
+        val repoIds = pkg.repositories.map { it.repoId }.toSet()
+        fun check(userId: Long, repoId: Long) {
+            if (userId != targetUserId) throw SyncRejectException(
+                "This package's event history belongs to a different GitHub account and cannot be imported into this workspace.")
+            if (repoId !in repoIds) throw SyncRejectException(
+                "This package's event history references a repository it does not declare.")
+        }
+        for (event in graph.events) check(event.source.userId, event.source.repoId)
+        for (external in graph.externalParents) check(external.source.userId, external.source.repoId)
+    }
+
+    /** Incoming heads grouped by source; a graph whose records and events disagree is rejected. */
+    private fun incomingHeadsBySource(graph: SyncPackageV3): Map<WireSource, List<WireHead>> {
+        val eventsById = graph.events.associateBy { it.eventId }
+        val heads = mutableMapOf<WireSource, MutableList<WireHead>>()
+        for (head in graph.heads) {
+            val event = eventsById[head.eventId] ?: throw SyncRejectException(
+                "This package's records and event history disagree; it cannot be imported safely.")
+            heads.getOrPut(event.source) { mutableListOf() } += head
+        }
+        return heads
+    }
+
+    /**
+     * Read-only event-path planning inputs (plan section 5.2): local row state, one frontier
+     * per package source, and a [GraphView] preloaded over the union of stored events, the
+     * package's events and its external boundaries. Writing nothing — preview calls this too.
+     * The preload keeps the pure planner's [GraphView] non-suspend (the graph unit tests,
+     * GR1–GR9, call [SyncEventGraph.compare] from plain test functions) and bounds every
+     * visited node by the review traversal budget (I15).
+     */
+    private suspend fun loadEventViewLocked(pkg: SyncPackage, targetUserId: Long): LocalEventView {
+        val state = loadLocalStateLocked(targetUserId)
+        val graph = pkg.eventGraph ?: throw SyncRejectException(
+            "This package carries no event history to plan against.")
+        val dao = db.syncEventDao()
+        val frontiers = mutableMapOf<Pair<String, String>, LocalEventFrontier>()
+        val seedIds = mutableSetOf<String>()
+        for (envelope in pkg.records + pkg.tombstones) {
+            val seal = dao.alignment(envelope.gitHubUserId, envelope.gitHubRepositoryId,
+                envelope.recordType, envelope.recordId)
+            val logical = seal?.logicalId
+            if (seal == null || logical == null) continue
+            val heads = dao.heads(envelope.gitHubUserId, envelope.gitHubRepositoryId,
+                envelope.recordType, logical).map { it.eventId }.toSet()
+            frontiers[envelope.recordType to envelope.recordId] =
+                LocalEventFrontier(logical, seal.eventId, heads)
+            seedIds += heads
+        }
+        val externalIds = graph.externalParents.mapTo(mutableSetOf()) { it.eventId }
+        val nodes = HashMap<String, GraphNode>()
+        val queue = ArrayDeque<String>()
+        for (event in graph.events) {
+            nodes[event.eventId] = GraphNode.Event(event.parents)
+            queue.addLast(event.eventId)
+        }
+        for (id in seedIds) if (id !in nodes) queue.addLast(id)
+        val budget = Budget(SYNC_V3_MAX_REVIEW_TRAVERSAL.toLong())
+        val done = HashSet<String>()
+        while (queue.isNotEmpty()) {
+            val id = queue.removeLast()
+            if (!done.add(id)) continue
+            budget.spend()
+            val node = nodes.getOrPut(id) {
+                val row = dao.event(id)
+                when {
+                    row != null -> GraphNode.Event(dao.parents(id).map { it.parentEventId })
+                    id in externalIds -> GraphNode.Boundary
+                    else -> GraphNode.Missing
+                }
+            }
+            if (node is GraphNode.Event) {
+                for (parent in node.parents) {
+                    if (parent !in done && parent !in nodes) queue.addLast(parent)
+                }
+            }
+        }
+        return LocalEventView(state, frontiers) { id -> nodes[id] ?: GraphNode.Missing }
+    }
+
+    /**
+     * The incoming event each applied key is replaced with (plan section 5.2 step 5): the
+     * shown head matching the envelope, picked by the same rule the frontier move uses so
+     * verification can never disagree with what the move wrote.
+     */
+    private fun eventImportProofs(
+        pkg: SyncPackage, plan: MergePlan, targetUserId: Long,
+    ): Map<RecordKey, ImportedEventState> {
+        val graph = pkg.eventGraph ?: return emptyMap()
+        val eventsById = graph.events.associateBy { it.eventId }
+        val headsBySource = incomingHeadsBySource(graph)
+        val proofs = mutableMapOf<RecordKey, ImportedEventState>()
+        fun add(envelope: SyncEnvelope) {
+            val shown = envelopeMatchingHead(eventsById, headsBySource, envelope)
+                ?: throw SyncRejectException(
+                    "This package's records and event history disagree; it cannot be imported safely.")
+            val payload = envelope.payload ?: throw SyncRejectException(
+                "This package's records and event history disagree; it cannot be imported safely.")
+            proofs[RecordKey(targetUserId, envelope.gitHubRepositoryId, envelope.recordType, envelope.recordId)] =
+                ImportedEventState(shown.eventId, payload, envelope.deleted)
+        }
+        plan.additions.forEach { add(it.envelope) }
+        plan.updates.forEach { add(it.envelope) }
+        plan.deletions.forEach { add(it.envelope) }
+        plan.tombstoneStores.forEach { add(it.envelope) }
+        return proofs
+    }
+
+    /**
+     * Move each applied source's local frontier onto the incoming heads (plan section 5.2,
+     * step 5): deterministic identity claims for sources this device has never seen, then
+     * the head swap and the seal move. Every write is existence-checked, and a logical
+     * identity that disagrees with this device's claims fails closed instead of rewriting
+     * anything (D4-6: existing events, edges and heads are never touched).
+     */
+    private suspend fun moveFrontiersLocked(pkg: SyncPackage, plan: MergePlan, targetUserId: Long) {
+        val graph = pkg.eventGraph ?: throw SyncRejectException(
+            "This package's records and event history disagree; it cannot be imported safely.")
+        val dao = db.syncEventDao()
+        val eventsById = graph.events.associateBy { it.eventId }
+        val headsBySource = incomingHeadsBySource(graph)
+        val appliedEnvelopes = (plan.additions + plan.updates).map { it.envelope } +
+            plan.deletions.map { it.envelope } + plan.tombstoneStores.map { it.envelope }
+        for (envelope in appliedEnvelopes) {
+            val source = WireSource(envelope.gitHubUserId, envelope.gitHubRepositoryId,
+                envelope.recordType, envelope.recordId)
+            val heads = headsBySource[source] ?: throw SyncRejectException(
+                "This package's records and event history disagree; it cannot be imported safely.")
+            val shown = envelopeMatchingHead(eventsById, headsBySource, envelope)
+                ?: throw SyncRejectException(
+                    "This package's records and event history disagree; it cannot be imported safely.")
+            val logical = heads.map { it.logicalId }.distinct().singleOrNull()
+                ?: throw SyncRejectException(
+                    "This package's records and event history disagree; it cannot be imported safely.")
+            val user = envelope.gitHubUserId
+            val repo = envelope.gitHubRepositoryId
+            val type = envelope.recordType
+            val sourceId = envelope.recordId
+            val existing = dao.alignment(user, repo, type, sourceId)
+            if (existing == null) {
+                val projection = dao.projectionForLocal(user, repo, type, sourceId)
+                when {
+                    projection != null && projection.logicalId != logical -> throw SyncRejectException(
+                        "This package's recorded history does not match this device's identities; no data was changed.")
+                    projection == null && dao.sources(user, repo, type, sourceId).isEmpty() -> {
+                        // E7: first history for this source here — claim the deterministic
+                        // D4-2 identity before the heads and seal that reference it.
+                        dao.insertLogicalIdentity(SyncLogicalIdentityRow(user, repo, type, logical, now()))
+                        dao.insertSourceIdentity(SyncSourceIdentityRow(user, repo, type, sourceId, logical))
+                        dao.insertProjection(SyncProjectionRow(user, repo, type, logical, sourceId))
+                    }
+                    projection == null -> throw SyncRejectException(
+                        "This package's recorded history does not match this device's identities; no data was changed.")
+                }
+            } else if (existing.logicalId != null && existing.logicalId != logical) {
+                throw SyncRejectException(
+                    "This package's recorded history does not match this device's identities; no data was changed.")
+            }
+            for (old in dao.heads(user, repo, type, logical)) {
+                dao.deleteHead(user, repo, type, logical, old.eventId)
+            }
+            for (head in heads) dao.insertEventHead(SyncEventHeadRow(user, repo, type, logical, head.eventId))
+            dao.upsertAlignment(SyncRecordAlignmentRow(user, repo, type, sourceId, logical,
+                shown.eventId, encodeExpectedHeads(heads.map { it.eventId }.toSet()), null))
+        }
+    }
+
     private fun lineageFromEnvelope(envelope: SyncEnvelope): List<String> = retainAncestorHashes(
         envelope.contentHash, envelope.ancestorHashes,
         listOfNotNull(envelope.previousHash, envelope.baseHash))
@@ -696,10 +903,21 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
         val tokens = affected.associate { (repo, type, id) ->
             "$repo:$type:$id" to sealedEventTokenLocked(userId, repo, type, id)
         }
+        // Frontier heads that travel with each token (plan section 5.2): a key without a
+        // token records an empty set, so a baseline taken between preview and confirmation
+        // never invalidates the plan, while any other change of the head set does.
+        val frontiers = mutableMapOf<String, List<String>>()
+        for ((repo, type, id) in affected) {
+            val key = "$repo:$type:$id"
+            val seal = db.syncEventDao().alignment(userId, repo, type, id)
+            frontiers[key] = if (seal?.logicalId == null || tokens[key] == null) emptyList()
+            else db.syncEventDao().heads(userId, repo, type, seal.logicalId)
+                .map { it.eventId }.sorted()
+        }
         val note = if (tokens.values.any { it != null })
             listOf("Changed records start new history. Earlier history is kept on this device.")
         else emptyList()
-        return plan.copy(previewToken = tokens, warnings = plan.warnings + note)
+        return plan.copy(previewToken = tokens, previewFrontier = frontiers, warnings = plan.warnings + note)
     }
 
     /**

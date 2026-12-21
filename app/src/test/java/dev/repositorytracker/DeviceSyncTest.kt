@@ -1346,6 +1346,298 @@ class DeviceSyncTest {
         assertEquals("Imported", b.categoryById(local.id)!!.name)
     }
 
+    // ---------------------------------------------------------------- Stage 4 P4
+    // Event-path import (EV1–EV10) and preview binding (PB1–PB4). Every test below takes
+    // the §5.1 gate (records and graph agree) unless it says otherwise.
+
+    @Test fun eventPathReimportOfUnchangedWorkspaceSkipsEverything() = runBlocking {
+        val category = a.addCategory()
+        a.addFeature(category, "Timer presets")
+        a.exportTo(b)
+        val pkg = a.sync.exportPackage(USER)
+        val plan = b.sync.preview(pkg, USER)
+        assertEquals("no changes planned", 0,
+            plan.additions.size + plan.updates.size + plan.deletions.size +
+                plan.tombstoneStores.size + plan.conflicts.size)
+        assertEquals("both records identical", 2, plan.skipped.size)
+        assertTrue("identical skips: ${plan.skipped.map { it.reason }}",
+            plan.skipped.all { it.reason == "identical" })
+        val result = b.sync.importPackage(pkg, USER, plan)
+        assertEquals(0, result.additions + result.updates + result.deletions + result.conflictsCreated)
+        assertEquals(2, result.skipped)
+        assertNotNull("import recorded", b.db.syncDao().importById(pkg.packageId))
+        // §5.7: skipped keys record no boundaries either.
+        assertNull(b.db.syncEventDao().checkpoint(
+            USER, REPO, SYNC_CATEGORY, category.id, "import:${pkg.packageId}", b.sync.deviceId()))
+    }
+
+    @Test fun eventImportAppliesFreshRecordsWithTheirFullAncestry() = runBlocking {
+        val category = a.addCategory()
+        val feature = a.addFeature(category, "Timer presets", notes = "original")
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "edited on A"), category.name)
+        val pkg = a.sync.exportPackage(USER)
+        val plan = b.sync.preview(pkg, USER)
+        assertEquals(2, plan.additions.size)
+        val result = b.sync.importPackage(pkg, USER, plan)
+        assertEquals(2, result.additions)
+        assertEquals("edited on A", b.dao.feature(feature.id)!!.notes)
+        // The whole chain arrives: one frontier head descending from the original create.
+        val claim = b.db.syncEventDao().sources(USER, REPO, SYNC_FEATURE, feature.id).single()
+        val heads = b.db.syncEventDao().heads(USER, REPO, SYNC_FEATURE, claim.logicalId)
+        assertEquals("one frontier head", 1, heads.size)
+        assertEquals(heads.single().eventId, b.db.syncEventDao()
+            .alignment(USER, REPO, SYNC_FEATURE, feature.id)!!.eventId)
+        val ancestors = ArrayDeque(
+            b.db.syncEventDao().parents(heads.single().eventId).map { it.parentEventId })
+        val seen = mutableSetOf<String>()
+        var reachedCreate = false
+        while (!reachedCreate && ancestors.isNotEmpty()) {
+            val id = ancestors.removeLast()
+            if (!seen.add(id)) continue
+            val event = b.db.syncEventDao().event(id) ?: break
+            if (event.operation == "create") { reachedCreate = true; break }
+            b.db.syncEventDao().parents(id).forEach { ancestors.addLast(it.parentEventId) }
+        }
+        assertTrue("create is in the ancestry", reachedCreate)
+        // §5.7: applied keys carry no import boundary.
+        assertNull(b.db.syncEventDao().checkpoint(
+            USER, REPO, SYNC_FEATURE, feature.id, "import:${pkg.packageId}", b.sync.deviceId()))
+        assertNotNull("import recorded", b.db.syncDao().importById(pkg.packageId))
+    }
+
+    @Test fun concurrentEditImportsAsEventConflictAndKeepsLocalRow() = runBlocking {
+        val category = a.addCategory()
+        val feature = a.addFeature(category, "Base", notes = "original")
+        a.exportTo(b)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "A version"), category.name)
+        b.store.save(b.dao.feature(feature.id)!!.copy(notes = "B version"), category.name)
+        val pkg = a.sync.exportPackage(USER)
+        val plan = b.sync.preview(pkg, USER)
+        assertEquals(1, plan.conflicts.size)
+        val conflict = plan.conflicts.single()
+        assertTrue("event conflict key: ${conflict.conflictKey}",
+            conflict.conflictKey.startsWith("event:"))
+        assertEquals(SYNC_FEATURE, conflict.recordType)
+        val claim = b.db.syncEventDao().sources(USER, REPO, SYNC_FEATURE, feature.id).single()
+        val headsBefore = b.db.syncEventDao().heads(USER, REPO, SYNC_FEATURE, claim.logicalId)
+            .map { it.eventId }.sorted()
+        val result = b.sync.importPackage(pkg, USER, plan)
+        assertEquals(1, result.conflictsCreated)
+        assertEquals("B's edit survives", "B version", b.dao.feature(feature.id)!!.notes)
+        assertEquals("frontier untouched", headsBefore,
+            b.db.syncEventDao().heads(USER, REPO, SYNC_FEATURE, claim.logicalId)
+                .map { it.eventId }.sorted())
+        assertTrue("conflict recorded",
+            b.sync.openConflicts(USER).any { it.conflictKey == conflict.conflictKey })
+        assertNotNull("import recorded", b.db.syncDao().importById(pkg.packageId))
+    }
+
+    @Test fun fastForwardEditReplacesContentAndMovesOneHead() = runBlocking {
+        val category = a.addCategory()
+        val feature = a.addFeature(category, "Base", notes = "original")
+        a.exportTo(b)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "A v2"), category.name)
+        val pkg = a.sync.exportPackage(USER)
+        val plan = b.sync.preview(pkg, USER)
+        assertEquals(1, plan.updates.size)
+        val result = b.sync.importPackage(pkg, USER, plan)
+        assertEquals(1, result.updates)
+        assertEquals("A v2", b.dao.feature(feature.id)!!.notes)
+        val claim = b.db.syncEventDao().sources(USER, REPO, SYNC_FEATURE, feature.id).single()
+        val heads = b.db.syncEventDao().heads(USER, REPO, SYNC_FEATURE, claim.logicalId)
+        assertEquals("one head after fast-forward", 1, heads.size)
+        assertEquals(heads.single().eventId, b.db.syncEventDao()
+            .alignment(USER, REPO, SYNC_FEATURE, feature.id)!!.eventId)
+        assertNull("no import boundary", b.db.syncEventDao().checkpoint(
+            USER, REPO, SYNC_FEATURE, feature.id, "import:${pkg.packageId}", b.sync.deviceId()))
+    }
+
+    @Test fun fastForwardDeletionStoresTombstoneAndMovesFrontier() = runBlocking {
+        val category = a.addCategory()
+        val feature = a.addFeature(category, "Doomed")
+        a.exportTo(b)
+        a.store.delete(listOf(a.dao.feature(feature.id)!!))
+        val pkg = a.sync.exportPackage(USER)
+        val plan = b.sync.preview(pkg, USER)
+        assertEquals(1, plan.deletions.size)
+        val result = b.sync.importPackage(pkg, USER, plan)
+        assertEquals(1, result.deletions)
+        assertNull("feature deleted", b.dao.feature(feature.id))
+        assertNotNull("tombstone stored", b.db.syncDao().tombstone(SYNC_FEATURE, feature.id))
+        val claim = b.db.syncEventDao().sources(USER, REPO, SYNC_FEATURE, feature.id).single()
+        val heads = b.db.syncEventDao().heads(USER, REPO, SYNC_FEATURE, claim.logicalId)
+        assertEquals("delete head is the frontier", 1, heads.size)
+        assertEquals(heads.single().eventId, b.db.syncEventDao()
+            .alignment(USER, REPO, SYNC_FEATURE, feature.id)!!.eventId)
+        assertNull("no import boundary", b.db.syncEventDao().checkpoint(
+            USER, REPO, SYNC_FEATURE, feature.id, "import:${pkg.packageId}", b.sync.deviceId()))
+    }
+
+    @Test fun earlierPackageArrivingAfterItsSuccessorSkipsAsKnownAncestor() = runBlocking {
+        val category = a.addCategory("Timers")
+        val first = a.sync.exportPackage(USER)
+        a.store.rename(category, "Temporary")
+        val second = a.sync.exportPackage(USER)
+        b.sync.importPackage(second, USER)
+        assertEquals("Temporary", b.db.syncDao().categoryById(category.id)!!.name)
+        val plan = b.sync.preview(first, USER)
+        assertEquals("one stale record", 1, plan.skipped.size)
+        assertEquals("known-ancestor", plan.skipped.single().reason)
+        val result = b.sync.importPackage(first, USER, plan)
+        assertEquals(0, result.additions + result.updates + result.deletions + result.conflictsCreated)
+        assertEquals("Temporary", b.db.syncDao().categoryById(category.id)!!.name)
+        assertNull("stale skip writes no boundary", b.db.syncEventDao().checkpoint(
+            USER, REPO, SYNC_CATEGORY, category.id, "import:${first.packageId}", b.sync.deviceId()))
+        assertNotNull("import recorded", b.db.syncDao().importById(first.packageId))
+    }
+
+    @Test fun deletionOfNeverSharedRecordArrivesAsTombstone() = runBlocking {
+        val category = a.addCategory()
+        val feature = a.addFeature(category, "Gone before sharing")
+        a.store.delete(listOf(a.dao.feature(feature.id)!!))
+        val pkg = a.sync.exportPackage(USER)
+        val plan = b.sync.preview(pkg, USER)
+        assertEquals(1, plan.tombstoneStores.size)
+        val result = b.sync.importPackage(pkg, USER, plan)
+        assertEquals(1, result.deletions)
+        assertNull("no live row", b.dao.feature(feature.id))
+        assertNotNull("tombstone stored", b.db.syncDao().tombstone(SYNC_FEATURE, feature.id))
+        val claim = b.db.syncEventDao().sources(USER, REPO, SYNC_FEATURE, feature.id).single()
+        val heads = b.db.syncEventDao().heads(USER, REPO, SYNC_FEATURE, claim.logicalId)
+        assertEquals("frontier is the delete head", 1, heads.size)
+        assertEquals(heads.single().eventId, b.db.syncEventDao()
+            .alignment(USER, REPO, SYNC_FEATURE, feature.id)!!.eventId)
+        assertNull("no import boundary", b.db.syncEventDao().checkpoint(
+            USER, REPO, SYNC_FEATURE, feature.id, "import:${pkg.packageId}", b.sync.deviceId()))
+    }
+
+    @Test fun legacyPackageWithoutGraphKeepsSchemaTwoBoundaryBehaviour() = runBlocking {
+        val category = a.addCategory()
+        val feature = a.addFeature(category, "Legacy only")
+        val pkg = a.sync.exportLegacyPackage(USER)
+        assertNull("legacy export carries no graph", pkg.eventGraph)
+        val plan = b.sync.preview(pkg, USER)
+        assertEquals(2, plan.additions.size)
+        val result = b.sync.importPackage(pkg, USER, plan)
+        assertEquals(2, result.additions)
+        // The schema-2 path records its import boundary per applied key; the event path does not.
+        assertNotNull(b.db.syncEventDao().checkpoint(
+            USER, REPO, SYNC_FEATURE, feature.id, "import:${pkg.packageId}", b.sync.deviceId()))
+        assertNotNull("import recorded", b.db.syncDao().importById(pkg.packageId))
+    }
+
+    @Test fun packageWhoseGraphDisagreesWithItsRecordsFallsBackToSchemaTwo() = runBlocking {
+        val category = a.addCategory()
+        val feature = a.addFeature(category, "Gate check")
+        val full = a.sync.exportPackage(USER)
+        val graph = full.eventGraph!!
+        // Drop the feature source's heads: §5.1 says records and graph disagree, so the
+        // event path must refuse to engage and the schema-2 planner keeps the file usable.
+        val featureSource = WireSource(USER, REPO, SYNC_FEATURE, feature.id)
+        val broken = full.copy(eventGraph = graph.copy(
+            heads = graph.heads.filter { head ->
+                graph.events.first { it.eventId == head.eventId }.source != featureSource
+            }))
+        SyncPackageCodec.validate(broken)
+        val plan = b.sync.preview(broken, USER)
+        assertEquals(2, plan.additions.size)
+        b.sync.importPackage(broken, USER, plan)
+        // A legacy import boundary proves the schema-2 path ran for the applied keys.
+        assertNotNull(b.db.syncEventDao().checkpoint(
+            USER, REPO, SYNC_FEATURE, feature.id, "import:${broken.packageId}", b.sync.deviceId()))
+    }
+
+    @Test fun deleteVersusEditBecomesEventConflictPreservingBothSides() = runBlocking {
+        val category = a.addCategory()
+        val feature = a.addFeature(category, "Contested", notes = "original")
+        a.exportTo(b)
+        a.store.delete(listOf(a.dao.feature(feature.id)!!))
+        b.store.save(b.dao.feature(feature.id)!!.copy(notes = "B kept editing"), category.name)
+        val pkg = a.sync.exportPackage(USER)
+        val plan = b.sync.preview(pkg, USER)
+        assertEquals(1, plan.conflicts.size)
+        val conflict = plan.conflicts.single()
+        assertTrue("incoming side is the deletion", conflict.remoteDeleted)
+        assertFalse("local side is the edit", conflict.localDeleted)
+        val claim = b.db.syncEventDao().sources(USER, REPO, SYNC_FEATURE, feature.id).single()
+        val headsBefore = b.db.syncEventDao().heads(USER, REPO, SYNC_FEATURE, claim.logicalId)
+            .map { it.eventId }.sorted()
+        val result = b.sync.importPackage(pkg, USER, plan)
+        assertEquals(1, result.conflictsCreated)
+        assertNotNull("B's row survives", b.dao.feature(feature.id))
+        assertEquals("B kept editing", b.dao.feature(feature.id)!!.notes)
+        assertNull("no tombstone", b.db.syncDao().tombstone(SYNC_FEATURE, feature.id))
+        assertEquals("frontier untouched", headsBefore,
+            b.db.syncEventDao().heads(USER, REPO, SYNC_FEATURE, claim.logicalId)
+                .map { it.eventId }.sorted())
+        assertTrue(b.sync.openConflicts(USER).any { it.conflictKey == conflict.conflictKey })
+    }
+
+    @Test fun frontierChangeBetweenPreviewAndConfirmRefusesTheImport() = runBlocking {
+        val category = a.addCategory()
+        val feature = a.addFeature(category, "Base", notes = "original")
+        a.exportTo(b)
+        a.store.save(a.dao.feature(feature.id)!!.copy(notes = "A v2"), category.name)
+        val pkg = a.sync.exportPackage(USER)
+        val plan = b.sync.preview(pkg, USER)
+        // B gains local history for the same record between preview and confirmation.
+        b.store.save(b.dao.feature(feature.id)!!.copy(notes = "B local edit"), category.name)
+        assertThrows(SyncPreviewChangedException::class.java) {
+            runBlocking { b.sync.importPackage(pkg, USER, plan) }
+        }
+        assertEquals("B local edit", b.dao.feature(feature.id)!!.notes)
+        assertNull("nothing imported", b.db.syncDao().importById(pkg.packageId))
+    }
+
+    @Test fun baselineBetweenPreviewAndConfirmKeepsAnEventPlanValid() = runBlocking {
+        val category = a.addCategory()
+        val feature = a.addFeature(category, "Shared", notes = "original")
+        val pkg = a.sync.exportPackage(USER)
+        // B holds byte-identical rows that have never been sealed.
+        b.dao.saveCategory(category)
+        b.dao.saveFeatures(listOf(feature))
+        val plan = b.sync.preview(pkg, USER)
+        assertEquals("two token keys", 2, plan.previewToken.size)
+        assertTrue("unsealed rows carry no tokens", plan.previewToken.values.all { it == null })
+        assertTrue("equal content skips both records",
+            plan.skipped.size == 2 && plan.additions.isEmpty() && plan.conflicts.isEmpty())
+        // A baseline between preview and confirmation seals those rows with baseline
+        // checkpoints: tokens stay null, frontiers stay empty, and the plans compare equal.
+        SyncEventRecorder(b.db).local(setOf(USER)) {
+            b.dao.saveCategory(Category(userId = USER, repoId = REPO, name = "Local", nameKey = "Add:local"))
+        }
+        val result = b.sync.importPackage(pkg, USER, plan)
+        assertFalse("confirmed without refusal", result.blocked)
+        assertEquals(2, result.skipped)
+        assertNotNull("import recorded", b.db.syncDao().importById(pkg.packageId))
+    }
+
+    @Test fun duplicateEventPackageImportWritesNothingFurther() = runBlocking {
+        val category = a.addCategory()
+        a.addFeature(category, "Dup")
+        val pkg = a.sync.exportPackage(USER)
+        val first = b.sync.importPackage(pkg, USER)
+        assertFalse(first.duplicatePackage)
+        val before = b.snapshot()
+        val plan = b.sync.preview(pkg, USER)
+        assertTrue("preview sees the duplicate", plan.duplicatePackage)
+        val second = b.sync.importPackage(pkg, USER, plan)
+        assertTrue(second.duplicatePackage)
+        assertEquals("nothing changed", before, b.snapshot())
+    }
+
+    @Test fun blockedEventPackageWritesNothingAtAll() = runBlocking {
+        a.addCategory("Timers")
+        b.addCategory("Timers")
+        val pkg = a.sync.exportPackage(USER)
+        val plan = b.sync.preview(pkg, USER)
+        assertEquals("category name reuse is a problem", 1, plan.problems.size)
+        val before = b.snapshot()
+        assertTrue(b.sync.importPackage(pkg, USER, plan).blocked)
+        assertEquals("blocked writes nothing", before, b.snapshot())
+        assertNull("no import record", b.db.syncDao().importById(pkg.packageId))
+    }
+
     companion object {
         const val USER = 10L
         const val REPO = 42L

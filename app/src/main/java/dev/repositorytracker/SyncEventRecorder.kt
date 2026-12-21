@@ -34,7 +34,25 @@ internal fun logicalIdFor(key: RecordKey): String =
 internal sealed interface RecorderOrigin {
     data object Local : RecorderOrigin
     data class Legacy(val index: String, val applied: Map<RecordKey, String?>) : RecorderOrigin
+    /**
+     * A schema-3 event import (plan section 5.2). Keys in [applied] were replaced by the
+     * package's own history: recording verifies the seal against the incoming state and
+     * clears the journal without writing a boundary (section 5.7 — the applied key's
+     * boundary is the package's event, already recorded by ingest). Journaled keys outside
+     * [applied] are ordinary local children of their own seals, exactly as under [Legacy].
+     */
+    data class EventImport(
+        val index: String,
+        val applied: Map<RecordKey, ImportedEventState>,
+    ) : RecorderOrigin
 }
+
+/** The incoming event an applied key was replaced with, for event-import verification. */
+internal data class ImportedEventState(
+    val eventId: String,
+    val payload: kotlinx.serialization.json.JsonObject,
+    val deleted: Boolean,
+)
 
 /** Marker so nested coordinator entry points join the outermost recording transaction. */
 private class ActiveRecordingElement : CoroutineContext.Element {
@@ -77,6 +95,14 @@ internal class SyncEventRecorder(private val db: TrackerDatabase) {
         applied: Map<RecordKey, String?>,
         block: suspend () -> T,
     ): T = coordinator(users, RecorderOrigin.Legacy(index, applied), block)
+
+    /** Schema-3 event import: applied keys are verified against their incoming events, not re-recorded. */
+    suspend fun <T> eventImport(
+        users: Set<Long>,
+        index: String,
+        applied: Map<RecordKey, ImportedEventState>,
+        block: suspend () -> T,
+    ): T = coordinator(users, RecorderOrigin.EventImport(index, applied), block)
 
     private suspend fun <T> coordinator(
         users: Set<Long>,
@@ -359,6 +385,17 @@ internal class SyncEventRecorder(private val db: TrackerDatabase) {
         val legacy = origin as? RecorderOrigin.Legacy
         val isLegacyApplied = legacy != null && legacy.applied.containsKey(key)
         val foreignId = legacy?.applied?.get(key)
+        val eventImport = origin as? RecorderOrigin.EventImport
+        if (eventImport != null && eventImport.applied.containsKey(key)) {
+            // Plan section 5.7: an applied event-path key records no boundary — its boundary
+            // is the package's own event. Verify the seal this import just moved against the
+            // incoming state, then clear the journal. Any mismatch fails closed and rolls the
+            // whole import back; journaled keys outside [applied] fall through to the
+            // ordinary local-child path below.
+            verifyEventImportApplied(key, eventImport.applied.getValue(key), seal, state)
+            events.clearJournalEntry(key.user, key.repo, key.type, key.id)
+            return
+        }
 
         if (seal == null) {
             if (events.hasEventsForSource(key.user, key.repo, key.type, key.id)) {
@@ -510,6 +547,49 @@ internal class SyncEventRecorder(private val db: TrackerDatabase) {
         events.upsertAlignment(seal.copy(eventId = child.eventId,
             expectedHeads = encodeExpectedHeads(heads - shownEventId + child.eventId), reason = null))
         events.clearJournalEntry(key.user, key.repo, key.type, key.id)
+    }
+
+    /**
+     * Fail-closed verification for an applied event-import key (plan section 5.2 step 5):
+     * the seal must be the incoming event this import just moved it to — un-faulted, no
+     * visible reason — and the live row (or, for a stored deletion, the tombstone) must
+     * carry exactly the incoming payload and live/deleted flag. Anything else throws
+     * [UserError], which rolls the whole transaction back.
+     */
+    private suspend fun verifyEventImportApplied(
+        key: RecordKey,
+        incoming: ImportedEventState,
+        seal: SyncRecordAlignmentRow?,
+        state: State?,
+    ): Unit {
+        fun reject(): Nothing = throw UserError(
+            "The imported history for this record does not match its recorded state. " +
+                "No data was changed; you can retry the same file."
+        )
+        if (seal == null || seal.logicalId == null || seal.reason != null ||
+            seal.eventId != incoming.eventId
+        ) reject()
+        if (state == null) {
+            // An applied deletion leaves no live row; its tombstone must hold the content.
+            if (!incoming.deleted) reject()
+            val tombstone = db.syncDao().tombstone(key.type, key.id) ?: reject()
+            val tombstoneMatches = try {
+                SyncPackageV3Codec.canonicalPayload(payloadJsonOf(key.type, tombstone.payloadJson)) ==
+                    SyncPackageV3Codec.canonicalPayload(incoming.payload)
+            } catch (e: SyncRejectException) {
+                false
+            }
+            if (!tombstoneMatches) reject()
+            return
+        }
+        if (state.deleted != incoming.deleted) reject()
+        val matches = try {
+            SyncPackageV3Codec.canonicalPayload(payloadJsonOf(key.type, state.json)) ==
+                SyncPackageV3Codec.canonicalPayload(incoming.payload)
+        } catch (e: SyncRejectException) {
+            false
+        }
+        if (!matches) reject()
     }
 
     /** T9/T10: the record failed wire validation before; record it again now that it encodes. */

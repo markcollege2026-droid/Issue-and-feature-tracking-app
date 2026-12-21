@@ -80,7 +80,15 @@ data class MergePlan(
      * re-fills them inside the import transaction, so any seal movement between preview and
      * confirmation makes the plans unequal and raises [SyncPreviewChangedException].
      */
-    val previewToken: Map<String, String?> = emptyMap()
+    val previewToken: Map<String, String?> = emptyMap(),
+    /**
+     * The sorted local frontier head set per token key, captured at preview time (plan
+     * section 5.2): a change in either the shown event or the head set between preview and
+     * confirmation makes the plans unequal and raises [SyncPreviewChangedException]. Keys
+     * whose token is null (no seal, or only a baseline) record an empty set, so a baseline
+     * taken between preview and confirmation never invalidates the preview.
+     */
+    val previewFrontier: Map<String, List<String>> = emptyMap()
 ) {
     /** Deletion records applied by this plan, including tombstones for already-absent records. */
     val deletionCount get() = deletions.size + tombstoneStores.size
@@ -299,6 +307,34 @@ object SyncMergePlanner {
             }
         }
 
+        runDependencyPass(local, additions, updates, deletions, problems) { deletion, localCategory ->
+            addDeleteConflict(deletion, deletion.canonicalId, localCategory)
+        }
+        val warnings = buildMergeWarnings(conflicts.size, deletions.size, tombstoneStores.size, problems.size)
+        return base.copy(
+            additions = additions.toList(), updates = updates.toList(), deletions = deletions.toList(),
+            tombstoneStores = tombstoneStores.toList(), conflicts = conflicts.toList(),
+            skipped = skipped.toList(), problems = problems.toList(), warnings = warnings
+        )
+    }
+}
+
+/**
+ * Final-graph dependency validation shared by the schema-2 planner and the event planner
+ * (plan section 5.8): category ownership to a fixed point, feature/category type and owner
+ * checks, soft links, tracked-issue uniqueness, dependents of deletions, and the conversion
+ * of a category deletion that would strand features into a conflict through
+ * [onCategoryDeletionConflict]. Mutates the intended-change lists in place and appends to
+ * [problems], exactly as the schema-2 planner always has.
+ */
+internal fun runDependencyPass(
+    local: LocalSyncState,
+    additions: MutableList<PlannedRecord>,
+    updates: MutableList<PlannedRecord>,
+    deletions: MutableList<PlannedTombstone>,
+    problems: MutableList<DependencyProblem>,
+    onCategoryDeletionConflict: (PlannedTombstone, LocalRecordState) -> Unit,
+) {
         // Compute final category ownership, not the transient order in which names are changed.
         // Removing a rejected rename restores its old key; iterate to a fixed point.
         val categoryDeletions = deletions.filter { it.envelope.recordType == SYNC_CATEGORY }.map { it.canonicalId }.toSet()
@@ -461,20 +497,17 @@ object SyncMergePlanner {
                 deletionIterator.remove()
                 val localCategory = local.records[SYNC_CATEGORY to deletion.canonicalId]
                 if (localCategory != null) {
-                    addDeleteConflict(deletion, deletion.canonicalId, localCategory)
+                    onCategoryDeletionConflict(deletion, localCategory)
                 }
             }
         }
+}
 
-        val warnings = buildList {
-            if (conflicts.isNotEmpty()) add("Some records changed on both devices. Both versions are preserved for your review; nothing was overwritten silently.")
-            if (deletions.isNotEmpty() || tombstoneStores.isNotEmpty()) add("Deletions from the other device will be applied. Deleted records keep a tombstone so the deletion can continue to propagate.")
-            if (problems.isNotEmpty()) add("The package will not be applied until its dependency problems are resolved. You can retry the same file.")
-        }
-        return base.copy(
-            additions = additions.toList(), updates = updates.toList(), deletions = deletions.toList(),
-            tombstoneStores = tombstoneStores.toList(), conflicts = conflicts.toList(),
-            skipped = skipped.toList(), problems = problems.toList(), warnings = warnings
-        )
-    }
+/** Warning strings shared by both planners, computed after the dependency pass has run. */
+internal fun buildMergeWarnings(
+    conflicts: Int, deletions: Int, tombstoneStores: Int, problems: Int,
+): List<String> = buildList {
+    if (conflicts > 0) add("Some records changed on both devices. Both versions are preserved for your review; nothing was overwritten silently.")
+    if (deletions > 0 || tombstoneStores > 0) add("Deletions from the other device will be applied. Deleted records keep a tombstone so the deletion can continue to propagate.")
+    if (problems > 0) add("The package will not be applied until its dependency problems are resolved. You can retry the same file.")
 }
