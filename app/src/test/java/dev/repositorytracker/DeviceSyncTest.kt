@@ -10,6 +10,8 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
 import androidx.work.testing.WorkManagerTestInitHelper
 import kotlinx.coroutines.flow.first
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -2339,16 +2341,18 @@ class DeviceSyncTest {
     // state: rows, tombstones, immutable event bytes, parent edges, frontiers, seals,
     // conflicts and import records.
 
+    private val allTables = listOf(
+        "users", "repos", "categories", "features", "heavy_bugs", "links", "remote_issues",
+        "sync_tombstones", "sync_meta", "sync_events", "sync_event_parents", "sync_event_heads",
+        "sync_logical_identities", "sync_source_identities", "sync_projections",
+        "sync_identity_decisions", "sync_identity_members", "sync_identity_proposals",
+        "sync_legacy_checkpoints", "sync_record_alignment", "sync_write_journal",
+        "sync_conflicts", "sync_imports", "sync_import_receipts", "sync_state", "sync_device",
+    )
+
     /** Raw dump of every app table for exact before/after equality proofs. */
     private fun fullDump(db: TrackerDatabase): String = buildString {
-        for (table in listOf(
-            "users", "repos", "categories", "features", "heavy_bugs", "links", "remote_issues",
-            "sync_tombstones", "sync_meta", "sync_events", "sync_event_parents", "sync_event_heads",
-            "sync_logical_identities", "sync_source_identities", "sync_projections",
-            "sync_identity_decisions", "sync_identity_members", "sync_identity_proposals",
-            "sync_legacy_checkpoints", "sync_record_alignment", "sync_write_journal",
-            "sync_conflicts", "sync_imports", "sync_import_receipts", "sync_state", "sync_device",
-        )) {
+        for (table in allTables) {
             appendLine("-- $table")
             db.openHelper.readableDatabase.query("SELECT * FROM $table ORDER BY rowid").use { c ->
                 while (c.moveToNext()) {
@@ -2358,39 +2362,171 @@ class DeviceSyncTest {
         }
     }
 
-    private fun normalizeLine(line: String, ids: Map<String, String>): String {
+    // ---------------------------------------------------------------------
+    // Canonical fingerprint (CV1/CV2). Volatile values are normalized ONLY in
+    // the explicitly whitelisted table/column pairs below; every other column
+    // is compared exactly after role-mapping known IDs to stable labels. A
+    // content-digest cell is replaced by the label of the stored version bytes
+    // it commits to - never a constant - so a wrong, swapped or corrupted
+    // digest still changes the fingerprint. cvCanonicalFingerprintDetectsProtectedDifferences
+    // proves every protected class is detected, and the integrity helpers at
+    // the bottom of this section pin the exact derivation of each digested
+    // column independently of the fingerprint.
+    // ---------------------------------------------------------------------
+
+    private enum class Volatile {
+        /** Clock-generated write time: wall-clock differs per schedule run. */
+        TIMESTAMP,
+        /** Content digest: replaced by the label of the version bytes it commits to. */
+        HASH,
+        /** Payload bytes: only embedded clock fields collapse; all else exact. */
+        PAYLOAD_CELL,
+        /** Per-import trace counts and the package-bytes digest. */
+        SUMMARY,
+        /** Which package landed last is delivery-order bookkeeping. */
+        LAST_PACKAGE,
+        /** Package-bytes digest not derivable from stored rows. */
+        PACKAGE_DIGEST,
+    }
+
+    private val volatileColumns: Map<String, Map<String, Volatile>> = mapOf(
+        "users" to mapOf("createdAt" to Volatile.TIMESTAMP),
+        "repos" to mapOf("lastSyncedAt" to Volatile.TIMESTAMP),
+        "categories" to mapOf(
+            "sortOrder" to Volatile.TIMESTAMP, "createdAt" to Volatile.TIMESTAMP),
+        "features" to mapOf(
+            "sortOrder" to Volatile.TIMESTAMP, "createdAt" to Volatile.TIMESTAMP,
+            "updatedAt" to Volatile.TIMESTAMP),
+        "heavy_bugs" to mapOf(
+            "createdAt" to Volatile.TIMESTAMP, "updatedAt" to Volatile.TIMESTAMP),
+        "sync_meta" to mapOf(
+            "modifiedAt" to Volatile.TIMESTAMP, "contentHash" to Volatile.HASH,
+            "baseHash" to Volatile.HASH, "previousHash" to Volatile.HASH,
+            "ancestorHashesJson" to Volatile.HASH),
+        "sync_tombstones" to mapOf(
+            "modifiedAt" to Volatile.TIMESTAMP, "payloadJson" to Volatile.PAYLOAD_CELL,
+            "baseHash" to Volatile.HASH, "previousHash" to Volatile.HASH,
+            "ancestorHashesJson" to Volatile.HASH),
+        "sync_conflicts" to mapOf(
+            "createdAt" to Volatile.TIMESTAMP, "resolvedAt" to Volatile.TIMESTAMP,
+            "localModifiedAt" to Volatile.TIMESTAMP, "remoteModifiedAt" to Volatile.TIMESTAMP,
+            "localPayloadJson" to Volatile.PAYLOAD_CELL,
+            "remotePayloadJson" to Volatile.PAYLOAD_CELL,
+            "remoteBaseHash" to Volatile.HASH, "remotePreviousHash" to Volatile.HASH,
+            "remoteAncestorHashesJson" to Volatile.HASH),
+        "sync_imports" to mapOf(
+            "importedAt" to Volatile.TIMESTAMP, "summary" to Volatile.SUMMARY),
+        "sync_state" to mapOf(
+            "lastExportAt" to Volatile.TIMESTAMP, "lastImportAt" to Volatile.TIMESTAMP,
+            "lastRejectedAt" to Volatile.TIMESTAMP,
+            "lastExportPackageId" to Volatile.LAST_PACKAGE,
+            "lastImportPackageId" to Volatile.LAST_PACKAGE),
+        "sync_device" to mapOf("createdAt" to Volatile.TIMESTAMP),
+        "sync_events" to mapOf(
+            "createdAt" to Volatile.TIMESTAMP, "payloadJson" to Volatile.PAYLOAD_CELL,
+            "payloadDigest" to Volatile.HASH),
+        "sync_logical_identities" to mapOf("createdAt" to Volatile.TIMESTAMP),
+        "sync_identity_decisions" to mapOf("createdAt" to Volatile.TIMESTAMP),
+        "sync_identity_members" to mapOf("reviewedPayloadJson" to Volatile.PAYLOAD_CELL),
+        "sync_identity_proposals" to mapOf(
+            "createdAt" to Volatile.TIMESTAMP, "updatedAt" to Volatile.TIMESTAMP,
+            "firstPayloadJson" to Volatile.PAYLOAD_CELL,
+            "secondPayloadJson" to Volatile.PAYLOAD_CELL),
+        "sync_import_receipts" to mapOf(
+            "updatedAt" to Volatile.TIMESTAMP, "packageDigest" to Volatile.PACKAGE_DIGEST),
+    )
+
+    private val clockFieldJson = Regex("\"(createdAt|updatedAt|sortOrder)\":[0-9]{13}")
+    private val hex64 = Regex("[0-9a-f]{64}")
+    private val millis13 = Regex("[0-9]{13}")
+    private val summaryCounts = Regex(
+        "additions=[0-9]+;updates=[0-9]+;deletions=[0-9]+;conflicts=[0-9]+;skipped=[0-9]+;problems=[0-9]+")
+
+    /** Map every known ID to its stable role label. Role mapping keeps distinct IDs distinct. */
+    private fun roleMap(line: String, ids: Map<String, String>): String {
         var s = line
         for ((id, label) in ids.entries.sortedByDescending { it.key.length }) s = s.replace(id, label)
-        s = s.replace(Regex("[0-9a-f]{64}"), "H").replace(Regex("[0-9]{13}"), "T")
-        // What one import did at its moment is delivery-order trace, not logical state:
-        // a package that arrives late skips what earlier packages already delivered.
-        return s.replace(
-            Regex("additions=[0-9]+;updates=[0-9]+;deletions=[0-9]+;conflicts=[0-9]+;skipped=[0-9]+;problems=[0-9]+"),
-            "counts=*")
+        return s
+    }
+
+    private fun tableRows(db: TrackerDatabase, table: String): List<Map<String, String?>> {
+        val cols = mutableListOf<String>()
+        db.openHelper.readableDatabase.query("PRAGMA table_info($table)").use { c ->
+            while (c.moveToNext()) cols += c.getString(c.getColumnIndexOrThrow("name"))
+        }
+        val rows = mutableListOf<Map<String, String?>>()
+        db.openHelper.readableDatabase.query("SELECT * FROM $table ORDER BY rowid").use { c ->
+            while (c.moveToNext()) {
+                rows += cols.mapIndexed { i, name -> name to c.getString(i) }.toMap()
+            }
+        }
+        return rows
     }
 
     /**
-     * Schedule-independent logical fingerprint: every table's rows with volatile identifiers
-     * (record, event, package, conflict and logical IDs) mapped to their roles, content hashes
-     * and millisecond timestamps collapsed, and rows sorted so insertion order cannot leak in.
+     * Every content digest stored rows commit to is mapped to the normalized version bytes
+     * it names (declaration-order payload with role-mapped IDs and collapsed clock fields).
+     * Hash cells therefore compare "which version", never a wall-clock-derived digest
+     * constant; a digest naming no stored version surfaces as `<unresolved-hash>`.
+     */
+    private fun versionAnchors(db: TrackerDatabase, ids: Map<String, String>): Map<String, String> {
+        val versions = mutableMapOf<String, String>()
+        fun normalized(declJson: String): String =
+            clockFieldJson.replace(roleMap(declJson, ids), "\"$1\":\"T\"")
+        fun offer(declJson: String) {
+            versions.putIfAbsent(syncContentHash(declJson), normalized(declJson))
+        }
+        for (row in tableRows(db, "sync_events")) {
+            val envelope = Json.parseToJsonElement(row.getValue("payloadJson")).jsonObject
+            val event = envelope.jsonObject["event"]!!.jsonObject
+            val payload = event["payload"]!!.jsonObject
+            val decl = when (row["recordType"]) {
+                SYNC_CATEGORY -> categoryPayloadJson(decodeCategoryPayload(payload))
+                SYNC_FEATURE -> featurePayloadJson(decodeFeaturePayload(payload))
+                else -> bugPayloadJson(decodeBugPayload(payload))
+            }
+            offer(decl)
+            versions.putIfAbsent(SyncPackageV3Codec.payloadHash(payload), normalized(decl))
+        }
+        for (row in tableRows(db, "sync_tombstones")) offer(row.getValue("payloadJson"))
+        for (row in tableRows(db, "sync_conflicts")) {
+            row["localPayloadJson"]?.let { offer(it) }
+            row["remotePayloadJson"]?.let { offer(it) }
+        }
+        val labels = versions.values.distinct().sorted()
+        return versions.mapValues { "V" + labels.indexOf(it.value) }
+    }
+
+    /**
+     * Schedule-independent logical fingerprint. Only whitelisted columns normalize;
+     * every other column is compared exactly after role mapping, and rows are sorted
+     * so insertion order cannot leak in.
      */
     private fun canonicalDump(db: TrackerDatabase, ids: Map<String, String>): String {
-        val grouped = LinkedHashMap<String, MutableList<String>>()
-        var header = ""
-        for (line in fullDump(db).lines()) {
-            if (line.startsWith("-- ")) {
-                header = line
-                grouped.getOrPut(header) { mutableListOf() }
-            } else {
-                grouped.getValue(header).add(normalizeLine(line, ids))
-            }
-        }
+        val anchors = versionAnchors(db, ids)
         return buildString {
-            for ((table, rows) in grouped) {
-                appendLine(table)
-                rows.sorted().forEach {
-                    appendLine(if (table == "-- sync_state") Regex("PK[A-Z0-9]+").replace(it, "PKG*") else it)
+            for (table in allTables) {
+                val kinds = volatileColumns[table] ?: emptyMap()
+                val lines = tableRows(db, table).map { row ->
+                    row.entries.joinToString("|") { (col, value) ->
+                        val role = roleMap(value ?: "<null>", ids)
+                        when (kinds[col]) {
+                            Volatile.TIMESTAMP -> millis13.replace(role, "T")
+                            Volatile.HASH -> hex64.replace(role) {
+                                anchors[it.value] ?: "<unresolved-hash>" }
+                            Volatile.PAYLOAD_CELL -> hex64.replace(
+                                clockFieldJson.replace(role, "\"$1\":\"T\"")) {
+                                anchors[it.value] ?: "<unresolved-hash>" }
+                            Volatile.SUMMARY -> summaryCounts.replace(role, "counts=*")
+                                .replace(Regex("digest=[0-9a-f]{64}"), "digest=package-bytes")
+                            Volatile.LAST_PACKAGE -> if (role == "<null>") role else "PKG*"
+                            Volatile.PACKAGE_DIGEST -> hex64.replace(role, "package-bytes-digest")
+                            null -> role
+                        }
+                    }
                 }
+                appendLine("-- $table")
+                lines.sorted().forEach { appendLine(it) }
             }
         }
     }
@@ -2409,6 +2545,71 @@ class DeviceSyncTest {
             }
         }
         fail("$context fingerprint differs: ${diffs.take(3).joinToString(" || ")}")
+    }
+
+    // ---- Independent integrity checks for the whitelisted derived data ----
+    // These pin the exact derivation of every digested column, so the fingerprint's
+    // version-anchored hash labels are backed by direct proofs rather than trust.
+
+    private fun eventRowsById(db: TrackerDatabase): Map<String, String> =
+        tableRows(db, "sync_events").associate {
+            it.getValue("eventId")!! to it.entries.joinToString("|") { (k, v) -> "$k=${v ?: "<null>"}" }
+        }
+
+    /** Events are immutable and delivered verbatim: every device must hold identical rows. */
+    private fun assertImmutableEventsSharedExactly(vararg devices: TrackerDatabase) {
+        for (i in 1 until devices.size) {
+            val first = eventRowsById(devices[0])
+            val other = eventRowsById(devices[i])
+            for ((id, row) in first) {
+                assertEquals("event $id must be stored byte-identically on every device", row, other[id])
+            }
+        }
+    }
+
+    /** payloadDigest must be the digest of the stored envelope's embedded payload bytes. */
+    private fun assertEventDigestsDeriveFromStoredBytes(db: TrackerDatabase) {
+        for (row in tableRows(db, "sync_events")) {
+            val envelope = Json.parseToJsonElement(row.getValue("payloadJson")).jsonObject
+            val payload = envelope.jsonObject["event"]!!.jsonObject["payload"]!!.jsonObject
+            assertEquals("payloadDigest derives from the immutable event bytes",
+                SyncPackageV3Codec.payloadHash(payload), row["payloadDigest"])
+        }
+    }
+
+    /** meta.contentHash must be the content hash of the live row it tracks. */
+    private suspend fun assertMetaContentHashesDeriveFromRows(db: TrackerDatabase) {
+        for (row in tableRows(db, "sync_meta")) {
+            val type = row.getValue("recordType")!!
+            val id = row.getValue("recordId")!!
+            val json = when (type) {
+                SYNC_CATEGORY -> {
+                    val e = db.syncDao().categoryById(id)
+                    assertNotNull("every meta row tracks a live workspace row", e)
+                    canonicalPayloadJson(SYNC_CATEGORY, e!!)
+                }
+                SYNC_FEATURE -> {
+                    val e = db.dao().feature(id)
+                    assertNotNull("every meta row tracks a live workspace row", e)
+                    canonicalPayloadJson(SYNC_FEATURE, e!!)
+                }
+                else -> {
+                    val e = db.dao().bug(id)
+                    assertNotNull("every meta row tracks a live workspace row", e)
+                    canonicalPayloadJson(SYNC_BUG, e!!)
+                }
+            }
+            assertEquals("meta.contentHash derives from the live row content",
+                syncContentHash(json), row["contentHash"])
+        }
+    }
+
+    private suspend fun assertSharedHistoryIntegrity(vararg devices: TrackerDatabase) {
+        assertImmutableEventsSharedExactly(*devices)
+        for (db in devices) {
+            assertEventDigestsDeriveFromStoredBytes(db)
+            assertMetaContentHashesDeriveFromRows(db)
+        }
     }
 
     private fun eventCount(db: TrackerDatabase, type: String, sourceId: String): Int =
@@ -2555,8 +2756,9 @@ class DeviceSyncTest {
             assertTrue(dbA.syncEventDao().allJournalEntries().isEmpty())
             assertTrue(dbB.syncEventDao().allJournalEntries().isEmpty())
             val allConflicts = (dbA.syncDao().conflictList(USER) + dbB.syncDao().conflictList(USER))
-                .sortedBy { normalizeLine(it.conflictKey, ids) }
+                .sortedBy { roleMap(it.conflictKey, ids) }
             allConflicts.forEachIndexed { i, c -> ids[c.id] = "CONF${i + 1}" }
+            assertSharedHistoryIntegrity(dbA, dbB)
             return canonicalDump(dbA, ids) to canonicalDump(dbB, ids)
         } finally {
             reopenedA?.close()
@@ -2689,8 +2891,9 @@ class DeviceSyncTest {
                 assertTrue(db.syncEventDao().allJournalEntries().isEmpty())
             }
             val allConflicts = listOf(dbA, dbB, dbC).flatMap { it.syncDao().conflictList(USER) }
-                .sortedBy { normalizeLine(it.conflictKey, ids) }
+                .sortedBy { roleMap(it.conflictKey, ids) }
             allConflicts.forEachIndexed { i, c -> ids[c.id] = "CONF${i + 1}" }
+            assertSharedHistoryIntegrity(dbA, dbB, dbC)
             return listOf(dbA, dbB, dbC).map { canonicalDump(it, ids) }
         } finally {
             reopened.forEach { it.close() }
@@ -2758,6 +2961,114 @@ class DeviceSyncTest {
         } finally {
             reopened.close()
         }
+    }
+
+
+    /**
+     * Regression proof for the fingerprint's normalization whitelist: every protected
+     * field class must change the canonical fingerprint (or trip an integrity check),
+     * including clock-shaped and digest-shaped strings inside ordinary text fields that
+     * the earlier broad regular expressions silently masked. Approved bookkeeping
+     * (per-import trace counts, which package landed last) is the only hidden state.
+     */
+    @Test fun cvCanonicalFingerprintDetectsProtectedDifferences() = runBlocking {
+        val x = a.addCategory("Timers")
+        val y = a.addFeature(x, "Shared", notes = "base")
+        val z = a.addFeature(x, "Gone", notes = "doomed")
+        a.exportTo(b)
+        a.store.save(a.dao.feature(y.id)!!.copy(notes = "A1"), x.name)
+        b.store.save(b.dao.feature(y.id)!!.copy(notes = "B1"), x.name)
+        a.exportTo(b)
+        a.store.delete(listOf(a.dao.feature(z.id)!!))
+        val eA = frontierOf(a.db, SYNC_FEATURE, y.id).single()
+        val yCreate = wireEvent(a.db, eA).parents.single()
+        val zDelete = frontierOf(a.db, SYNC_FEATURE, z.id).single()
+        val zCreate = wireEvent(a.db, zDelete).parents.single()
+        val empty = emptyMap<String, String>()
+
+        fun cell(db: TrackerDatabase, sql: String): String? =
+            db.openHelper.readableDatabase.query(sql).use { c -> c.moveToFirst(); c.getString(0) }
+
+        fun assertCellChangeDetected(
+            label: String, db: TrackerDatabase, table: String, column: String,
+            where: String, replacement: String?,
+        ) {
+            val original = cell(db, "SELECT $column FROM $table WHERE $where")
+            val before = canonicalDump(db, empty)
+            db.openHelper.writableDatabase
+                .execSQL("UPDATE $table SET $column = ? WHERE $where", arrayOf(replacement))
+            assertNotEquals("$label must be detected", before, canonicalDump(db, empty))
+            db.openHelper.writableDatabase
+                .execSQL("UPDATE $table SET $column = ? WHERE $where", arrayOf(original))
+            assertEquals("$label restore must reproduce the exact fingerprint",
+                before, canonicalDump(db, empty))
+        }
+
+        // Workspace payload fields are compared exactly: plain text, clock-shaped text
+        // and digest-shaped text alike (the old broad regexes hid the latter two).
+        assertCellChangeDetected("a changed workspace payload field", a.db, "features", "notes",
+            "id = '${y.id}'", "changed")
+        assertCellChangeDetected("a clock-shaped string inside a text field", a.db, "features", "notes",
+            "id = '${y.id}'", "call1797871286501")
+        assertCellChangeDetected("a digest-shaped string inside a text field", a.db, "features", "notes",
+            "id = '${y.id}'", "f".repeat(64))
+        // Immutable event bytes: the stored envelope payload and its digest.
+        val envelope = cell(a.db, "SELECT payloadJson FROM sync_events WHERE eventId = '$eA'")
+        assertCellChangeDetected("tampered immutable event payload bytes", a.db, "sync_events",
+            "payloadJson", "eventId = '$eA'",
+            envelope!!.replace("\"notes\":\"A1\"", "\"notes\":\"evil\""))
+        assertCellChangeDetected("a payloadDigest swapped onto another version", a.db, "sync_events",
+            "payloadDigest", "eventId = '$yCreate'",
+            cell(a.db, "SELECT payloadDigest FROM sync_events WHERE eventId = '$zCreate'"))
+        // Meta provenance: content committed to the wrong version, or to no stored version.
+        assertCellChangeDetected("a meta.contentHash committed to the wrong version", a.db,
+            "sync_meta", "contentHash", "recordId = '${y.id}'",
+            cell(a.db, "SELECT contentHash FROM sync_meta WHERE recordId = '${x.id}'"))
+        assertCellChangeDetected("a meta hash naming no stored version", a.db,
+            "sync_meta", "baseHash", "recordId = '${y.id}'", "f".repeat(64))
+        // Graph, frontiers and seals.
+        assertCellChangeDetected("a rewired parent edge", a.db, "sync_event_parents",
+            "parentEventId", "eventId = '$eA'", zDelete)
+        val logicalY = a.db.syncEventDao().sources(USER, REPO, SYNC_FEATURE, y.id).single().logicalId
+        assertCellChangeDetected("a changed frontier head", a.db, "sync_event_heads",
+            "eventId", "recordType = '$SYNC_FEATURE' AND logicalId = '$logicalY'", zDelete)
+        assertCellChangeDetected("a changed seal", a.db, "sync_record_alignment",
+            "expectedHeads", "recordId = '${y.id}'", "[\"$zCreate\"]")
+        // Tombstones and deletion provenance.
+        assertCellChangeDetected("a tombstone hash naming no stored version", a.db,
+            "sync_tombstones", "baseHash", "recordId = '${z.id}'", "f".repeat(64))
+        val tomb = cell(a.db, "SELECT payloadJson FROM sync_tombstones WHERE recordId = '${z.id}'")
+        assertCellChangeDetected("tampered tombstone payload bytes", a.db, "sync_tombstones",
+            "payloadJson", "recordId = '${z.id}'",
+            tomb!!.replace("\"notes\":\"doomed\"", "\"notes\":\"evil\""))
+        // Conflict decisions.
+        assertCellChangeDetected("a rewritten conflict status", b.db, "sync_conflicts",
+            "status", "recordId = '${y.id}'", SyncConflict.RESOLVED)
+        // Event immutability across devices (timestamps are masked in the fingerprint but
+        // must match byte-for-byte between devices).
+        val createdAt = cell(a.db, "SELECT createdAt FROM sync_events WHERE eventId = '$eA'")
+        val beforeShared = runCatching { assertImmutableEventsSharedExactly(a.db, b.db) }
+        a.db.openHelper.writableDatabase.execSQL(
+            "UPDATE sync_events SET createdAt = ? WHERE eventId = '$eA'", arrayOf("0000000000000"))
+        assertThrows(AssertionError::class.java) {
+            assertImmutableEventsSharedExactly(a.db, b.db)
+        }
+        a.db.openHelper.writableDatabase.execSQL(
+            "UPDATE sync_events SET createdAt = ? WHERE eventId = '$eA'", arrayOf(createdAt))
+        beforeShared.getOrThrow()
+        // Approved bookkeeping stays hidden on purpose: per-import trace counts and which
+        // package landed last differ with delivery order and carry no logical state.
+        val beforeApproved = canonicalDump(a.db, empty)
+        a.db.openHelper.writableDatabase.execSQL(
+            "UPDATE sync_imports SET summary = 'additions=99;updates=99;deletions=99;" +
+                "conflicts=99;skipped=99;problems=99;digest=${"f".repeat(64)}'")
+        assertEquals("import trace counts are approved bookkeeping",
+            beforeApproved, canonicalDump(a.db, empty))
+        a.db.openHelper.writableDatabase.execSQL("UPDATE sync_state SET lastImportPackageId = 'PKZZZ'")
+        assertEquals("the last-import package is approved bookkeeping",
+            beforeApproved, canonicalDump(a.db, empty))
+        // The integrity checks still pin the derivations behind those approved cells.
+        assertSharedHistoryIntegrity(a.db, b.db)
     }
 
     // ------------------------------------------------- P7: AT fault injection (plan section 9)
