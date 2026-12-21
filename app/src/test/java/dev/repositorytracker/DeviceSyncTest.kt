@@ -125,7 +125,7 @@ class DeviceSyncTest {
         val name = "sync-test-$label.db"
         context.deleteDatabase(name)
         val db = Room.databaseBuilder(context, TrackerDatabase::class.java, name)
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).build()
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_9, MIGRATION_6_9, MIGRATION_7_9, MIGRATION_8_9).build()
         val device = Device(label, db, FakeVault(credential))
         devices += device
         runBlocking {
@@ -190,9 +190,17 @@ class DeviceSyncTest {
         a.addFeature(categoryA, "From A")
         val categoryB = b.addCategory()
         b.addFeature(categoryB, "From B")
-        a.exportTo(b)
+        // Equal names are not proof that two independently created categories are the
+        // same identity. The blocked file must not discard either device's local work.
+        val blocked = a.exportTo(b)
+        assertTrue(blocked.blocked)
+        assertEquals(setOf("From A"), a.featureTitles())
+        assertEquals(setOf("From B"), b.featureTitles())
+        b.store.rename(categoryB, "B timers")
+        val imported = a.exportTo(b)
+        assertFalse(imported.blocked)
         assertEquals(setOf("From A", "From B"), b.featureTitles())
-        assertEquals(1, b.dao.categories(USER).first().count { it.name == "Timers" })
+        assertEquals(setOf("Timers", "B timers"), b.dao.categories(USER).first().map { it.name }.toSet())
         b.exportTo(a)
         assertEquals(setOf("From A", "From B"), a.featureTitles())
     }
@@ -336,8 +344,9 @@ class DeviceSyncTest {
         a.exportTo(b)
         val repos = b.dao.repos(USER).first().filter { it.id == REPO }
         assertEquals(1, repos.size)
-        assertEquals("renamed", repos.single().name)
-        assertEquals("new-team", repos.single().owner)
+        // Package metadata is advisory; GitHub refresh, not an imported file, updates the address.
+        assertEquals("test", repos.single().name)
+        assertEquals("team", repos.single().owner)
         assertEquals("after rename", b.dao.feature(feature.id)?.notes)
     }
 
@@ -408,8 +417,12 @@ class DeviceSyncTest {
         val plan = b.sync.preview(pkg, USER)
         assertEquals(1, plan.problems.size)
         assertEquals(SYNC_FEATURE, plan.problems.single().recordType)
-        b.sync.importPackage(pkg, USER)
-        assertNotNull(b.categoryById(category.id))
+        // Without a per-record durable ledger the safe fallback is all-or-nothing,
+        // so the independent category must also remain unapplied and the file retryable.
+        val result = b.sync.importPackage(pkg, USER)
+        assertTrue(result.blocked)
+        assertNull(b.db.syncDao().importById(pkg.packageId))
+        assertNull(b.categoryById(category.id))
         assertTrue(b.dao.features(USER).first().none { it.title == "Orphan" })
     }
 
@@ -514,7 +527,7 @@ class DeviceSyncTest {
         val name = "sync-migration.db"
         context.deleteDatabase(name)
         var db = Room.databaseBuilder(context, TrackerDatabase::class.java, name)
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).build()
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_9, MIGRATION_6_9, MIGRATION_7_9, MIGRATION_8_9).build()
         val category = Category(userId = USER, repoId = REPO, name = "Timers", nameKey = "Add:timers")
         val feature = Feature(userId = USER, repoId = REPO, categoryId = category.id, title = "Keep me", notes = "sentinel")
         val bug = Bug(userId = USER, repoId = REPO, title = "Keep bug", severity = "High")
@@ -527,7 +540,7 @@ class DeviceSyncTest {
         sqlite.version = 2
         db.close()
         db = Room.databaseBuilder(context, TrackerDatabase::class.java, name)
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).build()
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_9, MIGRATION_6_9, MIGRATION_7_9, MIGRATION_8_9).build()
         assertEquals(feature, db.dao().feature(feature.id))
         assertEquals(bug, db.dao().bug(bug.id))
         assertEquals(category, db.syncDao().categoryById(category.id))
@@ -579,6 +592,48 @@ class DeviceSyncTest {
             assertTrue(cursor.moveToFirst())
             assertEquals("category", cursor.getString(0))
             assertEquals("[]", cursor.getString(1))
+        }
+        helper.close()
+        context.deleteDatabase(name)
+    }
+
+    @Test fun migrationEightToNineDropsEventTablesAndPreservesWorkspaceSyncState() {
+        val name = "sync-v8-to-v9-migration.db"
+        context.deleteDatabase(name)
+        val helper = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(context).name(name)
+                .callback(object : SupportSQLiteOpenHelper.Callback(8) {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        db.execSQL("CREATE TABLE categories (id TEXT NOT NULL PRIMARY KEY)")
+                        db.execSQL("INSERT INTO categories VALUES ('keep-me')")
+                        db.execSQL("CREATE TABLE sync_meta (recordType TEXT NOT NULL)")
+                        db.execSQL("INSERT INTO sync_meta VALUES ('feature')")
+                        listOf("sync_events", "sync_event_parents", "sync_event_heads",
+                            "sync_logical_identities", "sync_source_identities",
+                            "sync_identity_decisions", "sync_identity_members", "sync_projections",
+                            "sync_identity_proposals", "sync_legacy_checkpoints",
+                            "sync_import_receipts", "sync_write_journal", "sync_record_alignment")
+                            .forEach { db.execSQL("CREATE TABLE `$it` (id TEXT)") }
+                        db.execSQL("CREATE TRIGGER sync_journal_categories_insert AFTER INSERT ON categories BEGIN SELECT 1; END")
+                    }
+                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                }).build()
+        )
+        val sqlite = helper.writableDatabase
+        MIGRATION_8_9.migrate(sqlite)
+        val tables = mutableSetOf<String>()
+        sqlite.query("SELECT name FROM sqlite_master WHERE type IN ('table', 'trigger')").use { cursor ->
+            while (cursor.moveToNext()) cursor.getString(0)?.let { tables += it }
+        }
+        assertTrue("categories" in tables)
+        assertTrue("sync_meta" in tables)
+        assertTrue(tables.none { it.startsWith("sync_event") || it.startsWith("sync_identity") ||
+            it.startsWith("sync_journal") || it in setOf("sync_logical_identities",
+                "sync_source_identities", "sync_projections", "sync_legacy_checkpoints",
+                "sync_import_receipts", "sync_write_journal", "sync_record_alignment") })
+        sqlite.query("SELECT id FROM categories").use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals("keep-me", cursor.getString(0))
         }
         helper.close()
         context.deleteDatabase(name)

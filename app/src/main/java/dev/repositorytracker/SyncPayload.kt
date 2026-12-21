@@ -185,9 +185,9 @@ object SyncPackageCodec {
 
     private fun rejectCredentialMaterial(text: String) {
         val keyPattern = Regex("""(?i)"(access[_-]?token|refresh[_-]?token|password|client[_-]?secret|authorization|credential|api[_-]?key)"\s*:""")
-        val valuePattern = Regex("""(github_pat_[A-Za-z0-9_]{20,}|ghu_[A-Za-z0-9]{20,}|ghr_[A-Za-z0-9]{20,})""")
+        val valuePattern = Regex("""(github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,})""")
         if (keyPattern.containsMatchIn(text) || valuePattern.containsMatchIn(text)) {
-            throw SyncRejectException("This package appears to contain sign-in credentials and was rejected. Export a fresh package from Repo Ledger instead.")
+            throw SyncRejectException("This package appears to contain sign-in credentials. Remove sensitive text before exporting or importing it.")
         }
     }
 
@@ -206,7 +206,7 @@ object SyncPackageCodec {
         val envelopes = pkg.records + pkg.tombstones
         val ancestryEntries = envelopes.sumOf { it.ancestorHashes.size }
         if (ancestryEntries > SYNC_MAX_ANCESTOR_ENTRIES) {
-            throw SyncRejectException("This sync package contains too much record history to import safely.")
+            throw SyncRejectException("This sync package contains too much record history for this app version. No data was changed; retain your workspace and use an updated app with larger-history support.")
         }
         val repoIds = mutableSetOf<Long>()
         for (repo in pkg.repositories) {
@@ -252,24 +252,15 @@ object SyncPackageCodec {
             if (seenRecords.contains(envelope.recordType to envelope.recordId)) {
                 throw SyncRejectException("This sync package contains a record that is both present and deleted.")
             }
-            when (envelope.recordType) {
-                SYNC_CATEGORY -> {
-                    val category = decodeCategoryPayload(envelope.payload!!)
-                    val key = "${category.userId}:${category.repoId}:${category.nameKey}"
-                    if (!categoryNameKeys.add(key)) throw SyncRejectException("This sync package contains conflicting categories.")
-                }
-                SYNC_BUG -> {
-                    val bug = decodeBugPayload(envelope.payload!!)
-                    if (bug.issueId != null) {
-                        val key = "${bug.userId}:${bug.repoId}:${bug.issueId}"
-                        if (!bugIssues.add(key)) throw SyncRejectException("This sync package contains conflicting tracked GitHub issues.")
-                    }
-                }
-            }
+            // Natural keys are unique among live rows only. Historical tombstones may
+            // share a former category name or tracked issue with a later new identity.
         }
-        if (syncJson.encodeToString(pkg).toByteArray(Charsets.UTF_8).size > SYNC_MAX_PACKAGE_BYTES) {
+        val encoded = syncJson.encodeToString(pkg)
+        if (encoded.toByteArray(Charsets.UTF_8).size > SYNC_MAX_PACKAGE_BYTES) {
             throw SyncRejectException("This sync package is too large to export or import safely.")
         }
+        // Apply the same heuristic on export and on import; it is not a complete secret scanner.
+        rejectCredentialMaterial(encoded)
     }
 
     private fun validateEnvelope(envelope: SyncEnvelope, pkg: SyncPackage, repoIds: Set<Long>, deleted: Boolean) {

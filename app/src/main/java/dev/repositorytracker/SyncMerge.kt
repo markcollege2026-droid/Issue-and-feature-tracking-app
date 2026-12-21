@@ -6,7 +6,10 @@ package dev.repositorytracker
  * future transport can feed received envelopes through exactly the same decisions.
  *
  * Decisions are based on content hashes and each side's recorded base (the last common version),
- * never on timestamps alone:
+ * never on timestamps alone. A hash match is not treated as proof of ancestry by itself: content
+ * can repeat (X -> Y -> X), so every automatic fast-forward, stale-version skip and deletion also
+ * requires the revision counters to agree with that reading. When they do not, the versions are
+ * preserved as a conflict for the user to resolve instead of guessing:
  * - identical content is skipped;
  * - a version whose base is the other side's current version is a one-sided fast-forward;
  * - a side that has not changed since its base yields to the other side;
@@ -92,32 +95,33 @@ object SyncMergePlanner {
         )
         if (pkg.packageId in local.importedPackageIds) return base.copy(duplicatePackage = true)
 
-        val localCategoriesByNameKey = mutableMapOf<String, LocalRecordState>()
         val localBugsByIssue = mutableMapOf<String, LocalRecordState>()
         for (record in local.records.values) {
             when (record.recordType) {
-                SYNC_CATEGORY -> runCatching { decodeCategoryPayloadJson(record.payloadJson) }.getOrNull()?.let { category ->
-                    localCategoriesByNameKey["${category.userId}:${category.repoId}:${category.nameKey}"] = record
-                }
                 SYNC_BUG -> runCatching { decodeBugPayloadJson(record.payloadJson) }.getOrNull()?.let { bug ->
                     bug.issueId?.let { localBugsByIssue["${bug.userId}:${bug.repoId}:$it"] = record }
                 }
             }
         }
 
-        // Reconcile independently created records that share a stable natural identity: categories
-        // by (user, repository, nameKey) and tracked bugs by (user, repository, GitHub issue ID).
+        // A GitHub issue ID is a stable scoped natural identity for tracked bugs. A mutable
+        // category name is not proof that independently created records are the same.
         // The receiving device's local ID becomes canonical so no uniqueness constraint is broken.
         val remap = mutableMapOf<Pair<String, String>, String>()
         fun canonicalId(envelope: SyncEnvelope): String {
             remap[envelope.recordType to envelope.recordId]?.let { return it }
             val payload = envelope.payload ?: return envelope.recordId
+            // A tombstone must never identify a new live record merely by a reused key.
+            if (envelope.deleted) {
+                remap[envelope.recordType to envelope.recordId] = envelope.recordId
+                return envelope.recordId
+            }
             val canonical = when (envelope.recordType) {
-                SYNC_CATEGORY -> runCatching { decodeCategoryPayload(payload) }.getOrNull()?.let { category ->
-                    localCategoriesByNameKey["${category.userId}:${category.repoId}:${category.nameKey}"]?.recordId
-                }
                 SYNC_BUG -> runCatching { decodeBugPayload(payload) }.getOrNull()?.let { bug ->
-                    bug.issueId?.let { localBugsByIssue["${bug.userId}:${bug.repoId}:$it"] }?.recordId
+                    bug.issueId?.let { localBugsByIssue["${bug.userId}:${bug.repoId}:$it"] }
+                        ?.takeUnless { existing -> pkg.tombstones.any { tomb ->
+                            tomb.recordType == SYNC_BUG && tomb.recordId == existing.recordId
+                        } }?.recordId
                 }
                 else -> null
             }
@@ -220,29 +224,34 @@ object SyncMergePlanner {
                     when {
                         remote.contentHash == localRecord.contentHash ->
                             skipped += SkippedRecord(type, remote.canonicalId, envelope, remote.contentHash, "identical")
-                        envelope.schemaVersion >= 2 && localRecord.contentHash in envelope.ancestorHashes ->
-                            updates += remote
-                        remote.contentHash in localRecord.ancestorHashes ->
+                        envelope.schemaVersion >= 2 && localRecord.contentHash in envelope.ancestorHashes &&
+                            envelope.revision > localRecord.revision -> updates += remote
+                        remote.contentHash in localRecord.ancestorHashes &&
+                            envelope.revision < localRecord.revision ->
                             skipped += SkippedRecord(type, remote.canonicalId, envelope, remote.contentHash, "known-ancestor")
-                        envelope.baseHash != null && envelope.baseHash == localRecord.contentHash ->
-                            updates += remote
-                        envelope.previousHash != null && envelope.previousHash == localRecord.contentHash ->
-                            updates += remote
-                        localRecord.baseHash != null && localRecord.baseHash == remote.contentHash ->
+                        envelope.baseHash != null && envelope.baseHash == localRecord.contentHash &&
+                            envelope.revision > localRecord.revision -> updates += remote
+                        envelope.previousHash != null && envelope.previousHash == localRecord.contentHash &&
+                            envelope.revision > localRecord.revision -> updates += remote
+                        localRecord.baseHash != null && localRecord.baseHash == remote.contentHash &&
+                            envelope.revision < localRecord.revision ->
                             skipped += SkippedRecord(type, remote.canonicalId, envelope, remote.contentHash, "keep-local")
-                        localRecord.previousHash != null && localRecord.previousHash == remote.contentHash ->
+                        localRecord.previousHash != null && localRecord.previousHash == remote.contentHash &&
+                            envelope.revision < localRecord.revision ->
                             skipped += SkippedRecord(type, remote.canonicalId, envelope, remote.contentHash, "keep-local")
                         localRecord.contentHash == localRecord.baseHash && envelope.baseHash != null &&
-                            envelope.baseHash == localRecord.baseHash -> updates += remote
+                            envelope.baseHash == localRecord.baseHash &&
+                            envelope.revision > localRecord.revision -> updates += remote
                         else -> addConflict(remote, remote.canonicalId, localRecord.payloadJson,
                             localRecord.revision, localRecord.modifiedAt, localRecord.originDeviceId, false, localRecord.contentHash)
                     }
                 }
                 localTombstone != null -> {
-                    if (remote.contentHash == localTombstone.baseHash ||
+                    if (remote.envelope.revision < localTombstone.revision &&
+                        (remote.contentHash == localTombstone.baseHash ||
                         remote.contentHash == localTombstone.contentHash ||
                         remote.contentHash == localTombstone.previousHash ||
-                        remote.contentHash in localTombstone.ancestorHashes) {
+                        remote.contentHash in localTombstone.ancestorHashes)) {
                         skipped += SkippedRecord(type, remote.canonicalId, remote.envelope, remote.contentHash, "already-deleted")
                     } else {
                         addConflict(remote, remote.canonicalId, localTombstone.payloadJson,
@@ -263,11 +272,16 @@ object SyncMergePlanner {
                 localRecord != null -> {
                     val envelope = remote.envelope
                     when {
-                        remote.contentHash == localRecord.contentHash -> deletions += planned
-                        envelope.schemaVersion >= 2 && localRecord.contentHash in envelope.ancestorHashes -> deletions += planned
-                        envelope.baseHash != null && envelope.baseHash == localRecord.contentHash -> deletions += planned
-                        envelope.previousHash != null && envelope.previousHash == localRecord.contentHash -> deletions += planned
-                        localRecord.contentHash == localRecord.baseHash && envelope.baseHash != null &&
+                        envelope.revision > localRecord.revision &&
+                            remote.contentHash == localRecord.contentHash -> deletions += planned
+                        envelope.schemaVersion >= 2 && envelope.revision > localRecord.revision &&
+                            localRecord.contentHash in envelope.ancestorHashes -> deletions += planned
+                        envelope.revision > localRecord.revision &&
+                            envelope.baseHash != null && envelope.baseHash == localRecord.contentHash -> deletions += planned
+                        envelope.revision > localRecord.revision &&
+                            envelope.previousHash != null && envelope.previousHash == localRecord.contentHash -> deletions += planned
+                        envelope.revision > localRecord.revision &&
+                            localRecord.contentHash == localRecord.baseHash && envelope.baseHash != null &&
                             envelope.baseHash == localRecord.baseHash -> deletions += planned
                         else -> addDeleteConflict(planned, remote.canonicalId, localRecord)
                     }
@@ -290,45 +304,59 @@ object SyncMergePlanner {
             }
         }
 
-        // Category name collisions: simulate the final nameKey map (deletions free their keys).
+        // Compute final category ownership, not the transient order in which names are changed.
+        // Removing a rejected rename restores its old key; iterate to a fixed point.
         val categoryDeletions = deletions.filter { it.envelope.recordType == SYNC_CATEGORY }.map { it.canonicalId }.toSet()
-        val finalCategoryKeys = mutableMapOf<String, String>() // nameKey -> category id
-        val finalCategoryTypes = mutableMapOf<String, String>()
-        for (record in local.records.values.filter { it.recordType == SYNC_CATEGORY }) {
-            if (record.recordId in categoryDeletions) continue
-            runCatching { decodeCategoryPayloadJson(record.payloadJson) }.getOrNull()?.let { category ->
-                finalCategoryKeys["${category.userId}:${category.repoId}:${category.nameKey}"] = category.id
-                finalCategoryTypes[category.id] = category.type
+        val localCategories = local.records.values.filter { it.recordType == SYNC_CATEGORY && it.recordId !in categoryDeletions }
+            .map { decodeCategoryPayloadJson(it.payloadJson) }
+        fun key(c: CategoryPayload) = "${c.userId}:${c.repoId}:${c.nameKey}"
+        while (true) {
+            val changes = (updates + additions).filter { it.envelope.recordType == SYNC_CATEGORY }
+            val changedIds = changes.map { it.canonicalId }.toSet()
+            val holders = mutableMapOf<String, MutableSet<String>>()
+            localCategories.filter { it.id !in changedIds }.forEach {
+                holders.getOrPut(key(it)) { mutableSetOf() }.add(it.id)
             }
-        }
-        fun filterCategoryCollisions(list: MutableList<PlannedRecord>) {
-            val iterator = list.iterator()
-            while (iterator.hasNext()) {
-                val item = iterator.next()
-                if (item.envelope.recordType != SYNC_CATEGORY) continue
+            changes.forEach { item ->
                 val category = decodeCategoryPayloadJson(item.payloadJson)
-                val key = "${category.userId}:${category.repoId}:${category.nameKey}"
-                val holder = finalCategoryKeys[key]
-                if (holder != null && holder != item.canonicalId) {
-                    problems += DependencyProblem(SYNC_CATEGORY, item.canonicalId,
-                        "Category name “${category.name}” already exists on this device with different contents.")
-                    iterator.remove()
-                } else {
-                    finalCategoryKeys[key] = item.canonicalId
-                    finalCategoryTypes[item.canonicalId] = category.type
-                }
+                holders.getOrPut(key(category)) { mutableSetOf() }.add(item.canonicalId)
+            }
+            val rejected = changes.filter { item -> holders[key(decodeCategoryPayloadJson(item.payloadJson))]!!.size > 1 }
+            if (rejected.isEmpty()) break
+            for (item in rejected) {
+                val category = decodeCategoryPayloadJson(item.payloadJson)
+                problems += DependencyProblem(SYNC_CATEGORY, item.canonicalId,
+                    "Category name “${category.name}” is already in use by a different category. Review it before importing.")
+                additions.remove(item)
+                updates.remove(item)
             }
         }
-        filterCategoryCollisions(updates)
-        filterCategoryCollisions(additions)
+        val finalCategoryTypes = mutableMapOf<String, String>()
+        val finalCategoryOwners = mutableMapOf<String, Pair<Long, Long>>()
+        for (category in localCategories) {
+            finalCategoryTypes[category.id] = category.type
+            finalCategoryOwners[category.id] = category.userId to category.repoId
+        }
+        for (item in (updates + additions).filter { it.envelope.recordType == SYNC_CATEGORY }) {
+            val category = decodeCategoryPayloadJson(item.payloadJson)
+            finalCategoryTypes[item.canonicalId] = category.type
+            finalCategoryOwners[item.canonicalId] = category.userId to category.repoId
+        }
 
         // Feature dependencies: required category must survive, soft links must resolve.
         val featureDeletions = deletions.filter { it.envelope.recordType == SYNC_FEATURE }.map { it.canonicalId }.toSet()
         val survivingFeatureIds = mutableSetOf<String>()
+        val featureOwners = mutableMapOf<String, Pair<Long, Long>>()
         for (record in local.records.values.filter { it.recordType == SYNC_FEATURE }) {
-            if (record.recordId !in featureDeletions) survivingFeatureIds += record.recordId
+            if (record.recordId !in featureDeletions) {
+                survivingFeatureIds += record.recordId
+                featureOwners[record.recordId] = record.userId to record.repoId
+            }
         }
-        survivingFeatureIds += additions.filter { it.envelope.recordType == SYNC_FEATURE }.map { it.canonicalId }
+        additions.filter { it.envelope.recordType == SYNC_FEATURE }.forEach {
+            survivingFeatureIds += it.canonicalId
+            featureOwners[it.canonicalId] = it.envelope.gitHubUserId to it.envelope.gitHubRepositoryId
+        }
         var removedFeature = true
         while (removedFeature) {
             removedFeature = false
@@ -341,16 +369,20 @@ object SyncMergePlanner {
                     val problem = when {
                         feature.categoryId !in finalCategoryTypes ->
                             "Feature “${feature.title}” references a category that is not available on this device."
+                        finalCategoryOwners[feature.categoryId] != (feature.userId to feature.repoId) ->
+                            "Feature “${feature.title}” references a category in a different workspace."
                         finalCategoryTypes[feature.categoryId] != feature.type ->
                             "Feature “${feature.title}” references a category of a different kind."
-                        feature.linkedSimpleId != null && feature.linkedSimpleId !in survivingFeatureIds ->
+                        feature.linkedSimpleId != null && (feature.linkedSimpleId !in survivingFeatureIds ||
+                            featureOwners[feature.linkedSimpleId] != (feature.userId to feature.repoId)) ->
                             "Feature “${feature.title}” links to a feature that is not available on this device."
                         else -> null
                     }
                     if (problem != null) {
                         problems += DependencyProblem(SYNC_FEATURE, item.canonicalId, problem)
                         iterator.remove()
-                        if (survivingFeatureIds.remove(item.canonicalId)) removedFeature = true
+                        // Rejecting an update leaves the existing local feature intact.
+                        if (list === additions && survivingFeatureIds.remove(item.canonicalId)) removedFeature = true
                     }
                 }
             }
@@ -374,7 +406,8 @@ object SyncMergePlanner {
                 val issueKey = bug.issueId?.let { "${bug.userId}:${bug.repoId}:$it" }
                 val holder = issueKey?.let { finalBugIssues[it] }
                 val problem = when {
-                    bug.linkedItemId != null && bug.linkedItemId !in survivingFeatureIds ->
+                    bug.linkedItemId != null && (bug.linkedItemId !in survivingFeatureIds ||
+                        featureOwners[bug.linkedItemId] != (bug.userId to bug.repoId)) ->
                         "Bug “${bug.title}” links to a feature that is not available on this device."
                     holder != null && holder != item.canonicalId ->
                         "Bug “${bug.title}” tracks a GitHub issue already tracked by a different record on this device."
@@ -387,6 +420,25 @@ object SyncMergePlanner {
                     finalBugIssues[issueKey] = item.canonicalId
                 }
             }
+        }
+
+        // A feature deletion must not silently unlink locally surviving dependents. The user can
+        // unlink them explicitly and retry; planned updates/deletions are evaluated as a final graph.
+        val plannedFeatures = (additions + updates).filter { it.envelope.recordType == SYNC_FEATURE }.associateBy { it.canonicalId }
+        val plannedBugs = (additions + updates).filter { it.envelope.recordType == SYNC_BUG }.associateBy { it.canonicalId }
+        for (deletedId in featureDeletions) {
+            val linkedFeature = local.records.values.filter { it.recordType == SYNC_FEATURE && it.recordId !in featureDeletions }
+                .any { record ->
+                    val value = plannedFeatures[record.recordId]?.payloadJson ?: record.payloadJson
+                    decodeFeaturePayloadJson(value).linkedSimpleId == deletedId
+                }
+            val linkedBug = local.records.values.filter { it.recordType == SYNC_BUG && it.recordId !in bugDeletions }
+                .any { record ->
+                    val value = plannedBugs[record.recordId]?.payloadJson ?: record.payloadJson
+                    decodeBugPayloadJson(value).linkedItemId == deletedId
+                }
+            if (linkedFeature || linkedBug) problems += DependencyProblem(SYNC_FEATURE, deletedId,
+                "A feature deletion has linked local records. Unlink or move them before retrying.")
         }
 
         // A category deletion must not strand features that remain on this device. Convert it to
@@ -422,7 +474,7 @@ object SyncMergePlanner {
         val warnings = buildList {
             if (conflicts.isNotEmpty()) add("Some records changed on both devices. Both versions are preserved for your review; nothing was overwritten silently.")
             if (deletions.isNotEmpty() || tombstoneStores.isNotEmpty()) add("Deletions from the other device will be applied. Deleted records keep a tombstone so the deletion can continue to propagate.")
-            if (problems.isNotEmpty()) add("Some records were skipped because their dependencies are not available on this device. No broken relationships were created.")
+            if (problems.isNotEmpty()) add("The package will not be applied until its dependency problems are resolved. You can retry the same file.")
         }
         return base.copy(
             additions = additions.toList(), updates = updates.toList(), deletions = deletions.toList(),

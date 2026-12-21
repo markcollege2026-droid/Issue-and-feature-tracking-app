@@ -31,7 +31,7 @@ Debug always uses the public key. Release uses it only when `repoLedgerTestSigni
 - GitHub App user tokens (`ghu_`), refresh tokens (`ghr_`), and fine-grained PATs are encrypted with Android Keystore-backed AES-GCM. GitHub App credentials refresh when GitHub issued a refresh token; previously stored access-only credentials may need one reconnect. Sign-out and switching clear the previous account’s stored tokens, not its Room data. App data is not backed up to GitHub, and Android application backup is disabled.
 - **Authorize issue creation** in GitHub App mode requires a separate GitHub App with **Issues: Read and write** and the same account (`GITHUB_WRITE_CLIENT_ID` can prefill its public ID). Publishing is explicit. If GitHub’s response is inconclusive, sync can recover the issue link using an opaque marker included in the issue body. Another POST is blocked until the issue is linked or you deliberately enable a retry after checking GitHub.
 
-Database schema v2 retains `MIGRATION_1_2`: recognized bug severities are preserved and invalid values normalize to Medium. Schema v3 adds device-sync tables only (`MIGRATION_2_3`); existing tables and data are untouched and there is no destructive upgrade.
+Room database schema v9 retains migrations from v1 through v5, plus direct migrations from v5, v6, v7 and v8 to v9. The upgrades preserve workspace data; v3 adds device-sync tables, v4 and v5 add ancestry metadata, and v9 drops the short-lived v6-v8 event-graph tables while keeping the schema-2 sync state. Device-sync package schema versions are separate from Room versions.
 
 ## Device sync (manual transfer between devices)
 

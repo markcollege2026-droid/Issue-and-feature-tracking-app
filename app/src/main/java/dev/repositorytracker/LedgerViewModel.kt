@@ -233,6 +233,11 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
             null
         } finally { deviceSyncBusy.value = false }
     }
+    suspend fun recordDeviceExport(packageId: String) {
+        deviceSync.recordExport(packageId)
+        refreshDeviceSync()
+    }
+
     fun prepareDeviceImport(bytes: ByteArray) {
         if (deviceSyncBusy.value) return
         deviceSyncBusy.value = true
@@ -261,12 +266,16 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
             val user = preferences.value.active
             try {
                 if (user == null || user == SAMPLE) throw SyncRejectException("Connect a GitHub account before importing a sync package.")
-                val summary = deviceSync.importPackage(prepared.first, user)
+                val summary = deviceSync.importPackage(prepared.first, user, expectedPlan = prepared.second)
                 deviceSyncPreview.value = null
                 messages.emit(deviceImportSummary(summary))
                 refreshDeviceSync(user)
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) {
+            catch (e: SyncPreviewChangedException) {
+                deviceSyncPreview.value = prepared.first to e.updatedPlan
+                deviceSyncError.value = e.message
+                messages.emit(e.message ?: "Review the updated import before confirming.")
+            } catch (e: Exception) {
                 val message = (e as? SyncRejectException)?.message ?: userMessage(e)
                 deviceSyncError.value = message
                 deviceSync.recordRejection(message)
@@ -307,6 +316,7 @@ class LedgerViewModel @Inject constructor(val store: TrackerStore, private val s
 
 internal fun deviceImportSummary(summary: ImportSummary): String = when {
     summary.duplicatePackage -> "This package was already imported. Nothing was changed."
+    summary.blocked -> "Import blocked: ${summary.problems} dependency problems. Nothing was changed; resolve them and retry this file."
     else -> "Import complete: ${summary.additions} new, ${summary.updates} updated, " +
         "${summary.deletions} deletions, ${summary.conflictsCreated} conflicts, " +
         "${summary.skipped} skipped, ${summary.problems} problems."

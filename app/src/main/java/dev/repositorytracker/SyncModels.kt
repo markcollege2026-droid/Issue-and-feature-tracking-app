@@ -235,3 +235,42 @@ val MIGRATION_4_5 = object : Migration(4, 5) {
         addIfMissing("sync_conflicts", "remoteAncestorHashesJson", "TEXT NOT NULL DEFAULT '[]'")
     }
 }
+
+/**
+ * Simplification migration (Cosmo branch): versions 6-8 added an event-graph sync history
+ * (event, identity, projection, checkpoint, journal and alignment tables) on top of the
+ * schema-2 package sync that this branch keeps. Version 9 drops only those event tables and
+ * their journal triggers. Workspace records and the schema-2 sync state (sync_meta,
+ * sync_tombstones, sync_conflicts, sync_imports, sync_device, sync_state) are preserved, so an
+ * installation that ran a v6-v8 build keeps its data and can keep exchanging schema-2 packages;
+ * only the unused event history is discarded. Direct paths from 5, 6, 7 and 8 all land here.
+ */
+private fun dropEventSyncTables(db: SupportSQLiteDatabase) {
+    val triggers = mutableListOf<String>()
+    db.query("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'sync_journal_%'").use { cursor ->
+        while (cursor.moveToNext()) cursor.getString(0)?.let { triggers += it }
+    }
+    triggers.forEach { db.execSQL("DROP TRIGGER IF EXISTS `$it`") }
+    listOf(
+        "sync_event_parents", "sync_event_heads", "sync_identity_members",
+        "sync_identity_decisions", "sync_identity_proposals", "sync_source_identities",
+        "sync_logical_identities", "sync_projections", "sync_legacy_checkpoints",
+        "sync_import_receipts", "sync_write_journal", "sync_record_alignment", "sync_events"
+    ).forEach { db.execSQL("DROP TABLE IF EXISTS `$it`") }
+}
+
+val MIGRATION_5_9 = object : Migration(5, 9) {
+    override fun migrate(db: SupportSQLiteDatabase) = dropEventSyncTables(db)
+}
+
+val MIGRATION_6_9 = object : Migration(6, 9) {
+    override fun migrate(db: SupportSQLiteDatabase) = dropEventSyncTables(db)
+}
+
+val MIGRATION_7_9 = object : Migration(7, 9) {
+    override fun migrate(db: SupportSQLiteDatabase) = dropEventSyncTables(db)
+}
+
+val MIGRATION_8_9 = object : Migration(8, 9) {
+    override fun migrate(db: SupportSQLiteDatabase) = dropEventSyncTables(db)
+}
