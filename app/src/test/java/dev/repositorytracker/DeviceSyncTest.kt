@@ -1680,7 +1680,7 @@ class DeviceSyncTest {
             ?.groupValues?.get(1) ?: error("payload has no notes: $payloadJson")
 
     /** The stored wire form of an event, which carries the deleted flag and payload state. */
-    private fun wireEvent(db: TrackerDatabase, eventId: String): WireEvent =
+    private suspend fun wireEvent(db: TrackerDatabase, eventId: String): WireEvent =
         StoredWireEventCodec.load(db.syncEventDao().event(eventId)!!, db.syncEventDao().parents(eventId))
 
     @Test fun cf1DeleteEditConflictCapturesReviewedHeadsOnBothDevices() = runBlocking {
