@@ -1225,22 +1225,32 @@ class DeviceSyncTest {
         val result = b.sync.importPackage(pkg, USER, plan)
         assertEquals(1, result.deletions)
         assertNull("feature deleted", b.dao.feature(doomed.id))
-        // The feature's deletion is a parentless legacy boundary on the local ID.
-        val deletionBoundary = b.db.syncEventDao()
-            .checkpoint(USER, REPO, SYNC_FEATURE, doomed.id, "import:${pkg.packageId}", b.sync.deviceId())
-        assertNotNull("feature boundary", deletionBoundary)
-        assertTrue("feature boundary parentless",
-            b.db.syncEventDao().parents(deletionBoundary!!.eventId).isEmpty())
-        // The unlink write changed the bug row: its own applied boundary keeps the earlier
-        // head (the baseline taken in this import) and claims no parents either.
+        // R1 (owner-authorized Stage 4 test change): applied keys are not recorded as import
+        // boundaries under plan §5.7 — the coordinator trusts the stored incoming events and
+        // only checks, per key, that the seal names an event whose payload matches the row.
+        assertNull("applied key has no import checkpoint",
+            b.db.syncEventDao().checkpoint(USER, REPO, SYNC_FEATURE, doomed.id, "import:${pkg.packageId}", b.sync.deviceId()))
+        // The unlink write changed the bug row: §5.3/§5.4 fast-forward replaces the create
+        // head with the incoming unlink event — a single head descended from the original
+        // create event, not a second parentless boundary beside it.
         val bugClaim = b.db.syncEventDao().sources(USER, REPO, SYNC_BUG, linker.id).single()
         val bugHeads = b.db.syncEventDao().heads(USER, REPO, SYNC_BUG, bugClaim.logicalId)
         val bugSeal = b.db.syncEventDao().alignment(USER, REPO, SYNC_BUG, linker.id)!!.eventId
         assertNotNull("bug sealed", bugSeal)
         assertTrue("bug boundary is a head", bugSeal in bugHeads.map { it.eventId })
-        assertEquals("old head kept", 2, bugHeads.size)
-        assertTrue("bug boundary parentless",
-            b.db.syncEventDao().parents(bugSeal!!).isEmpty())
+        assertEquals("fast-forward leaves one head", 1, bugHeads.size)
+        val ancestors = ArrayDeque(
+            b.db.syncEventDao().parents(bugHeads.single().eventId).map { it.parentEventId })
+        val seen = mutableSetOf<String>()
+        var reachedCreate = false
+        while (!reachedCreate && ancestors.isNotEmpty()) {
+            val id = ancestors.removeLast()
+            if (!seen.add(id)) continue
+            val event = b.db.syncEventDao().event(id) ?: break
+            if (event.operation == "create") { reachedCreate = true; break }
+            b.db.syncEventDao().parents(id).forEach { ancestors.addLast(it.parentEventId) }
+        }
+        assertTrue("incoming unlink descends from the original create", reachedCreate)
         assertNull("bug unlinked", b.dao.bug(linker.id)!!.linkedItemId)
         assertNotNull("import recorded", b.db.syncDao().importById(pkg.packageId))
     }
