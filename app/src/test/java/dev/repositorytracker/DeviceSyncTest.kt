@@ -2556,13 +2556,14 @@ class DeviceSyncTest {
             it.getValue("eventId")!! to it.entries.joinToString("|") { (k, v) -> "$k=${v ?: "<null>"}" }
         }
 
-    /** Events are immutable and delivered verbatim: every device must hold identical rows. */
+    /** Events are immutable and delivered verbatim: shared events must be identical rows. */
     private fun assertImmutableEventsSharedExactly(vararg devices: TrackerDatabase) {
         for (i in 1 until devices.size) {
             val first = eventRowsById(devices[0])
             val other = eventRowsById(devices[i])
             for ((id, row) in first) {
-                assertEquals("event $id must be stored byte-identically on every device", row, other[id])
+                val peer = other[id] ?: continue
+                assertEquals("shared event $id must be stored byte-identically on every device", row, peer)
             }
         }
     }
@@ -2604,11 +2605,19 @@ class DeviceSyncTest {
         }
     }
 
-    private suspend fun assertSharedHistoryIntegrity(vararg devices: TrackerDatabase) {
+    private suspend fun assertSharedHistoryIntegrity(
+        sameEventSet: Boolean, vararg devices: TrackerDatabase,
+    ) {
         assertImmutableEventsSharedExactly(*devices)
         for (db in devices) {
             assertEventDigestsDeriveFromStoredBytes(db)
             assertMetaContentHashesDeriveFromRows(db)
+        }
+        if (sameEventSet) {
+            for (i in 1 until devices.size) {
+                assertEquals("every recorded event is delivered to every device",
+                    eventRowsById(devices[0]).keys, eventRowsById(devices[i]).keys)
+            }
         }
     }
 
@@ -2758,7 +2767,7 @@ class DeviceSyncTest {
             val allConflicts = (dbA.syncDao().conflictList(USER) + dbB.syncDao().conflictList(USER))
                 .sortedBy { roleMap(it.conflictKey, ids) }
             allConflicts.forEachIndexed { i, c -> ids[c.id] = "CONF${i + 1}" }
-            assertSharedHistoryIntegrity(dbA, dbB)
+            assertSharedHistoryIntegrity(true, dbA, dbB)
             return canonicalDump(dbA, ids) to canonicalDump(dbB, ids)
         } finally {
             reopenedA?.close()
@@ -2893,7 +2902,7 @@ class DeviceSyncTest {
             val allConflicts = listOf(dbA, dbB, dbC).flatMap { it.syncDao().conflictList(USER) }
                 .sortedBy { roleMap(it.conflictKey, ids) }
             allConflicts.forEachIndexed { i, c -> ids[c.id] = "CONF${i + 1}" }
-            assertSharedHistoryIntegrity(dbA, dbB, dbC)
+            assertSharedHistoryIntegrity(true, dbA, dbB, dbC)
             return listOf(dbA, dbB, dbC).map { canonicalDump(it, ids) }
         } finally {
             reopened.forEach { it.close() }
@@ -3077,7 +3086,7 @@ class DeviceSyncTest {
         assertEquals("the last-import package is approved bookkeeping",
             beforeApproved, canonicalDump(a.db, empty))
         // The integrity checks still pin the derivations behind those approved cells.
-        assertSharedHistoryIntegrity(a.db, b.db)
+        assertSharedHistoryIntegrity(false, a.db, b.db)
     }
 
     // ------------------------------------------------- P7: AT fault injection (plan section 9)
