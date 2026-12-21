@@ -2604,8 +2604,9 @@ class DeviceSyncTest {
         try {
             val x = av.addCategory("Timers")
             val f = av.addFeature(x, "Shared", notes = "base")
-            av.exportTo(bv)
-            av.exportTo(cv)
+            // Each export is its own package: capture both setup package IDs for the map.
+            val setupPkgB = av.exportTo(bv).packageId
+            val setupPkgC = av.exportTo(cv).packageId
             val setupX = frontierOf(dbA, SYNC_CATEGORY, x.id).single()
             val setupF = frontierOf(dbA, SYNC_FEATURE, f.id).single()
             val logicalX = dbA.syncEventDao().sources(USER, REPO, SYNC_CATEGORY, x.id).single().logicalId
@@ -2624,6 +2625,7 @@ class DeviceSyncTest {
                 x.id to "REC_X", f.id to "REC_F", logicalX to "L_X", logicalF to "L_F",
                 setupX to "SETUP_X", setupF to "SETUP_F",
                 eA to "EA", eB to "EB", eC to "EC",
+                setupPkgB to "PKSB", setupPkgC to "PKSC",
                 pA.packageId to "PKA", pB.packageId to "PKB", pC.packageId to "PKC",
             )
             var done = 0
