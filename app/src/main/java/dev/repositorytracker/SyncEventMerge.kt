@@ -135,6 +135,7 @@ internal object SyncEventMerge {
         val deletions = mutableListOf<PlannedTombstone>()
         val tombstoneStores = mutableListOf<PlannedTombstone>()
         val conflicts = mutableListOf<PlannedConflict>()
+        val joins = mutableListOf<PlannedJoin>()
         val skipped = mutableListOf<SkippedRecord>()
         val problems = mutableListOf<DependencyProblem>()
         val plannedConflictKeys = mutableSetOf<String>()
@@ -315,7 +316,8 @@ internal object SyncEventMerge {
         return base.copy(
             additions = additions.toList(), updates = updates.toList(), deletions = deletions.toList(),
             tombstoneStores = tombstoneStores.toList(), conflicts = conflicts.toList(),
-            skipped = skipped.toList(), problems = problems.toList(), warnings = warnings
+            joins = joins.toList(), skipped = skipped.toList(), problems = problems.toList(),
+            warnings = warnings
         )
     }
 
