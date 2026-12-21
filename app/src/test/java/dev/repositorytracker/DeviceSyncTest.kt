@@ -2989,17 +2989,26 @@ class DeviceSyncTest {
         fun cell(db: TrackerDatabase, sql: String): String? =
             db.openHelper.readableDatabase.query(sql).use { c -> c.moveToFirst(); c.getString(0) }
 
+        // Raw SQL writes fire the recorder's journal triggers; clear that side effect so
+        // each comparison isolates exactly the tampered cell (otherwise the extra journal
+        // row alone would make the detection check pass vacuously).
+        fun clearJournal(db: TrackerDatabase) =
+            db.openHelper.writableDatabase.execSQL("DELETE FROM sync_write_journal")
+
         fun assertCellChangeDetected(
             label: String, db: TrackerDatabase, table: String, column: String,
             where: String, replacement: String?,
         ) {
             val original = cell(db, "SELECT $column FROM $table WHERE $where")
+            clearJournal(db)
             val before = canonicalDump(db, empty)
             db.openHelper.writableDatabase
                 .execSQL("UPDATE $table SET $column = ? WHERE $where", arrayOf(replacement))
+            clearJournal(db)
             assertNotEquals("$label must be detected", before, canonicalDump(db, empty))
             db.openHelper.writableDatabase
                 .execSQL("UPDATE $table SET $column = ? WHERE $where", arrayOf(original))
+            clearJournal(db)
             assertEquals("$label restore must reproduce the exact fingerprint",
                 before, canonicalDump(db, empty))
         }
