@@ -174,17 +174,17 @@ internal object SyncEventMerge {
             val localRecord = local.records[type to canonical]
             val localTombstone = local.tombstones[type to canonical]
             val incomingShown = incomingShownOf(envelope)
-
-            // State equality first (plan 5.3 "Same" family and schema-2 parity): equal
-            // content never conflicts and never resurrects a tombstoned record, whatever
-            // the graph relation is. D4-3 upgrades unrelated equal-state forks to a join
-            // in P6; for now an unrelated equal state falls through to the relation below.
-            if (localRecord != null && !envelope.deleted && planned.contentHash == localRecord.contentHash) {
-                skipped += SkippedRecord(type, canonical, envelope, planned.contentHash, "identical")
-                continue
+            val contentEqual = when {
+                localRecord != null -> planned.contentHash == localRecord.contentHash
+                localTombstone != null -> planned.contentHash == localTombstone.contentHash
+                else -> false
             }
-            if (localTombstone != null && planned.contentHash == localTombstone.contentHash) {
-                skipped += SkippedRecord(type, canonical, envelope, planned.contentHash, "already-deleted")
+
+            // Schema-2 parity: an incoming deletion whose content equals the live row
+            // applies as a plain deletion whatever the graph says — the record it deletes
+            // IS this record, even when the delete head arrives as an unrelated boundary.
+            if (envelope.deleted && localRecord != null && contentEqual) {
+                deletions += PlannedTombstone(envelope, canonical, planned.payloadJson, planned.contentHash)
                 continue
             }
 
@@ -199,8 +199,15 @@ internal object SyncEventMerge {
                     }
                     continue
                 }
-                // Local state exists but has no proven frontier (never baselined). Equal
-                // state was handled above; any other relation is unknown, so conflict (I11).
+                if (contentEqual) {
+                    // Equal state never conflicts and never resurrects a tombstoned record
+                    // (schema-2 parity); with no frontier there is nothing to compare.
+                    skipped += SkippedRecord(type, canonical, envelope, planned.contentHash,
+                        if (localTombstone != null) "already-deleted" else "identical")
+                    continue
+                }
+                // Local state exists but has no proven frontier (never baselined) and the
+                // content differs: the relation is unknown, so conflict (I11).
                 conflictFromLocalState(envelope, planned, "unsealed", incomingShown, localRecord, localTombstone)
                 continue
             }
@@ -211,23 +218,42 @@ internal object SyncEventMerge {
                 equalStateLocalHeads = emptySet(),
                 budget = Budget(SYNC_V3_MAX_REVIEW_TRAVERSAL.toLong()),
             )
+            fun familyReason(): String = when {
+                envelope.deleted || localTombstone != null -> "already-deleted"
+                else -> "identical"
+            }
             when (relation) {
-                FrontierRelation.SAME -> skipped += SkippedRecord(type, canonical, envelope,
-                    planned.contentHash, if (envelope.deleted) "already-deleted" else "identical")
-                FrontierRelation.STALE -> skipped += SkippedRecord(type, canonical, envelope,
-                    planned.contentHash, "known-ancestor")
-                FrontierRelation.FAST_FORWARD -> when {
-                    envelope.deleted && localRecord != null ->
-                        deletions += PlannedTombstone(envelope, canonical, planned.payloadJson, planned.contentHash)
-                    envelope.deleted ->
-                        tombstoneStores += PlannedTombstone(envelope, canonical, planned.payloadJson, planned.contentHash)
-                    localRecord != null || localTombstone != null ->
-                        updates += planned
-                    else -> additions += planned
+                FrontierRelation.SAME, FrontierRelation.STALE -> {
+                    // Nothing newer arrives (I10). Equal content keeps the schema-2
+                    // "identical" reason so its base-revision bump still happens.
+                    skipped += SkippedRecord(type, canonical, envelope, planned.contentHash,
+                        if (contentEqual) familyReason() else "known-ancestor")
                 }
-                FrontierRelation.CONCURRENT, FrontierRelation.UNKNOWN ->
-                    conflictFromLocalState(envelope, planned, frontier.shownEventId, incomingShown,
-                        localRecord, localTombstone)
+                FrontierRelation.FAST_FORWARD -> {
+                    // Apply even when the content is equal: a delayed package whose state
+                    // matches the row must still advance the frontier, or a later package
+                    // carrying the intermediate state would fast-forward over newer
+                    // history (acceptance: delayedIntermediateVersionMustNotUndoRepeatedContent).
+                    when {
+                        envelope.deleted && localRecord != null ->
+                            deletions += PlannedTombstone(envelope, canonical, planned.payloadJson, planned.contentHash)
+                        envelope.deleted ->
+                            tombstoneStores += PlannedTombstone(envelope, canonical, planned.payloadJson, planned.contentHash)
+                        localRecord != null || localTombstone != null ->
+                            updates += planned
+                        else -> additions += planned
+                    }
+                }
+                FrontierRelation.CONCURRENT, FrontierRelation.UNKNOWN -> {
+                    if (contentEqual) {
+                        // Equal content with unrelated heads never conflicts (D4-3 will
+                        // join these forks properly in P6).
+                        skipped += SkippedRecord(type, canonical, envelope, planned.contentHash, familyReason())
+                    } else {
+                        conflictFromLocalState(envelope, planned, frontier.shownEventId, incomingShown,
+                            localRecord, localTombstone)
+                    }
+                }
             }
         }
 
