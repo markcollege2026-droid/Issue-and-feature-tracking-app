@@ -525,7 +525,7 @@ class DeviceSyncTest {
             assertNotNull("A's tombstone persists", reopenedA.syncDao().tombstone(SYNC_FEATURE, feature.id))
             assertEquals(setOf(aHead), frontierOf(reopenedA, SYNC_FEATURE, feature.id))
             assertSealAt(reopenedA, SYNC_FEATURE, feature.id, aHead)
-            assertEquals("two delivered packages", 2, reopenedA.syncDao().imports(USER).size)
+            assertEquals("one delivered package", 1, reopenedA.syncDao().imports(USER).size)
         } finally { reopenedB.close(); reopenedA.close() }
     }
 
