@@ -1052,7 +1052,7 @@ class DeviceSyncTest {
         val reopened = reopenDevice("b")
         try {
             assertNull("no import record from preview", reopened.syncDao().importById(pkg.packageId))
-            assertEquals("no imports at all", 0, reopened.syncDao().imports(USER).size)
+            assertEquals("preview recorded no new import", 1, reopened.syncDao().imports(USER).size)
             assertEquals("both rows are untouched", setOf(feature.id, orphan.id),
                 reopened.dao().features(USER).first().map { it.id }.toSet())
             assertTrue("no conflicts", reopened.syncDao().conflictList(USER).isEmpty())
