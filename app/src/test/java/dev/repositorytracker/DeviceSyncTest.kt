@@ -166,13 +166,27 @@ class DeviceSyncTest {
         val simple = a.addFeature(category, "Simple link")
         val feature = a.addFeature(category, "Linked feature", linkedSimpleId = simple.id)
         val bug = a.addBug("Crash", linkedItemId = feature.id)
-        val summary = a.exportTo(b)
+        val pkg = a.sync.exportPackage(USER)
+        val summary = b.sync.importPackage(pkg, USER)
         assertEquals(4, summary.additions)
         assertEquals(simple.id, b.dao.feature(simple.id)?.id)
         assertEquals(simple.id, b.dao.feature(feature.id)?.linkedSimpleId)
         assertEquals(feature.id, b.dao.bug(bug.id)?.linkedItemId)
         assertEquals(category.id, b.dao.feature(feature.id)?.categoryId)
         assertEquals("Timers", b.categoryById(category.id)?.name)
+        // §11(8): reopen B and prove the round-tripped rows, frontier, seal and import persist.
+        val featureHead = frontierOf(b.db, SYNC_FEATURE, feature.id).single()
+        val reopened = reopenDevice("b")
+        try {
+            assertEquals("the linked feature persists", feature.id, reopened.dao().feature(feature.id)!!.id)
+            assertEquals("the link persists", simple.id, reopened.dao().feature(feature.id)!!.linkedSimpleId)
+            assertEquals("the bug link persists", feature.id, reopened.dao().bug(bug.id)!!.linkedItemId)
+            assertEquals("the category persists", category.id, reopened.syncDao().categoryById(category.id)!!.id)
+            assertEquals("the frontier persists", setOf(featureHead), frontierOf(reopened, SYNC_FEATURE, feature.id))
+            assertSealAt(reopened, SYNC_FEATURE, feature.id, featureHead)
+            assertEquals("the exact import is recorded", setOf(pkg.packageId),
+                reopened.syncDao().imports(USER).map { it.packageId }.toSet())
+        } finally { reopened.close() }
     }
 
     @Test fun repeatedImportIsIdempotent() = runBlocking {
@@ -214,30 +228,71 @@ class DeviceSyncTest {
         b.addFeature(categoryB, "From B")
         // Equal names are not proof that two independently created categories are the
         // same identity. The blocked file must not discard either device's local work.
-        val blocked = a.exportTo(b)
+        val blockedPkg = a.sync.exportPackage(USER)
+        val blocked = b.sync.importPackage(blockedPkg, USER)
         assertTrue(blocked.blocked)
         assertEquals(setOf("From A"), a.featureTitles())
         assertEquals(setOf("From B"), b.featureTitles())
         b.store.rename(categoryB, "B timers")
-        val imported = a.exportTo(b)
+        val appliedPkg = a.sync.exportPackage(USER)
+        val imported = b.sync.importPackage(appliedPkg, USER)
         assertFalse(imported.blocked)
         assertEquals(setOf("From A", "From B"), b.featureTitles())
         assertEquals(setOf("Timers", "B timers"), b.dao.categories(USER).first().map { it.name }.toSet())
-        b.exportTo(a)
+        val reversePkg = b.sync.exportPackage(USER)
+        a.sync.importPackage(reversePkg, USER)
         assertEquals(setOf("From A", "From B"), a.featureTitles())
+        // §11(8): reopen both devices and prove the preserved work and exact imports
+        // persist; the blocked delivery recorded nothing.
+        val reopenedB = reopenDevice("b")
+        val reopenedA = reopenDevice("a")
+        try {
+            assertEquals("B keeps both features", setOf("From A", "From B"),
+                reopenedB.dao().features(USER).first().map { it.title }.toSet())
+            assertEquals("B keeps both categories", setOf("Timers", "B timers"),
+                reopenedB.dao().categories(USER).first().map { it.name }.toSet())
+            assertEquals("the blocked delivery wrote no import record", setOf(appliedPkg.packageId),
+                reopenedB.syncDao().imports(USER).map { it.packageId }.toSet())
+            assertNull("the blocked package is absent", reopenedB.syncDao().importById(blockedPkg.packageId))
+            assertEquals("A receives B's work", setOf("From A", "From B"),
+                reopenedA.dao().features(USER).first().map { it.title }.toSet())
+            assertEquals("A records only the reverse delivery", setOf(reversePkg.packageId),
+                reopenedA.syncDao().imports(USER).map { it.packageId }.toSet())
+        } finally { reopenedB.close(); reopenedA.close() }
     }
 
     @Test fun oneSidedUpdatesPropagateInBothDirections() = runBlocking {
         val (feature, category) = a.syncedFeature()
-        a.exportTo(b)
+        val setupPkg = a.sync.exportPackage(USER)
+        b.sync.importPackage(setupPkg, USER)
         val edited = b.dao.feature(feature.id)!!
         a.store.save(edited.copy(notes = "Edited on A"), category.name)
-        a.exportTo(b)
+        val editPkg = a.sync.exportPackage(USER)
+        b.sync.importPackage(editPkg, USER)
         assertEquals("Edited on A", b.dao.feature(feature.id)?.notes)
         val backOnB = b.dao.feature(feature.id)!!
         b.store.save(backOnB.copy(notes = "Edited on B"), category.name)
-        b.exportTo(a)
+        val backPkg = b.sync.exportPackage(USER)
+        a.sync.importPackage(backPkg, USER)
         assertEquals("Edited on B", a.dao.feature(feature.id)?.notes)
+        // §11(8): reopen both devices and prove the converged content, frontiers, seals
+        // and exact imports persist.
+        val aHead = frontierOf(a.db, SYNC_FEATURE, feature.id).single()
+        val bHead = frontierOf(b.db, SYNC_FEATURE, feature.id).single()
+        val reopenedA = reopenDevice("a")
+        val reopenedB = reopenDevice("b")
+        try {
+            assertEquals("Edited on A", reopenedB.dao().feature(feature.id)!!.notes)
+            assertEquals("B's frontier persists", setOf(bHead), frontierOf(reopenedB, SYNC_FEATURE, feature.id))
+            assertSealAt(reopenedB, SYNC_FEATURE, feature.id, bHead)
+            assertEquals("B's exact imports", setOf(setupPkg.packageId, editPkg.packageId),
+                reopenedB.syncDao().imports(USER).map { it.packageId }.toSet())
+            assertEquals("Edited on B", reopenedA.dao().feature(feature.id)!!.notes)
+            assertEquals("A's frontier persists", setOf(aHead), frontierOf(reopenedA, SYNC_FEATURE, feature.id))
+            assertSealAt(reopenedA, SYNC_FEATURE, feature.id, aHead)
+            assertEquals("A's exact imports", setOf(backPkg.packageId),
+                reopenedA.syncDao().imports(USER).map { it.packageId }.toSet())
+        } finally { reopenedA.close(); reopenedB.close() }
     }
 
     @Test fun concurrentEditsCreateConflictAndPreserveBothVersions() = runBlocking {
@@ -269,13 +324,28 @@ class DeviceSyncTest {
     @Test fun tombstoneDeletionPropagates() = runBlocking {
         val (feature, _) = a.syncedFeature()
         a.addBug("Unrelated bug")
-        a.exportTo(b)
+        val setupPkg = a.sync.exportPackage(USER)
+        b.sync.importPackage(setupPkg, USER)
         a.store.delete(listOf(a.dao.feature(feature.id)!!))
-        val summary = a.exportTo(b)
+        val deletePkg = a.sync.exportPackage(USER)
+        val summary = b.sync.importPackage(deletePkg, USER)
         assertEquals(1, summary.deletions)
         assertNull(b.dao.feature(feature.id))
         assertEquals(listOf("Unrelated bug"), b.dao.bugs(USER).first().map { it.title })
         assertNotNull(b.db.syncDao().tombstone(SYNC_FEATURE, feature.id))
+        // §11(8): reopen B and prove the tombstone, frontier, seal and exact imports persist.
+        val deleteHead = frontierOf(b.db, SYNC_FEATURE, feature.id).single()
+        val reopened = reopenDevice("b")
+        try {
+            assertNull("the deletion persists", reopened.dao().feature(feature.id))
+            assertNotNull("the tombstone persists", reopened.syncDao().tombstone(SYNC_FEATURE, feature.id))
+            assertEquals("the untouched bug persists", listOf("Unrelated bug"),
+                reopened.dao().bugs(USER).first().map { it.title })
+            assertEquals("the frontier persists", setOf(deleteHead), frontierOf(reopened, SYNC_FEATURE, feature.id))
+            assertSealAt(reopened, SYNC_FEATURE, feature.id, deleteHead)
+            assertEquals("the exact imports are recorded", setOf(setupPkg.packageId, deletePkg.packageId),
+                reopened.syncDao().imports(USER).map { it.packageId }.toSet())
+        } finally { reopened.close() }
     }
 
     @Test fun deleteVersusEditCreatesConflictsInBothDirections() = runBlocking {
@@ -327,21 +397,38 @@ class DeviceSyncTest {
 
     @Test fun categoryRenamePreservesDependents() = runBlocking {
         val (feature, category) = a.syncedFeature()
-        a.exportTo(b)
+        val setupPkg = a.sync.exportPackage(USER)
+        b.sync.importPackage(setupPkg, USER)
         a.store.rename(category, "Schedules")
-        a.exportTo(b)
+        val renamePkg = a.sync.exportPackage(USER)
+        b.sync.importPackage(renamePkg, USER)
         val renamed = b.categoryById(category.id)!!
         assertEquals("Schedules", renamed.name)
         assertEquals(category.id, b.dao.feature(feature.id)?.categoryId)
+        // §11(8): reopen B and prove the rename, dependent link, frontier, seal and
+        // exact imports persist.
+        val catHead = frontierOf(b.db, SYNC_CATEGORY, category.id).single()
+        val reopened = reopenDevice("b")
+        try {
+            assertEquals("Schedules", reopened.syncDao().categoryById(category.id)!!.name)
+            assertEquals("the dependent stays linked", category.id,
+                reopened.dao().feature(feature.id)!!.categoryId)
+            assertEquals("the frontier persists", setOf(catHead), frontierOf(reopened, SYNC_CATEGORY, category.id))
+            assertSealAt(reopened, SYNC_CATEGORY, category.id, catHead)
+            assertEquals("the exact imports are recorded", setOf(setupPkg.packageId, renamePkg.packageId),
+                reopened.syncDao().imports(USER).map { it.packageId }.toSet())
+        } finally { reopened.close() }
     }
 
     @Test fun categoryMergePropagatesAndLocalDependentsBlockDeletion() = runBlocking {
         val timers = a.addCategory("Timers")
         val legacy = a.addCategory("Legacy")
         val feature = a.addFeature(legacy, "Migrated feature")
-        a.exportTo(b)
+        val setupPkg = a.sync.exportPackage(USER)
+        b.sync.importPackage(setupPkg, USER)
         a.store.merge(legacy, timers)
-        a.exportTo(b)
+        val legacyMergePkg = a.sync.exportPackage(USER)
+        b.sync.importPackage(legacyMergePkg, USER)
         assertNull(b.categoryById(legacy.id))
         assertEquals(timers.id, b.dao.feature(feature.id)?.categoryId)
 
@@ -349,22 +436,63 @@ class DeviceSyncTest {
         val onlyB = b.addFeature(b.categoryById(timers.id)!!, "Only on B")
         assertEquals(timers.id, onlyB.categoryId)
         val localCategory = a.addCategory("Local")
-        a.exportTo(b)
+        val localSetupPkg = a.sync.exportPackage(USER)
+        b.sync.importPackage(localSetupPkg, USER)
         val bLocalCategory = b.dao.categories(USER).first().single { it.name == "Local" }
-        b.addFeature(bLocalCategory, "Stays in Local")
+        val staysFeature = b.addFeature(bLocalCategory, "Stays in Local")
         a.store.merge(localCategory, timers)
-        a.exportTo(b)
+        val localMergePkg = a.sync.exportPackage(USER)
+        b.sync.importPackage(localMergePkg, USER)
         assertNotNull(b.categoryById(bLocalCategory.id))
         assertTrue(b.sync.openConflicts(USER).any { it.recordId == bLocalCategory.id && it.remoteDeleted })
+        // §11(8): reopen B and prove the blocked-deletion outcome persists with exact
+        // package IDs: the locally dependent category survives, the remote-deleted
+        // conflict stays open and every delivery is recorded.
+        val localHead = frontierOf(b.db, SYNC_CATEGORY, bLocalCategory.id).single()
+        val reopened = reopenDevice("b")
+        try {
+            assertNull("the merged-away category stays deleted", reopened.syncDao().categoryById(legacy.id))
+            assertEquals("the surviving category keeps its id", timers.id,
+                reopened.syncDao().categoryById(timers.id)!!.id)
+            assertNotNull("the locally dependent category survives", reopened.syncDao().categoryById(bLocalCategory.id))
+            assertEquals("the migrated feature follows the merge", timers.id,
+                reopened.dao().feature(feature.id)!!.categoryId)
+            assertEquals("the local-only feature persists", onlyB.id,
+                reopened.dao().feature(onlyB.id)!!.id)
+            assertEquals("the blocking dependent stays in its category", bLocalCategory.id,
+                reopened.dao().feature(staysFeature.id)!!.categoryId)
+            assertTrue("the remote-deleted conflict persists open", reopened.syncDao().conflictList(USER)
+                .any { it.recordId == bLocalCategory.id && it.remoteDeleted && it.status == SyncConflict.OPEN })
+            assertEquals("the frontier persists", setOf(localHead),
+                frontierOf(reopened, SYNC_CATEGORY, bLocalCategory.id))
+            assertSealAt(reopened, SYNC_CATEGORY, bLocalCategory.id, localHead)
+            assertEquals("all four deliveries are recorded",
+                setOf(setupPkg.packageId, legacyMergePkg.packageId, localSetupPkg.packageId, localMergePkg.packageId),
+                reopened.syncDao().imports(USER).map { it.packageId }.toSet())
+        } finally { reopened.close() }
     }
 
     @Test fun sameGitHubIssueTrackedIndependentlyIsReconciled() = runBlocking {
         a.addBug("Crash", notes = "A notes", issueId = 777, issueNumber = 9)
         b.addBug("Crash", notes = "B notes", issueId = 777, issueNumber = 9)
-        val summary = a.exportTo(b)
+        val pkg = a.sync.exportPackage(USER)
+        val summary = b.sync.importPackage(pkg, USER)
         assertEquals(1, b.dao.bugs(USER).first().count { it.issueId == 777L })
         assertEquals("B notes", b.dao.bugs(USER).first().single().notes)
         assertEquals(1, summary.conflictsCreated)
+        // §11(8): reopen B and prove the reconciled conflict outcome persists.
+        val bugId = b.dao.bugs(USER).first().single().id
+        val bugHead = frontierOf(b.db, SYNC_BUG, bugId).single()
+        val reopened = reopenDevice("b")
+        try {
+            assertEquals("B's version survives", "B notes", reopened.dao().bug(bugId)!!.notes)
+            assertTrue("the conflict row persists open", reopened.syncDao().conflictList(USER)
+                .any { it.recordId == bugId && it.status == SyncConflict.OPEN })
+            assertEquals("the frontier persists", setOf(bugHead), frontierOf(reopened, SYNC_BUG, bugId))
+            assertSealAt(reopened, SYNC_BUG, bugId, bugHead)
+            assertEquals("the exact import is recorded", setOf(pkg.packageId),
+                reopened.syncDao().imports(USER).map { it.packageId }.toSet())
+        } finally { reopened.close() }
     }
 
     @Test fun identicalIndependentlyTrackedIssueIsSkippedWithoutConflict() = runBlocking {
@@ -373,9 +501,24 @@ class DeviceSyncTest {
             createdAt = 1_000, updatedAt = 1_000)
         a.dao.saveBug(base.copy(id = uuid()))
         b.dao.saveBug(base.copy(id = uuid()))
-        val summary = a.exportTo(b)
+        val pkg = a.sync.exportPackage(USER)
+        val summary = b.sync.importPackage(pkg, USER)
         assertEquals(0, summary.conflictsCreated)
         assertEquals(1, b.dao.bugs(USER).first().count { it.issueId == 888L })
+        // §11(8): reopen B and prove the skip outcome persists: one row, no conflict,
+        // the import recorded and the frontier unmoved.
+        val keptId = b.dao.bugs(USER).first().single().id
+        val keptHead = frontierOf(b.db, SYNC_BUG, keptId).single()
+        val reopened = reopenDevice("b")
+        try {
+            assertEquals("one bug survives", 1, reopened.dao().bugs(USER).first().size)
+            assertEquals("Same notes", reopened.dao().bug(keptId)!!.notes)
+            assertTrue("no conflict was created", reopened.syncDao().conflictList(USER).isEmpty())
+            assertEquals("the frontier persists", setOf(keptHead), frontierOf(reopened, SYNC_BUG, keptId))
+            assertSealAt(reopened, SYNC_BUG, keptId, keptHead)
+            assertEquals("the exact import is recorded", setOf(pkg.packageId),
+                reopened.syncDao().imports(USER).map { it.packageId }.toSet())
+        } finally { reopened.close() }
     }
 
     @Test fun accountMismatchIsRejectedEvenWhenRepositoryNamesMatch() = runBlocking {
@@ -388,20 +531,45 @@ class DeviceSyncTest {
         assertThrows(SyncRejectException::class.java) { runBlocking { b.sync.preview(pkg, 11) } }
         assertEquals(before, b.dao.categories(USER).first())
         assertTrue(b.dao.features(11).first().isEmpty())
+        // §11(8): reopen and prove the refused import and preview wrote nothing.
+        val reopened = reopenDevice("b")
+        try {
+            assertNull("no import record for the refused package", reopened.syncDao().importById(pkg.packageId))
+            assertTrue("no features for the mismatched account", reopened.dao().features(11).first().isEmpty())
+            assertEquals("the account's categories stay untouched", before,
+                reopened.dao().categories(USER).first())
+        } finally { reopened.close() }
     }
 
     @Test fun repositoryIdentityUsesImmutableIdAcrossRenames() = runBlocking {
         val (feature, _) = a.syncedFeature()
-        a.exportTo(b)
+        val setupPkg = a.sync.exportPackage(USER)
+        b.sync.importPackage(setupPkg, USER)
         a.dao.saveRepos(listOf(repo(owner = "new-team", name = "renamed")))
         a.store.save(a.dao.feature(feature.id)!!.copy(notes = "after rename"), "Timers")
-        a.exportTo(b)
+        val renamePkg = a.sync.exportPackage(USER)
+        b.sync.importPackage(renamePkg, USER)
         val repos = b.dao.repos(USER).first().filter { it.id == REPO }
         assertEquals(1, repos.size)
         // Package metadata is advisory; GitHub refresh, not an imported file, updates the address.
         assertEquals("test", repos.single().name)
         assertEquals("team", repos.single().owner)
         assertEquals("after rename", b.dao.feature(feature.id)?.notes)
+        // §11(8): reopen B and prove the renamed repository address, content, frontier,
+        // seal and exact imports persist.
+        val featureHead = frontierOf(b.db, SYNC_FEATURE, feature.id).single()
+        val reopened = reopenDevice("b")
+        try {
+            val repos = reopened.dao().repos(USER).first().filter { it.id == REPO }
+            assertEquals(1, repos.size)
+            assertEquals("test", repos.single().name)
+            assertEquals("team", repos.single().owner)
+            assertEquals("after rename", reopened.dao().feature(feature.id)!!.notes)
+            assertEquals("the frontier persists", setOf(featureHead), frontierOf(reopened, SYNC_FEATURE, feature.id))
+            assertSealAt(reopened, SYNC_FEATURE, feature.id, featureHead)
+            assertEquals("the exact imports are recorded", setOf(setupPkg.packageId, renamePkg.packageId),
+                reopened.syncDao().imports(USER).map { it.packageId }.toSet())
+        } finally { reopened.close() }
     }
 
     @Test fun authenticationMethodsShareSyncIdentityAndSwitchingIsSafe() = runBlocking {
@@ -420,9 +588,22 @@ class DeviceSyncTest {
         assertEquals(AuthMethod.PAT, b.store.method(USER))
         assertEquals(aCountBefore, a.dao.features(USER).first().size)
         a.store.save(a.dao.feature(feature.id)!!.copy(notes = "after switch"), category.name)
-        a.exportTo(b)
+        val afterSwitchPkg = a.sync.exportPackage(USER)
+        b.sync.importPackage(afterSwitchPkg, USER)
         assertEquals("after switch", b.dao.feature(feature.id)?.notes)
         assertEquals(1, b.dao.features(USER).first().size)
+        // §11(8): reopen B and prove the switched-credential delivery, frontier, seal
+        // and exact imports persist.
+        val featureHead = frontierOf(b.db, SYNC_FEATURE, feature.id).single()
+        val reopened = reopenDevice("b")
+        try {
+            assertEquals("after switch", reopened.dao().feature(feature.id)!!.notes)
+            assertEquals("one feature", 1, reopened.dao().features(USER).first().size)
+            assertEquals("the frontier persists", setOf(featureHead), frontierOf(reopened, SYNC_FEATURE, feature.id))
+            assertSealAt(reopened, SYNC_FEATURE, feature.id, featureHead)
+            assertEquals("the exact imports are recorded", setOf(pkg.packageId, afterSwitchPkg.packageId),
+                reopened.syncDao().imports(USER).map { it.packageId }.toSet())
+        } finally { reopened.close() }
     }
 
     @Test fun exportedPackageContainsNoCredentials() = runBlocking {
@@ -455,6 +636,14 @@ class DeviceSyncTest {
         assertEquals(snapshot, b.dao.features(USER).first())
         assertEquals(feature.id, b.dao.features(USER).first().single().id)
         assertNull(b.db.syncDao().importById(pkg.packageId))
+        // §11(8): reopen and prove every rejected variant left no import record behind.
+        val reopened = reopenDevice("b")
+        try {
+            assertNull("no import record for the rejected package", reopened.syncDao().importById(pkg.packageId))
+            assertEquals("the workspace row is untouched", setOf(feature.id),
+                reopened.dao().features(USER).first().map { it.id }.toSet())
+            assertTrue("no conflicts", reopened.syncDao().conflictList(USER).isEmpty())
+        } finally { reopened.close() }
     }
 
     @Test fun missingDependencyIsReportedAndNoBrokenRelationshipIsCreated() = runBlocking {
@@ -478,6 +667,14 @@ class DeviceSyncTest {
         assertNull(b.db.syncDao().importById(pkg.packageId))
         assertNull(b.categoryById(category.id))
         assertTrue(b.dao.features(USER).first().none { it.title == "Orphan" })
+        // §11(8): reopen B and prove the blocked import still wrote nothing.
+        val reopened = reopenDevice("b")
+        try {
+            assertNull("no import record for the blocked package", reopened.syncDao().importById(pkg.packageId))
+            assertNull("the category was not applied", reopened.syncDao().categoryById(category.id))
+            assertTrue("the orphan feature was not applied",
+                reopened.dao().features(USER).first().none { it.title == "Orphan" })
+        } finally { reopened.close() }
     }
 
     @Test fun transactionFailureRollsBackAllChanges() = runBlocking {
@@ -495,6 +692,13 @@ class DeviceSyncTest {
         assertNull(b.categoryById(category.id))
         assertNull(b.db.syncDao().importById(pkg.packageId))
         assertEquals(1, b.dao.bugs(USER).first().size)
+        // §11(8): reopen B and prove the aborted transaction still left nothing behind.
+        val reopened = reopenDevice("b")
+        try {
+            assertNull("the category was not applied", reopened.syncDao().categoryById(category.id))
+            assertNull("no import record", reopened.syncDao().importById(pkg.packageId))
+            assertEquals("the pre-existing bug row is untouched", 1, reopened.dao().bugs(USER).first().size)
+        } finally { reopened.close() }
     }
 
     @Test fun tombstonesSurviveRepeatedExchanges() = runBlocking {
@@ -597,10 +801,23 @@ class DeviceSyncTest {
     @Test fun categoryReorderPropagates() = runBlocking {
         val first = a.addCategory("Alpha")
         val second = a.addCategory("Beta")
-        a.exportTo(b)
+        val setupPkg = a.sync.exportPackage(USER)
+        b.sync.importPackage(setupPkg, USER)
         a.store.reorderCategories(listOf(first, second), second.id, -1)
-        a.exportTo(b)
+        val reorderPkg = a.sync.exportPackage(USER)
+        b.sync.importPackage(reorderPkg, USER)
         assertEquals(listOf("Beta", "Alpha"), b.dao.categories(USER).first().filter { it.repoId == REPO }.map { it.name })
+        // §11(8): reopen B and prove the order, frontier, seal and exact imports persist.
+        val firstHead = frontierOf(b.db, SYNC_CATEGORY, first.id).single()
+        val reopened = reopenDevice("b")
+        try {
+            assertEquals(listOf("Beta", "Alpha"), reopened.dao().categories(USER).first()
+                .filter { it.repoId == REPO }.map { it.name })
+            assertEquals("the frontier persists", setOf(firstHead), frontierOf(reopened, SYNC_CATEGORY, first.id))
+            assertSealAt(reopened, SYNC_CATEGORY, first.id, firstHead)
+            assertEquals("the exact imports are recorded", setOf(setupPkg.packageId, reorderPkg.packageId),
+                reopened.syncDao().imports(USER).map { it.packageId }.toSet())
+        } finally { reopened.close() }
     }
 
     @Test fun previewReportsCountsAndDuplicatePackages() = runBlocking {
@@ -612,6 +829,15 @@ class DeviceSyncTest {
         assertEquals(3, plan.additions.size)
         b.sync.importPackage(pkg, USER)
         assertTrue(b.sync.preview(pkg, USER).duplicatePackage)
+        // §11(8): reopen B and prove the import persists while preview keeps reporting
+        // the duplicate on the reopened database.
+        val reopened = reopenDevice("b")
+        try {
+            assertNotNull("the import is recorded", reopened.syncDao().importById(pkg.packageId))
+            assertEquals("exactly one import", 1, reopened.syncDao().imports(USER).size)
+            assertTrue("preview on the reopened database still sees the duplicate",
+                DeviceSyncService(reopened).preview(pkg, USER).duplicatePackage)
+        } finally { reopened.close() }
     }
 
     @Test fun sampleWorkspaceDataIsNeverExported() = runBlocking {
@@ -748,7 +974,8 @@ class DeviceSyncTest {
 
     @Test fun deletionAfterUnsynchronizedEditKeepsGenuineCommonBase() = runBlocking {
         val (feature, category) = a.syncedFeature()
-        a.exportTo(b)
+        val setupPkg = a.sync.exportPackage(USER)
+        b.sync.importPackage(setupPkg, USER)
         val syncedHash = syncContentHash(canonicalPayloadJson(SYNC_FEATURE, a.dao.feature(feature.id)!!))
         // A edits without syncing, then deletes. The tombstone must not claim the unsynchronized
         // edit as the common base: its base stays unset and its previous hash is the last
@@ -768,14 +995,41 @@ class DeviceSyncTest {
 
         // Same shape, but B edited independently: delete-versus-edit must conflict, not delete.
         val second = a.addFeature(category, "Second")
-        a.exportTo(b)
+        val secondSetupPkg = a.sync.exportPackage(USER)
+        b.sync.importPackage(secondSetupPkg, USER)
         a.store.save(a.dao.feature(second.id)!!.copy(notes = "A edit"), category.name)
         a.store.delete(listOf(a.dao.feature(second.id)!!))
         b.store.save(b.dao.feature(second.id)!!.copy(notes = "B edit"), category.name)
-        val conflicted = a.exportTo(b)
+        val conflictedPkg = a.sync.exportPackage(USER)
+        val conflicted = b.sync.importPackage(conflictedPkg, USER)
         assertEquals(0, conflicted.deletions)
         assertEquals(1, conflicted.conflictsCreated)
         assertEquals("B edit", b.dao.feature(second.id)?.notes)
+        // §11(8): reopen the receiving device and prove both outcomes persist with exact
+        // package IDs: the applied deletion and the delete-versus-edit conflict.
+        val featureHead = frontierOf(b.db, SYNC_FEATURE, feature.id).single()
+        val secondHead = frontierOf(b.db, SYNC_FEATURE, second.id).single()
+        val reopened = reopenDevice("b")
+        try {
+            // Outcome 1: B never edited, so the deletion applied as a tombstone.
+            assertNull("the deleted row stays deleted", reopened.dao().feature(feature.id))
+            assertNotNull("B's tombstone persists", reopened.syncDao().tombstone(SYNC_FEATURE, feature.id))
+            assertEquals("the frontier persists", setOf(featureHead),
+                frontierOf(reopened, SYNC_FEATURE, feature.id))
+            assertSealAt(reopened, SYNC_FEATURE, feature.id, featureHead)
+            assertNotNull("the deletion import persists", reopened.syncDao().importById(pkg.packageId))
+            // Outcome 2: B's independent edit survives in an open conflict.
+            assertEquals("B edit", reopened.dao().feature(second.id)!!.notes)
+            assertTrue("the delete-versus-edit conflict persists open", reopened.syncDao().conflictList(USER)
+                .any { it.recordId == second.id && it.status == SyncConflict.OPEN })
+            assertEquals("the frontier persists", setOf(secondHead),
+                frontierOf(reopened, SYNC_FEATURE, second.id))
+            assertSealAt(reopened, SYNC_FEATURE, second.id, secondHead)
+            assertNotNull("the conflicted import persists", reopened.syncDao().importById(conflictedPkg.packageId))
+            assertEquals("all four deliveries are recorded",
+                setOf(setupPkg.packageId, pkg.packageId, secondSetupPkg.packageId, conflictedPkg.packageId),
+                reopened.syncDao().imports(USER).map { it.packageId }.toSet())
+        } finally { reopened.close() }
     }
 
     @Test fun previewDoesNotMutateWorkspaceOrSyncMetadata() = runBlocking {
@@ -794,6 +1048,15 @@ class DeviceSyncTest {
         assertEquals(before, b.snapshot())
         assertThrows(SyncRejectException::class.java) { runBlocking { b.sync.preview(pkg.copy(gitHubUserId = 11), USER) } }
         assertEquals(before, b.snapshot())
+        // §11(8): reopen B and prove preview still wrote nothing at all.
+        val reopened = reopenDevice("b")
+        try {
+            assertNull("no import record from preview", reopened.syncDao().importById(pkg.packageId))
+            assertEquals("no imports at all", 0, reopened.syncDao().imports(USER).size)
+            assertEquals("both rows are untouched", setOf(feature.id, orphan.id),
+                reopened.dao().features(USER).first().map { it.id }.toSet())
+            assertTrue("no conflicts", reopened.syncDao().conflictList(USER).isEmpty())
+        } finally { reopened.close() }
     }
 
     @Test fun confirmationReplansAgainstCurrentStateInsteadOfTrustingStalePreview() = runBlocking {
@@ -859,14 +1122,16 @@ class DeviceSyncTest {
         // C imports V129, then the oldest retained ancestor V1: it is recognized and skipped.
         val c = newDevice("c", "device-c", Credential("ghu_cccccccccccccccccccccccccccccccccccc", AuthMethod.DEVICE, "Iv23fixture"))
         c.sync.importPackage(v129, USER)
-        val retainedResult = c.sync.importPackage(v1!!.copy(packageId = uuid()), USER)
+        val retainedPkg = v1!!.copy(packageId = uuid())
+        val retainedResult = c.sync.importPackage(retainedPkg, USER)
         assertEquals(0, retainedResult.updates)
         assertEquals(0, retainedResult.conflictsCreated)
         assertEquals("A version ${SYNC_MAX_ANCESTORS_PER_RECORD + 1}", c.dao.feature(feature.id)?.notes)
 
         // V0 is now outside C's retained window. It is not guessed to be an ancestor: it raises
         // a conflict and cannot replace V129 with the old payload.
-        val prunedResult = c.sync.importPackage(v0.copy(packageId = uuid()), USER)
+        val prunedPkg = v0.copy(packageId = uuid())
+        val prunedResult = c.sync.importPackage(prunedPkg, USER)
         assertEquals(0, prunedResult.updates)
         assertEquals(0, prunedResult.additions)
         assertEquals(1, prunedResult.conflictsCreated)
@@ -893,6 +1158,52 @@ class DeviceSyncTest {
         assertEquals(0, deleteConflict.deletions)
         assertEquals(1, deleteConflict.conflictsCreated)
         assertEquals("D independent", d.dao.feature(feature.id)?.notes)
+        // §11(8): reopen B, C and D and prove each outcome persists with exact package
+        // IDs; the schema-2 path keeps its frontier set and seal expectations aligned.
+        val bFrontier = frontierOf(b.db, SYNC_FEATURE, feature.id)
+        val cFrontier = frontierOf(c.db, SYNC_FEATURE, feature.id)
+        val dFrontier = frontierOf(d.db, SYNC_FEATURE, feature.id)
+        val reopenedB = reopenDevice("b")
+        val reopenedC = reopenDevice("c")
+        val reopenedD = reopenDevice("d")
+        try {
+            // B kept its independent edit in a conflict after the bounded-history package.
+            assertEquals("B independent", reopenedB.dao().feature(feature.id)!!.notes)
+            assertEquals("B's frontier persists", bFrontier, frontierOf(reopenedB, SYNC_FEATURE, feature.id))
+            val bSeal = reopenedB.syncEventDao().alignment(USER, REPO, SYNC_FEATURE, feature.id)!!
+            assertTrue("B's seal names a persisted head", bSeal.eventId in bFrontier)
+            assertEquals("B's expected heads match the frontier", encodeExpectedHeads(bFrontier), bSeal.expectedHeads)
+            assertNull("B's seal is not faulted", bSeal.reason)
+            assertTrue("B's conflict persists open", reopenedB.syncDao().conflictList(USER)
+                .any { it.recordId == feature.id && it.status == SyncConflict.OPEN })
+            assertEquals("B's exact imports",
+                setOf(v0.packageId, v129.packageId),
+                reopenedB.syncDao().imports(USER).map { it.packageId }.toSet())
+            // C applied V129, recognized the retained ancestor, conflicted on the pruned
+            // package and fast-forwarded to V130; all four packages stay recorded.
+            assertEquals("A version 130", reopenedC.dao().feature(feature.id)!!.notes)
+            assertEquals("C's frontier persists", cFrontier, frontierOf(reopenedC, SYNC_FEATURE, feature.id))
+            val cSeal = reopenedC.syncEventDao().alignment(USER, REPO, SYNC_FEATURE, feature.id)!!
+            assertTrue("C's seal names a persisted head", cSeal.eventId in cFrontier)
+            assertEquals("C's expected heads match the frontier", encodeExpectedHeads(cFrontier), cSeal.expectedHeads)
+            assertNull("C's seal is not faulted", cSeal.reason)
+            assertTrue("C's pruned-package conflict persists open", reopenedC.syncDao().conflictList(USER)
+                .any { it.recordId == feature.id && it.status == SyncConflict.OPEN })
+            assertEquals("C's exact imports",
+                setOf(v129.packageId, retainedPkg.packageId, prunedPkg.packageId, v130.packageId),
+                reopenedC.syncDao().imports(USER).map { it.packageId }.toSet())
+            // D's delete-versus-independent-edit conflict persists with its row intact.
+            assertEquals("D independent", reopenedD.dao().feature(feature.id)!!.notes)
+            assertEquals("D's frontier persists", dFrontier, frontierOf(reopenedD, SYNC_FEATURE, feature.id))
+            val dSeal = reopenedD.syncEventDao().alignment(USER, REPO, SYNC_FEATURE, feature.id)!!
+            assertTrue("D's seal names a persisted head", dSeal.eventId in dFrontier)
+            assertEquals("D's expected heads match the frontier", encodeExpectedHeads(dFrontier), dSeal.expectedHeads)
+            assertNull("D's seal is not faulted", dSeal.reason)
+            assertTrue("D's conflict persists open", reopenedD.syncDao().conflictList(USER)
+                .any { it.recordId == feature.id && it.status == SyncConflict.OPEN })
+            assertEquals("D's exact imports", setOf(v0.packageId, deletion.packageId),
+                reopenedD.syncDao().imports(USER).map { it.packageId }.toSet())
+        } finally { reopenedB.close(); reopenedC.close(); reopenedD.close() }
     }
 
     @Test fun delayedAncestorPackagesOlderThanImmediatePredecessorDoNotOverwriteOrConflict() = runBlocking {
@@ -1127,16 +1438,33 @@ class DeviceSyncTest {
         val feature = a.addFeature(category, "Linked", linkedSimpleId = simple.id)
         a.store.save(a.dao.feature(feature.id)!!.copy(githubUrl = "https://github.com/team/test/issues/7"), category.name)
         a.addBug("Crash", linkedItemId = feature.id, issueId = 4242, issueNumber = 7)
-        a.exportTo(b)
+        val forwardPkg = a.sync.exportPackage(USER)
+        b.sync.importPackage(forwardPkg, USER)
         suspend fun linkSet(device: Device): Set<Triple<String, String, String>> =
             device.db.syncDao().links(USER).map { Triple(it.sourceId, it.target, it.relationship) }.toSet()
         assertTrue(linkSet(b).isNotEmpty())
         assertEquals(linkSet(a), linkSet(b))
         // Reverse direction: B changes a link-bearing field and A derives the same rows.
         b.store.save(b.dao.feature(simple.id)!!.copy(githubUrl = "https://github.com/team/test/issues/8"), category.name)
-        b.exportTo(a)
+        val reversePkg = b.sync.exportPackage(USER)
+        a.sync.importPackage(reversePkg, USER)
         assertEquals(linkSet(a), linkSet(b))
         assertTrue(linkSet(a).any { it.second == "https://github.com/team/test/issues/8" })
+        // §11(8): reopen both devices and prove the rebuilt links and exact imports persist.
+        val expectedLinksB = linkSet(b)
+        val expectedLinksA = linkSet(a)
+        val reopenedB = reopenDevice("b")
+        val reopenedA = reopenDevice("a")
+        try {
+            assertEquals("B's links persist", expectedLinksB,
+                reopenedB.syncDao().links(USER).map { Triple(it.sourceId, it.target, it.relationship) }.toSet())
+            assertEquals("B's exact import", setOf(forwardPkg.packageId),
+                reopenedB.syncDao().imports(USER).map { it.packageId }.toSet())
+            assertEquals("A's links persist", expectedLinksA,
+                reopenedA.syncDao().links(USER).map { Triple(it.sourceId, it.target, it.relationship) }.toSet())
+            assertEquals("A's exact import", setOf(reversePkg.packageId),
+                reopenedA.syncDao().imports(USER).map { it.packageId }.toSet())
+        } finally { reopenedB.close(); reopenedA.close() }
     }
 
     @Test fun legacyImportOfEventTrackedRecordIsPreviewBlockedAndRetryable() = runBlocking {
@@ -1239,6 +1567,22 @@ class DeviceSyncTest {
         val result = b.sync.importPackage(pkg, USER)
         assertFalse(result.blocked)
         assertEquals(other.id, b.categoryById(other.id)!!.id)
+        // §11(8): reopen B and prove the applied record, B's tracked history and the
+        // exact import persist (schema-2 fallback keeps frontier set + seal aligned).
+        val otherHead = frontierOf(b.db, SYNC_CATEGORY, other.id)
+        val reopened = reopenDevice("b")
+        try {
+            assertEquals("the unrelated category lands", other.id,
+                reopened.syncDao().categoryById(other.id)!!.id)
+            assertEquals("B's tracked category survives", "Recorded",
+                reopened.syncDao().categoryById(category.id)!!.name)
+            assertEquals("the frontier persists", otherHead, frontierOf(reopened, SYNC_CATEGORY, other.id))
+            val sealRow = reopened.syncEventDao().alignment(USER, REPO, SYNC_CATEGORY, other.id)!!
+            assertTrue("the seal names a persisted head", sealRow.eventId in otherHead)
+            assertEquals("the expected heads match the frontier", encodeExpectedHeads(otherHead), sealRow.expectedHeads)
+            assertNull("the seal is not faulted", sealRow.reason)
+            assertNotNull("the exact import is recorded", reopened.syncDao().importById(pkg.packageId))
+        } finally { reopened.close() }
     }
 
     @Test fun eventHistoryAppearingAfterPreviewInvalidatesConfirmation() = runBlocking {
@@ -1555,6 +1899,23 @@ class DeviceSyncTest {
         // PE6: a legacy boundary claims no parents.
         assertTrue("boundary is parentless", b.db.syncEventDao().parents(boundary.eventId).isEmpty())
         assertNotNull("import recorded", b.db.syncDao().importById(pkg.packageId))
+        // §11(8): reopen B and prove the tombstone, deleted boundary, heads, seal and
+        // exact import persist.
+        val deviceId = b.sync.deviceId()
+        val headsAfter = b.db.syncEventDao().heads(USER, REPO, SYNC_CATEGORY, logical).map { it.eventId }.toSet()
+        val reopened = reopenDevice("b")
+        try {
+            assertNull("no live row", reopened.syncDao().categoryById(gone.id))
+            assertNotNull("the tombstone persists", reopened.syncDao().tombstone(SYNC_CATEGORY, gone.id))
+            val boundaryAfter = reopened.syncEventDao()
+                .checkpoint(USER, REPO, SYNC_CATEGORY, gone.id, "import:${pkg.packageId}", deviceId)
+            assertNotNull("the deleted boundary persists", boundaryAfter)
+            assertEquals("the heads persist", headsAfter,
+                reopened.syncEventDao().heads(USER, REPO, SYNC_CATEGORY, logical).map { it.eventId }.toSet())
+            assertEquals("the seal persists", boundary!!.eventId,
+                reopened.syncEventDao().alignment(USER, REPO, SYNC_CATEGORY, gone.id)!!.eventId)
+            assertNotNull("the exact import is recorded", reopened.syncDao().importById(pkg.packageId))
+        } finally { reopened.close() }
     }
 
     @Test fun importedFeatureDeletionUnlinksDependentsInOneImport() = runBlocking {
@@ -1593,6 +1954,25 @@ class DeviceSyncTest {
             b.db.syncEventDao().parents(bugSeal!!).isEmpty())
         assertNull("bug unlinked", b.dao.bug(linker.id)!!.linkedItemId)
         assertNotNull("import recorded", b.db.syncDao().importById(pkg.packageId))
+        // §11(8): reopen B and prove the applied deletion, unlink, boundaries, heads,
+        // seal and exact import persist (schema-2 path keeps frontier set + seal aligned).
+        val deviceId = b.sync.deviceId()
+        val doomedFrontier = frontierOf(b.db, SYNC_FEATURE, doomed.id)
+        val bugHeadSet = bugHeads.map { it.eventId }.toSet()
+        val reopened = reopenDevice("b")
+        try {
+            assertNull("the feature stays deleted", reopened.dao().feature(doomed.id))
+            assertNull("the bug stays unlinked", reopened.dao().bug(linker.id)!!.linkedItemId)
+            assertEquals("the frontier persists", doomedFrontier, frontierOf(reopened, SYNC_FEATURE, doomed.id))
+            val deletionBoundaryAfter = reopened.syncEventDao()
+                .checkpoint(USER, REPO, SYNC_FEATURE, doomed.id, "import:${pkg.packageId}", deviceId)
+            assertNotNull("the deletion boundary persists", deletionBoundaryAfter)
+            assertEquals("the bug boundary set persists", bugHeadSet,
+                reopened.syncEventDao().heads(USER, REPO, SYNC_BUG, bugClaim.logicalId).map { it.eventId }.toSet())
+            val bugSealAfter = reopened.syncEventDao().alignment(USER, REPO, SYNC_BUG, linker.id)!!.eventId
+            assertEquals("the bug seal persists", bugSeal, bugSealAfter)
+            assertNotNull("the exact import is recorded", reopened.syncDao().importById(pkg.packageId))
+        } finally { reopened.close() }
     }
 
     @Test fun failureWhileSavingATombstoneLeavesNothingOrTheWholeImport() = runBlocking {
@@ -1626,6 +2006,20 @@ class DeviceSyncTest {
             b.db.syncEventDao().heads(USER, REPO, SYNC_FEATURE, logical))
         assertNull("no boundary", b.db.syncEventDao()
             .checkpoint(USER, REPO, SYNC_FEATURE, feature.id, "import:${pkg.packageId}", b.sync.deviceId()))
+        // §11(8): reopen B and prove the aborted import still left nothing behind.
+        val deviceId = b.sync.deviceId()
+        val reopened = reopenDevice("b")
+        try {
+            assertNotNull("the feature still exists", reopened.dao().feature(feature.id))
+            assertNull("no tombstone", reopened.syncDao().tombstone(SYNC_FEATURE, feature.id))
+            assertNull("no import record", reopened.syncDao().importById(pkg.packageId))
+            assertEquals("seal unchanged after reopen", sealBefore,
+                reopened.syncEventDao().alignment(USER, REPO, SYNC_FEATURE, feature.id))
+            assertEquals("heads unchanged after reopen", headsBefore,
+                reopened.syncEventDao().heads(USER, REPO, SYNC_FEATURE, logical))
+            assertNull("no boundary", reopened.syncEventDao()
+                .checkpoint(USER, REPO, SYNC_FEATURE, feature.id, "import:${pkg.packageId}", deviceId))
+        } finally { reopened.close() }
     }
 
     @Test fun failureDuringARemappedImportLeavesNothingOrTheWholeImport() = runBlocking {
@@ -1656,6 +2050,20 @@ class DeviceSyncTest {
         assertEquals(headsBefore, b.db.syncEventDao().heads(USER, REPO, SYNC_BUG, claim.logicalId))
         assertEquals(headsBefore.single().eventId,
             b.db.syncEventDao().alignment(USER, REPO, SYNC_BUG, local.id)!!.eventId)
+        // §11(8): reopen B and prove the aborted import still left nothing behind.
+        val reopened = reopenDevice("b")
+        try {
+            assertNull("the independent category did not land", reopened.syncDao().categoryById(lateCategory.id))
+            assertEquals("Local bug", reopened.dao().bug(local.id)!!.title)
+            assertEquals("recorded notes", reopened.dao().bug(local.id)!!.notes)
+            assertNull("the foreign bug did not land", reopened.dao().bug(foreign.id))
+            assertTrue("no conflicts", reopened.syncDao().conflictList(USER).isEmpty())
+            assertNull("no import record", reopened.syncDao().importById(pkg.packageId))
+            assertEquals("heads unchanged after reopen", headsBefore,
+                reopened.syncEventDao().heads(USER, REPO, SYNC_BUG, claim.logicalId))
+            assertEquals("the seal is unchanged", headsBefore.single().eventId,
+                reopened.syncEventDao().alignment(USER, REPO, SYNC_BUG, local.id)!!.eventId)
+        } finally { reopened.close() }
     }
 
     @Test fun remappedImportIndexKeepsTheForeignSourceId() = runBlocking {
@@ -1684,6 +2092,19 @@ class DeviceSyncTest {
         // RM2: still exactly one source claim for the local record.
         assertEquals(1, b.db.syncEventDao().sources(USER, REPO, SYNC_CATEGORY, local.id).size)
         assertEquals("Imported", b.categoryById(local.id)!!.name)
+        // §11(8): reopen B and prove the legacy boundary, heads, seal and source claim
+        // persist (this test drives the recorder directly, so no import record exists).
+        val reopened = reopenDevice("b")
+        try {
+            assertEquals("Imported", reopened.syncDao().categoryById(local.id)!!.name)
+            assertEquals("the boundary head set persists", headsAfter.toSet(),
+                reopened.syncEventDao().heads(USER, REPO, SYNC_CATEGORY, claim.logicalId).map { it.eventId }.toSet())
+            assertEquals("the boundary seal persists", boundaryId,
+                reopened.syncEventDao().alignment(USER, REPO, SYNC_CATEGORY, local.id)!!.eventId)
+            assertTrue("the boundary stays parentless", reopened.syncEventDao().parents(boundaryId).isEmpty())
+            assertEquals("exactly one source claim", 1,
+                reopened.syncEventDao().sources(USER, REPO, SYNC_CATEGORY, local.id).size)
+        } finally { reopened.close() }
     }
 
     // ---------------------------------------------------------------- Stage 4 P4
@@ -1709,6 +2130,22 @@ class DeviceSyncTest {
         // §5.7: skipped keys record no boundaries either.
         assertNull(b.db.syncEventDao().checkpoint(
             USER, REPO, SYNC_CATEGORY, category.id, "import:${pkg.packageId}", b.sync.deviceId()))
+        // §11(8): reopen B and prove the skip-all import persists without moving anything.
+        val deviceId = b.sync.deviceId()
+        val categoryHead = frontierOf(b.db, SYNC_CATEGORY, category.id).single()
+        val reopened = reopenDevice("b")
+        try {
+            assertEquals("the feature persists", "Timer presets",
+                reopened.dao().features(USER).first().single().title)
+            assertNotNull("the category persists", reopened.syncDao().categoryById(category.id))
+            assertEquals("the frontier persists", setOf(categoryHead),
+                frontierOf(reopened, SYNC_CATEGORY, category.id))
+            assertSealAt(reopened, SYNC_CATEGORY, category.id, categoryHead)
+            assertNotNull("the skip import is recorded", reopened.syncDao().importById(pkg.packageId))
+            assertNull("skipped keys record no boundary", reopened.syncEventDao()
+                .checkpoint(USER, REPO, SYNC_CATEGORY, category.id, "import:${pkg.packageId}", deviceId))
+            assertTrue("no conflicts", reopened.syncDao().conflictList(USER).isEmpty())
+        } finally { reopened.close() }
     }
 
     @Test fun eventImportAppliesFreshRecordsWithTheirFullAncestry() = runBlocking {
@@ -1743,6 +2180,20 @@ class DeviceSyncTest {
         assertNull(b.db.syncEventDao().checkpoint(
             USER, REPO, SYNC_FEATURE, feature.id, "import:${pkg.packageId}", b.sync.deviceId()))
         assertNotNull("import recorded", b.db.syncDao().importById(pkg.packageId))
+        // §11(8): reopen B and prove the applied rows, frontier, seal and import persist.
+        val deviceId = b.sync.deviceId()
+        val appliedHead = heads.single().eventId
+        val reopened = reopenDevice("b")
+        try {
+            assertEquals("edited on A", reopened.dao().feature(feature.id)!!.notes)
+            assertNotNull("the category persists", reopened.syncDao().categoryById(category.id))
+            assertEquals("the frontier persists", setOf(appliedHead),
+                frontierOf(reopened, SYNC_FEATURE, feature.id))
+            assertSealAt(reopened, SYNC_FEATURE, feature.id, appliedHead)
+            assertNotNull("the exact import is recorded", reopened.syncDao().importById(pkg.packageId))
+            assertNull("applied keys carry no boundary", reopened.syncEventDao()
+                .checkpoint(USER, REPO, SYNC_FEATURE, feature.id, "import:${pkg.packageId}", deviceId))
+        } finally { reopened.close() }
     }
 
     @Test fun concurrentEditImportsAsEventConflictAndKeepsLocalRow() = runBlocking {
@@ -1804,6 +2255,20 @@ class DeviceSyncTest {
             .alignment(USER, REPO, SYNC_FEATURE, feature.id)!!.eventId)
         assertNull("no import boundary", b.db.syncEventDao().checkpoint(
             USER, REPO, SYNC_FEATURE, feature.id, "import:${pkg.packageId}", b.sync.deviceId()))
+        // §11(8): reopen B and prove the fast-forwarded content, frontier, seal and
+        // import persist.
+        val deviceId = b.sync.deviceId()
+        val appliedHead = heads.single().eventId
+        val reopened = reopenDevice("b")
+        try {
+            assertEquals("A v2", reopened.dao().feature(feature.id)!!.notes)
+            assertEquals("the frontier persists", setOf(appliedHead),
+                frontierOf(reopened, SYNC_FEATURE, feature.id))
+            assertSealAt(reopened, SYNC_FEATURE, feature.id, appliedHead)
+            assertNotNull("the exact import is recorded", reopened.syncDao().importById(pkg.packageId))
+            assertNull("no import boundary", reopened.syncEventDao()
+                .checkpoint(USER, REPO, SYNC_FEATURE, feature.id, "import:${pkg.packageId}", deviceId))
+        } finally { reopened.close() }
     }
 
     @Test fun fastForwardDeletionStoresTombstoneAndMovesFrontier() = runBlocking {
@@ -1825,6 +2290,20 @@ class DeviceSyncTest {
             .alignment(USER, REPO, SYNC_FEATURE, feature.id)!!.eventId)
         assertNull("no import boundary", b.db.syncEventDao().checkpoint(
             USER, REPO, SYNC_FEATURE, feature.id, "import:${pkg.packageId}", b.sync.deviceId()))
+        // §11(8): reopen B and prove the tombstone, delete head, seal and import persist.
+        val deviceId = b.sync.deviceId()
+        val appliedHead = heads.single().eventId
+        val reopened = reopenDevice("b")
+        try {
+            assertNull("feature stays deleted", reopened.dao().feature(feature.id))
+            assertNotNull("the tombstone persists", reopened.syncDao().tombstone(SYNC_FEATURE, feature.id))
+            assertEquals("the delete head is still the frontier", setOf(appliedHead),
+                frontierOf(reopened, SYNC_FEATURE, feature.id))
+            assertSealAt(reopened, SYNC_FEATURE, feature.id, appliedHead)
+            assertNotNull("the exact import is recorded", reopened.syncDao().importById(pkg.packageId))
+            assertNull("no import boundary", reopened.syncEventDao()
+                .checkpoint(USER, REPO, SYNC_FEATURE, feature.id, "import:${pkg.packageId}", deviceId))
+        } finally { reopened.close() }
     }
 
     @Test fun earlierPackageArrivingAfterItsSuccessorSkipsAsKnownAncestor() = runBlocking {
@@ -1875,6 +2354,20 @@ class DeviceSyncTest {
             .alignment(USER, REPO, SYNC_FEATURE, feature.id)!!.eventId)
         assertNull("no import boundary", b.db.syncEventDao().checkpoint(
             USER, REPO, SYNC_FEATURE, feature.id, "import:${pkg.packageId}", b.sync.deviceId()))
+        // §11(8): reopen B and prove the tombstone, delete head, seal and import persist.
+        val deviceId = b.sync.deviceId()
+        val appliedHead = heads.single().eventId
+        val reopened = reopenDevice("b")
+        try {
+            assertNull("no live row", reopened.dao().feature(feature.id))
+            assertNotNull("the tombstone persists", reopened.syncDao().tombstone(SYNC_FEATURE, feature.id))
+            assertEquals("the delete head is still the frontier", setOf(appliedHead),
+                frontierOf(reopened, SYNC_FEATURE, feature.id))
+            assertSealAt(reopened, SYNC_FEATURE, feature.id, appliedHead)
+            assertNotNull("the exact import is recorded", reopened.syncDao().importById(pkg.packageId))
+            assertNull("no import boundary", reopened.syncEventDao()
+                .checkpoint(USER, REPO, SYNC_FEATURE, feature.id, "import:${pkg.packageId}", deviceId))
+        } finally { reopened.close() }
     }
 
     @Test fun legacyPackageWithoutGraphKeepsSchemaTwoBoundaryBehaviour() = runBlocking {
@@ -1890,6 +2383,23 @@ class DeviceSyncTest {
         assertNotNull(b.db.syncEventDao().checkpoint(
             USER, REPO, SYNC_FEATURE, feature.id, "import:${pkg.packageId}", b.sync.deviceId()))
         assertNotNull("import recorded", b.db.syncDao().importById(pkg.packageId))
+        // §11(8): reopen B and prove the applied additions, schema-2 boundary, frontier,
+        // seal and exact import persist (schema-2 path keeps frontier set + seal aligned).
+        val deviceId = b.sync.deviceId()
+        val featureFrontier = frontierOf(b.db, SYNC_FEATURE, feature.id)
+        val reopened = reopenDevice("b")
+        try {
+            assertNotNull("the feature addition persists", reopened.dao().feature(feature.id))
+            assertNotNull("the category addition persists", reopened.syncDao().categoryById(category.id))
+            assertEquals("the frontier persists", featureFrontier, frontierOf(reopened, SYNC_FEATURE, feature.id))
+            val sealRow = reopened.syncEventDao().alignment(USER, REPO, SYNC_FEATURE, feature.id)!!
+            assertTrue("the seal names a persisted head", sealRow.eventId in featureFrontier)
+            assertEquals("the expected heads match the frontier", encodeExpectedHeads(featureFrontier), sealRow.expectedHeads)
+            assertNull("the seal is not faulted", sealRow.reason)
+            assertNotNull("the schema-2 boundary persists", reopened.syncEventDao()
+                .checkpoint(USER, REPO, SYNC_FEATURE, feature.id, "import:${pkg.packageId}", deviceId))
+            assertNotNull("the exact import is recorded", reopened.syncDao().importById(pkg.packageId))
+        } finally { reopened.close() }
     }
 
     @Test fun packageWhoseGraphDisagreesWithItsRecordsFallsBackToSchemaTwo() = runBlocking {
@@ -1911,6 +2421,23 @@ class DeviceSyncTest {
         // A legacy import boundary proves the schema-2 path ran for the applied keys.
         assertNotNull(b.db.syncEventDao().checkpoint(
             USER, REPO, SYNC_FEATURE, feature.id, "import:${broken.packageId}", b.sync.deviceId()))
+        // §11(8): reopen B and prove the fallback additions, schema-2 boundary, frontier,
+        // seal and exact import persist.
+        val deviceId = b.sync.deviceId()
+        val featureFrontier = frontierOf(b.db, SYNC_FEATURE, feature.id)
+        val reopened = reopenDevice("b")
+        try {
+            assertNotNull("the fallback addition persists", reopened.dao().feature(feature.id))
+            assertNotNull("the category addition persists", reopened.syncDao().categoryById(category.id))
+            assertEquals("the frontier persists", featureFrontier, frontierOf(reopened, SYNC_FEATURE, feature.id))
+            val sealRow = reopened.syncEventDao().alignment(USER, REPO, SYNC_FEATURE, feature.id)!!
+            assertTrue("the seal names a persisted head", sealRow.eventId in featureFrontier)
+            assertEquals("the expected heads match the frontier", encodeExpectedHeads(featureFrontier), sealRow.expectedHeads)
+            assertNull("the seal is not faulted", sealRow.reason)
+            assertNotNull("the schema-2 boundary proves the fallback ran", reopened.syncEventDao()
+                .checkpoint(USER, REPO, SYNC_FEATURE, feature.id, "import:${broken.packageId}", deviceId))
+            assertNotNull("the exact import is recorded", reopened.syncDao().importById(broken.packageId))
+        } finally { reopened.close() }
     }
 
     @Test fun deleteVersusEditBecomesEventConflictPreservingBothSides() = runBlocking {
