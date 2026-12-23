@@ -768,7 +768,8 @@ internal class SyncEventRecorder(private val db: TrackerDatabase) {
         require(legacy == (event.operation == "checkpoint")) { "Invalid legacy event marker." }
         val refs = parent?.let { listOf(WireExternalEvent(it.eventId, it.source, it.logicalId)) } ?: emptyList()
         SyncPackageV3Codec.validate(SyncPackageV3(SYNC_FORMAT, SYNC_EVENT_SCHEMA_VERSION, "local-validation", event.originDeviceId,
-            event.source.userId, event.createdAt, listOf(event.source.repoId), listOf(event), refs, emptyList(), emptyList()))
+            event.source.userId, event.createdAt,
+            listOf(WireRepoRef(event.source.repoId, "", "", "")), listOf(event), refs, emptyList(), emptyList()))
         if (parent != null) {
             require(event.parents == listOf(parent.eventId) && parent.source == event.source && parent.logicalId == event.logicalId)
             require((event.operation == "restore") == parent.deleted)

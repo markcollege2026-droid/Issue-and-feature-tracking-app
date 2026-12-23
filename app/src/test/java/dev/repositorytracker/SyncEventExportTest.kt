@@ -12,6 +12,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -201,7 +202,7 @@ class SyncEventExportTest {
             heads += WireHead(logical, previous!!)
         }
         return SyncPackageV3(SYNC_FORMAT, SYNC_EVENT_SCHEMA_VERSION, "pkg-capacity", "device",
-            10, 5_000L, listOf(42), events, emptyList(), heads, emptyList())
+            10, 5_000L, listOf(WireRepoRef(42, "team", "test")), events, emptyList(), heads, emptyList())
     }
 
     private class Measurement(val label: String, val events: Int, val edges: Int,
@@ -243,6 +244,103 @@ class SyncEventExportTest {
                 illustration.events <= SYNC_V3_MAX_EVENTS && illustration.edges <= SYNC_V3_MAX_EDGES)
         assertTrue("stress case must fit or refuse safely: ${fat.report} $limits",
             fat.bytes?.let { it <= SYNC_MAX_PACKAGE_BYTES } ?: fat.rejection != null)
+    }
+
+    // ---------------------------------------------------------------- defect A: repository metadata
+
+    private fun repo(id: Long, owner: String, name: String, url: String) =
+        Repo(USER, id, owner, name, "desc", "private", "Kotlin", url, 0, 0)
+
+    private fun openSecondDb(): TrackerDatabase {
+        val other = "sync-event-export-test-b.db"
+        context.deleteDatabase(other)
+        val built = Room.databaseBuilder(context, TrackerDatabase::class.java, other)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5,
+                MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
+            .build()
+        openedSecond = built
+        return built
+    }
+
+    private var openedSecond: TrackerDatabase? = null
+
+    /** Defect A: the schema-3 FILE carries owner/name/url; a fresh device with no matching
+     *  repo row imports it and materialises a correctly populated placeholder. */
+    @Test fun ex10Schema3FileCarriesRepositoryMetadataIntoAFreshDevice() = runBlocking {
+        db.dao().saveRepos(listOf(repo(REPO, "team", "test", "https://github.com/team/test")))
+        seedCategory("ex10-cat", "One")
+        val pkg = sync.exportPackage(USER)
+        assertEquals(listOf(WireRepoRef(REPO, "team", "test", "https://github.com/team/test")),
+            pkg.eventGraph!!.repositories)
+        val text = SyncPackageCodec.encode(pkg)
+        // The metadata is present in the serialized FILE, not merely in the SyncPackage.
+        val file = SyncPackageV3Codec.decode(text.toByteArray())
+        assertEquals(listOf(WireRepoRef(REPO, "team", "test", "https://github.com/team/test")),
+            file.repositories)
+        val decoded = SyncPackageCodec.decodeBytes(text.toByteArray())
+        assertEquals("team", decoded.repositories.single().owner)
+        assertEquals("test", decoded.repositories.single().name)
+        assertEquals("https://github.com/team/test", decoded.repositories.single().url)
+        // Import into a second device that has never seen this repository: the placeholder
+        // row must be created with the file's metadata, never with blank fields.
+        val fresh = openSecondDb()
+        try {
+            val summary = DeviceSyncService(fresh).importPackage(decoded, USER)
+            assertEquals(1, summary.additions)
+            val placeholder = fresh.dao().repo(USER, REPO)!!
+            assertEquals("team", placeholder.owner)
+            assertEquals("test", placeholder.name)
+            assertEquals("https://github.com/team/test", placeholder.url)
+        } finally {
+            fresh.close()
+            context.deleteDatabase("sync-event-export-test-b.db")
+            openedSecond = null
+        }
+    }
+
+    /** Defect A: every declared repository travels with full metadata, canonically ordered. */
+    @Test fun ex11Schema3FileCarriesEveryDeclaredRepository() = runBlocking {
+        db.dao().saveRepos(listOf(
+            repo(42, "alpha", "first", "https://github.com/alpha/first"),
+            repo(43, "beta", "second", "https://github.com/beta/second")))
+        db.dao().saveCategory(Category(id = "ex11-cat", userId = USER, repoId = 43, name = "Other",
+            nameKey = "$ADD:${categoryKey("Other")}"))
+        seedCategory("ex11-cat-a", "One")
+        val pkg = sync.exportPackage(USER)
+        val text = SyncPackageCodec.encode(pkg)
+        val file = SyncPackageV3Codec.decode(text.toByteArray())
+        assertEquals(listOf(
+            WireRepoRef(42, "alpha", "first", "https://github.com/alpha/first"),
+            WireRepoRef(43, "beta", "second", "https://github.com/beta/second")),
+            file.repositories)
+        // Deterministic encoding: the canonical file re-encodes byte-for-byte.
+        assertEquals(text, SyncPackageV3Codec.encode(file))
+        val decoded = SyncPackageCodec.decodeBytes(text.toByteArray())
+        assertEquals(file.repositories.map { it.owner },
+            decoded.repositories.map { it.owner })
+    }
+
+    /** Defect A: a file missing mandatory repository metadata is rejected before any write. */
+    @Test fun ex12FileMissingRepositoryMetadataIsRejectedWithoutWrites() = runBlocking {
+        db.dao().saveRepos(listOf(repo(REPO, "team", "test", "https://github.com/team/test")))
+        seedCategory("ex12-cat", "One")
+        val text = SyncPackageCodec.encode(sync.exportPackage(USER))
+        val stripped = text.replaceFirst("\"name\":\"test\",", "")
+        assertTrue("the strip targeted the repository entry", stripped.length < text.length)
+        val fresh = openSecondDb()
+        try {
+            val service = DeviceSyncService(fresh)
+            assertThrows(SyncRejectException::class.java) {
+                runBlocking { service.importPackage(SyncPackageCodec.decodeBytes(stripped.toByteArray()), USER) }
+            }
+            assertTrue("no rows", fresh.dao().categories(USER).first().isEmpty())
+            assertTrue("no imports", fresh.syncDao().imports(USER).isEmpty())
+            assertNull("no repo row", fresh.dao().repo(USER, REPO))
+        } finally {
+            fresh.close()
+            context.deleteDatabase("sync-event-export-test-b.db")
+            openedSecond = null
+        }
     }
 
     // ---------------------------------------------------------------- EX1–EX9

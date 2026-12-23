@@ -202,8 +202,8 @@ class SyncEventGraphTest {
         val two = event("two", listOf("one"), "edit")
         try {
             SyncPackageV3Codec.validate(SyncPackageV3(SYNC_FORMAT, SYNC_EVENT_SCHEMA_VERSION,
-                "pkg-gr9", "device", 10, 100, listOf(42), listOf(one, two), emptyList(),
-                emptyList(), emptyList()))
+                "pkg-gr9", "device", 10, 100, listOf(WireRepoRef(42, "team", "test")),
+                listOf(one, two), emptyList(), emptyList(), emptyList()))
             throw AssertionError("expected a cyclic package to be rejected")
         } catch (e: SyncRejectException) {
             assertTrue(e.message!!.contains("cyclic"))
@@ -226,8 +226,9 @@ class SyncEventGraphTest {
         val remote = event("two", otherRepo, emptyList(), "create")
         try {
             SyncPackageV3Codec.validate(SyncPackageV3(SYNC_FORMAT, SYNC_EVENT_SCHEMA_VERSION,
-                "pkg-gr10", "device", 10, 100, listOf(42, 43), listOf(local, remote), emptyList(),
-                emptyList(), emptyList()))
+                "pkg-gr10", "device", 10, 100,
+                listOf(WireRepoRef(42, "team", "test"), WireRepoRef(43, "other", "repo", "")),
+                listOf(local, remote), emptyList(), emptyList(), emptyList()))
             throw AssertionError("expected a cross-repository parent to be rejected")
         } catch (e: SyncRejectException) {
             assertTrue(e.message!!.isNotBlank())

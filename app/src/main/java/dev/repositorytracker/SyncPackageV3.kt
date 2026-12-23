@@ -47,9 +47,27 @@ data class WireHead(val logicalId: String, val eventId: String)
 @Serializable
 data class SyncPackageV3(
     val format: String, val schemaVersion: Int, val packageId: String, val sourceDeviceId: String,
-    val gitHubUserId: Long, val createdAt: Long, val repositoryIds: List<Long>,
+    val gitHubUserId: Long, val createdAt: Long, val repositories: List<WireRepoRef>,
     val events: List<WireEvent>, val externalParents: List<WireExternalEvent>,
     val heads: List<WireHead>, val reconciliations: List<WireReconciliation>
+) {
+    /** Declared repository IDs, derived from [repositories] (defect A keeps both in step). */
+    val repositoryIds: List<Long> get() = repositories.map { it.repoId }
+}
+
+/**
+ * A repository reference on the schema-3 wire (owner policy 2026-12-23, defect A): the file
+ * itself carries every declared repository's identity and metadata, so an importing device
+ * with no matching local row materialises a correctly populated placeholder instead of blank
+ * fields. Canonical form is strictly ascending [repoId]; every field is mandatory on the wire
+ * (no defaults) — a document that omits any of them is malformed and rejected without writes.
+ */
+@Serializable
+data class WireRepoRef(
+    val repoId: Long,
+    val owner: String,
+    val name: String,
+    val url: String
 )
 
 sealed class DecodedSyncPackage {
@@ -147,8 +165,23 @@ object SyncPackageV3Codec {
             pkg.externalParents.size > SYNC_V3_MAX_REFERENCES || pkg.heads.size > SYNC_V3_MAX_EVENTS ||
             pkg.reconciliations.size > SYNC_V3_MAX_EVENTS)
             reject("This sync package has too many records or references.")
-        if (pkg.repositoryIds.any { it <= 0 } || pkg.repositoryIds.toSet().size != pkg.repositoryIds.size)
-            reject("This sync package has invalid or duplicate repositories.")
+        // Defect A: each declared repository must carry valid, bounded metadata in canonical
+        // ascending-ID order so encoding is deterministic and the import side can rebuild an
+        // exactly-matching placeholder.
+        var lastRepoId = 0L
+        val seenRepoIds = mutableSetOf<Long>()
+        for (repo in pkg.repositories) {
+            if (repo.repoId <= 0)
+                reject("This sync package contains an invalid repository identifier.")
+            if (!seenRepoIds.add(repo.repoId))
+                reject("This sync package lists the same repository twice.")
+            if (repo.repoId < lastRepoId)
+                reject("This sync package lists repositories out of order.")
+            lastRepoId = repo.repoId
+            if (repo.owner.length > SYNC_MAX_TEXT || repo.name.length > SYNC_MAX_TEXT ||
+                repo.url.length > SYNC_MAX_TEXT)
+                reject("This sync package contains oversized repository metadata.")
+        }
         val repos = pkg.repositoryIds.toSet()
         fun source(s: WireSource) {
             if (s.userId != pkg.gitHubUserId || s.repoId !in repos || s.recordType !in types || !identifier(s.sourceId))
@@ -362,7 +395,7 @@ private class JsonPreflight(private val text: String) {
                 if (i < text.length && text[i] == ']') { i++; return }
                 val limit = when (rootKey) {
                     "events", "heads", "reconciliations" -> SYNC_V3_MAX_EVENTS
-                    "externalParents", "repositoryIds" -> SYNC_V3_MAX_REFERENCES
+                    "externalParents", "repositories" -> SYNC_V3_MAX_REFERENCES
                     "records", "tombstones" -> SYNC_MAX_RECORDS
                     else -> SYNC_V3_MAX_EDGES
                 }

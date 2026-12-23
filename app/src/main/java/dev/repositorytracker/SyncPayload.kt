@@ -456,7 +456,9 @@ object SyncPackageCodec {
         }
         return SyncPackage(SYNC_FORMAT, graph.packageId, SYNC_SCHEMA_VERSION, graph.createdAt,
             graph.sourceDeviceId, graph.gitHubUserId,
-            repositories = graph.repositoryIds.map { SyncRepoRef(it) },
+            // Defect A: rebuild the exact owner/name/url metadata the file declared, so the
+            // import side never materialises blank placeholders from a schema-3 package.
+            repositories = graph.repositories.map { SyncRepoRef(it.repoId, it.owner, it.name, it.url) },
             records = records.sortedWith(compareBy({ it.recordType }, { it.recordId })),
             tombstones = tombstones.sortedWith(compareBy({ it.recordType }, { it.recordId })),
             eventGraph = graph)

@@ -310,7 +310,9 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
         }
         return SyncPackageV3(SYNC_FORMAT, SYNC_EVENT_SCHEMA_VERSION, pkg.packageId,
             pkg.sourceDeviceId, pkg.gitHubUserId, pkg.createdAt,
-            pkg.repositories.map { it.repoId }.distinct(), shipped,
+            // Defect A: the wire file itself carries each declared repository's owner, name
+            // and URL so a fresh importing device materialises a populated placeholder.
+            pkg.repositories.map { WireRepoRef(it.repoId, it.owner, it.name, it.url) }, shipped,
             external.values.toList(), heads, emptyList())
     }
 
@@ -675,7 +677,7 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
         // reviewed heads travel as explicit boundaries for validation only (they are stored).
         SyncPackageV3Codec.validate(SyncPackageV3(
             SYNC_FORMAT, SYNC_EVENT_SCHEMA_VERSION, "resolve-validation", deviceId,
-            user, at, listOf(repo), listOf(event),
+            user, at, listOf(WireRepoRef(repo, "", "", "")), listOf(event),
             listOf(WireExternalEvent(localEvent.eventId, localEvent.source, localEvent.logicalId),
                 WireExternalEvent(incomingEvent.eventId, incomingEvent.source, incomingEvent.logicalId)),
             emptyList(), emptyList()))
@@ -753,7 +755,7 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
         // joined head travels as an explicit boundary for validation only (they are stored).
         SyncPackageV3Codec.validate(SyncPackageV3(
             SYNC_FORMAT, SYNC_EVENT_SCHEMA_VERSION, "join-validation", deviceId,
-            user, at, listOf(repo), listOf(event),
+            user, at, listOf(WireRepoRef(repo, "", "", "")), listOf(event),
             parentEvents.map { WireExternalEvent(it.eventId, it.source, it.logicalId) },
             emptyList(), emptyList()))
         return event
