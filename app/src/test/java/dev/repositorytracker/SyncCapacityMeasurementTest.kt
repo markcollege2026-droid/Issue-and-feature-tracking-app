@@ -191,8 +191,8 @@ class SyncCapacityMeasurementTest {
                 "%d bytes in %.0f ms".format(bytes, exportMs)
         )
 
-        // One event past the limit: the full export fails safely and names the legacy export
-        // (D4-5), while the legacy export itself still succeeds.
+        // One event past the limit: the full export fails safely with an honest error that
+        // states no export was created (D4-5, revised 2026-12-23).
         db.withTransaction {
             val anchor = anchors.first()
             val seal = events.alignment(USER, REPO, records[0].first, records[0].second)!!
@@ -215,8 +215,9 @@ class SyncCapacityMeasurementTest {
             runBlocking { sync.exportPackage(USER) }
         }
         assertTrue(
-            "over-limit export must name the legacy export, was: ${failure.message}",
-            failure.message!!.contains("Export the compatibility (legacy) package instead.")
+            "over-limit export must state that no export was created, was: ${failure.message}",
+            failure.message!!.contains("No export was created") &&
+                failure.message!!.contains("Nothing was changed")
         )
         val legacy = sync.exportLegacyPackage(USER)
         assertNull(legacy.eventGraph)

@@ -236,14 +236,10 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
                 SyncPackageCodec.validate(base)
                 return base
             }
-            // D4-1: attach full ancestry only when every record has a usable sealed frontier;
-            // otherwise the package degrades to schema 2 instead of losing any record.
-            val graph = eventGraphLocked(base)
-            if (graph == null) {
-                SyncPackageCodec.validate(base)
-                return base
-            }
-            val pkg = base.copy(eventGraph = graph)
+            // Defect B (owner policy 2026-12-23): the default export is a schema-3 package
+            // or it fails with a clear error — never a silent schema-2 fallback, never a
+            // partial file or database write.
+            val pkg = base.copy(eventGraph = eventGraphLocked(base))
             checkGraphCapacity(pkg)
             return pkg
     }
@@ -251,10 +247,12 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
     /**
      * Full-ancestry graph for [pkg]'s records (plan 5.1): every sealed record contributes its
      * frontier plus all ancestors reachable in storage, and a parent row that is missing is an
-     * explicit external boundary. Returns null when any record's seal is unusable or its shown
-     * state does not match its envelope — the caller then exports plain schema 2 (D4-1).
+     * explicit external boundary. Owner policy 2026-12-23 (defect B): an unusable seal, a
+     * malformed frontier, a missing event, an envelope/graph disagreement or an over-limit
+     * package fails the whole export with a clear, actionable error — the default export
+     * never degrades to schema 2 and never writes a partial result.
      */
-    private suspend fun eventGraphLocked(pkg: SyncPackage): SyncPackageV3? {
+    private suspend fun eventGraphLocked(pkg: SyncPackage): SyncPackageV3 {
         val eventDao = db.syncEventDao()
         val shipped = mutableListOf<WireEvent>()
         val heads = mutableListOf<WireHead>()
@@ -264,38 +262,45 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
             val source = WireSource(envelope.gitHubUserId, envelope.gitHubRepositoryId,
                 envelope.recordType, envelope.recordId)
             val seal = eventDao.alignment(source.userId, source.repoId, source.recordType,
-                source.sourceId) ?: return null
-            val logical = seal.logicalId ?: return null
-            val shownId = seal.eventId ?: return null
-            if (seal.reason != null) return null
+                source.sourceId) ?: exportRefuse("This record has no sync seal")
+            val logical = seal.logicalId ?: exportRefuse(
+                "This record's sync seal is incomplete (no logical identity)")
+            val shownId = seal.eventId ?: exportRefuse("This record's sync seal names no event")
+            if (seal.reason != null) exportRefuse(
+                "This record's sync seal is missing or damaged (${seal.reason})")
             val frontier = try {
                 Json.decodeFromString<List<String>>(seal.expectedHeads).toSet()
             } catch (e: Exception) {
-                return null
+                exportRefuse("This record's event head frontier is malformed")
             }
-            if (frontier.isEmpty() || shownId !in frontier) return null
+            if (frontier.isEmpty() || shownId !in frontier) exportRefuse(
+                "This record's sync seal is not on its event frontier")
             val stored = eventDao.heads(source.userId, source.repoId, source.recordType, logical)
                 .map { it.eventId }.toSet()
-            if (stored != frontier) return null
-            val shown = loadWireEvent(shownId) ?: return null
+            if (stored != frontier) exportRefuse(
+                "This record's stored event heads no longer match its seal")
+            val shown = loadWireEvent(shownId) ?: exportRefuse(
+                "This record's event history is missing a referenced event")
             if (shown.source != source || shown.logicalId != logical ||
                 shown.deleted != envelope.deleted
-            ) return null
-            val payload = envelope.payload ?: return null
+            ) exportRefuse("This record's recorded event history does not match its current state")
+            val payload = envelope.payload ?: exportRefuse("This record has no data to export")
             try {
                 if (SyncPackageV3Codec.canonicalPayload(shown.payload) !=
                     SyncPackageV3Codec.canonicalPayload(payload)
-                ) return null
+                ) exportRefuse("This record's recorded event history does not match its current state")
             } catch (e: SyncRejectException) {
-                return null
+                exportRefuse("This record's recorded event history does not match its current state")
             }
             val stack = ArrayDeque<String>()
             for (id in frontier) if (id !in included) stack.addLast(id)
             while (stack.isNotEmpty()) {
                 val id = stack.removeLast()
                 if (!included.add(id)) continue
-                val wire = loadWireEvent(id) ?: return null
-                if (wire.source != source || wire.logicalId != logical) return null
+                val wire = loadWireEvent(id) ?: exportRefuse(
+                    "This record's event history is missing a referenced event")
+                if (wire.source != source || wire.logicalId != logical) exportRefuse(
+                    "This record's recorded event history does not match its current state")
                 shipped += wire
                 for (parent in wire.parents) {
                     if (eventDao.event(parent) != null) {
@@ -316,6 +321,10 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
             external.values.toList(), heads, emptyList())
     }
 
+    /** Defect B: an export that cannot be built as schema 3 fails clearly and changes nothing. */
+    private fun exportRefuse(detail: String): Nothing = throw UserError(
+        "$detail, so a schema-3 export cannot be created. No export was created. Nothing was changed.")
+
     private suspend fun loadWireEvent(eventId: String): WireEvent? {
         val eventDao = db.syncEventDao()
         val row = eventDao.event(eventId) ?: return null
@@ -327,8 +336,11 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
     }
 
     /**
-     * F6/D4-5: a workspace whose full history would exceed the codec limits fails safely —
-     * nothing is truncated, nothing is changed — and points at the compatibility export.
+     * F6/D4-5, revised 2026-12-23 (defect B): a workspace whose full history would exceed
+     * the codec limits fails safely — nothing is truncated, nothing is changed, no file is
+     * produced. The old "export the compatibility package" instruction is gone with the
+     * legacy export; there is no smaller export format and no history compaction, so the
+     * error states exactly that.
      */
     private fun checkGraphCapacity(pkg: SyncPackage) {
         val graph = pkg.eventGraph ?: return
@@ -336,16 +348,15 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
         if (graph.events.size > SYNC_V3_MAX_EVENTS || edges > SYNC_V3_MAX_EDGES) {
             throw UserError("This workspace's full sync history (${graph.events.size} events, " +
                 "$edges edges) exceeds the safe package limits ($SYNC_V3_MAX_EVENTS events, " +
-                "$SYNC_V3_MAX_EDGES edges). Nothing was changed. " +
-                "Export the compatibility (legacy) package instead.")
+                "$SYNC_V3_MAX_EDGES edges). No export was created. Nothing was changed. " +
+                "This version ships no smaller export format.")
         }
         try {
             SyncPackageCodec.validate(pkg)
             SyncPackageCodec.encode(pkg)
         } catch (e: SyncRejectException) {
             throw UserError("This workspace's full sync history could not be packaged " +
-                "(${e.message ?: "it is too large"}). Nothing was changed. " +
-                "Export the compatibility (legacy) package instead.")
+                "(${e.message ?: "it is too large"}). No export was created. Nothing was changed.")
         }
     }
 

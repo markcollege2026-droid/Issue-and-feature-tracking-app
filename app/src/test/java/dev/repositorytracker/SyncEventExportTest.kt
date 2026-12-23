@@ -344,6 +344,108 @@ class SyncEventExportTest {
         }
     }
 
+    // ------------------------------------------ defect B: export fails clearly, never schema 2
+
+    @Test fun ex13FaultedSealRefusesExportWithClearError() = runBlocking {
+        seedCategory("ex13-cat", "One")
+        val dao = db.syncEventDao()
+        val seal = dao.alignment(USER, REPO, SYNC_CATEGORY, "ex13-cat")!!
+        dao.upsertAlignment(seal.copy(reason = "unrecordable: injected for the export test"))
+        val eventsBefore = eventCount()
+        val error = assertThrows(UserError::class.java) { runBlocking { sync.exportPackage(USER) } }
+        assertTrue("${error.message}", error.message!!.contains("sync seal is missing or damaged"))
+        assertTrue("${error.message}", error.message!!.contains("No export was created"))
+        assertTrue("${error.message}", error.message!!.contains("Nothing was changed"))
+        assertEquals("no events written", eventsBefore, eventCount())
+        assertEquals("seal untouched", "unrecordable: injected for the export test",
+            dao.alignment(USER, REPO, SYNC_CATEGORY, "ex13-cat")!!.reason)
+        assertEquals("the record row is untouched", "One",
+            db.syncDao().categoryById("ex13-cat")?.name)
+    }
+
+    @Test fun ex14MalformedFrontierRefusesExportWithClearError() = runBlocking {
+        seedCategory("ex14-cat", "One")
+        val dao = db.syncEventDao()
+        val seal = dao.alignment(USER, REPO, SYNC_CATEGORY, "ex14-cat")!!
+        dao.upsertAlignment(seal.copy(expectedHeads = "{not-json"))
+        val eventsBefore = eventCount()
+        val error = assertThrows(UserError::class.java) { runBlocking { sync.exportPackage(USER) } }
+        assertTrue("${error.message}", error.message!!.contains("frontier is malformed"))
+        assertTrue("${error.message}", error.message!!.contains("No export was created"))
+        assertEquals(eventsBefore, eventCount())
+        assertEquals("{not-json",
+            dao.alignment(USER, REPO, SYNC_CATEGORY, "ex14-cat")!!.expectedHeads)
+    }
+
+    @Test fun ex15FrontierDriftRefusesExportWithClearError() = runBlocking {
+        seedCategory("ex15-cat", "One")
+        val dao = db.syncEventDao()
+        val seal = dao.alignment(USER, REPO, SYNC_CATEGORY, "ex15-cat")!!
+        val logical = seal.logicalId!!
+        val source = WireSource(USER, REPO, SYNC_CATEGORY, "ex15-cat")
+        val payload = payloadJsonOf(SYNC_CATEGORY, canonicalPayloadJson(SYNC_CATEGORY,
+            Category(id = "ex15-cat", userId = USER, repoId = REPO, name = "One",
+                nameKey = "$ADD:${categoryKey("One")}")))
+        val wire = WireEvent("ex15-child", source, logical, "edit", listOf(seal.eventId!!),
+            false, payload, SyncPackageV3Codec.payloadHash(payload), "device", 1_000, false)
+        val stored = StoredWireEventCodec.store(wire)
+        dao.insertEvent(stored.row)
+        stored.parents.forEach { dao.insertEventParent(it) }
+        // Heads move without the seal: the drift class (no record-table write, no journal).
+        dao.insertEventHead(SyncEventHeadRow(USER, REPO, SYNC_CATEGORY, logical, "ex15-child"))
+        val eventsBefore = eventCount()
+        val error = assertThrows(UserError::class.java) { runBlocking { sync.exportPackage(USER) } }
+        assertTrue("${error.message}", error.message!!.contains("no longer match its seal"))
+        assertTrue("${error.message}", error.message!!.contains("No export was created"))
+        assertEquals(eventsBefore, eventCount())
+        assertEquals(setOf(seal.eventId, "ex15-child"),
+            dao.heads(USER, REPO, SYNC_CATEGORY, logical).map { it.eventId }.toSet())
+    }
+
+    @Test fun ex16MissingEventRefusesExportWithClearError() = runBlocking {
+        seedCategory("ex16-cat", "One")
+        val dao = db.syncEventDao()
+        val seal = dao.alignment(USER, REPO, SYNC_CATEGORY, "ex16-cat")!!
+        // Remove the shown event while the seal and heads still name it.
+        db.openHelper.writableDatabase.apply {
+            execSQL("DELETE FROM sync_event_parents WHERE eventId = '${seal.eventId}' OR parentEventId = '${seal.eventId}'")
+            execSQL("DELETE FROM sync_events WHERE eventId = '${seal.eventId}'")
+        }
+        val error = assertThrows(UserError::class.java) { runBlocking { sync.exportPackage(USER) } }
+        assertTrue("${error.message}", error.message!!.contains("missing a referenced event"))
+        assertTrue("${error.message}", error.message!!.contains("No export was created"))
+        assertNull(dao.event(seal.eventId))
+        assertEquals(setOf(seal.eventId),
+            dao.heads(USER, REPO, SYNC_CATEGORY, seal.logicalId!!).map { it.eventId }.toSet())
+    }
+
+    @Test fun ex17EnvelopeGraphDisagreementRefusesExportWithClearError() = runBlocking {
+        seedCategory("ex17-cat", "One")
+        val dao = db.syncEventDao()
+        val seal = dao.alignment(USER, REPO, SYNC_CATEGORY, "ex17-cat")!!
+        val logical = seal.logicalId!!
+        val source = WireSource(USER, REPO, SYNC_CATEGORY, "ex17-cat")
+        // Point the seal at a valid event whose payload is not the record's current state.
+        val other = Category(id = "ex17-cat", userId = USER, repoId = REPO, name = "Two",
+            nameKey = "$ADD:${categoryKey("Two")}")
+        val payload = payloadJsonOf(SYNC_CATEGORY, canonicalPayloadJson(SYNC_CATEGORY, other))
+        val wire = WireEvent("ex17-foreign", source, logical, "edit", listOf(seal.eventId!!),
+            false, payload, SyncPackageV3Codec.payloadHash(payload), "device", 1_000, false)
+        val stored = StoredWireEventCodec.store(wire)
+        dao.insertEvent(stored.row)
+        stored.parents.forEach { dao.insertEventParent(it) }
+        dao.deleteHead(USER, REPO, SYNC_CATEGORY, logical, seal.eventId!!)
+        dao.insertEventHead(SyncEventHeadRow(USER, REPO, SYNC_CATEGORY, logical, "ex17-foreign"))
+        dao.upsertAlignment(seal.copy(eventId = "ex17-foreign",
+            expectedHeads = encodeExpectedHeads(setOf("ex17-foreign"))))
+        val eventsBefore = eventCount()
+        val error = assertThrows(UserError::class.java) { runBlocking { sync.exportPackage(USER) } }
+        assertTrue("${error.message}", error.message!!.contains("does not match its current state"))
+        assertTrue("${error.message}", error.message!!.contains("No export was created"))
+        assertEquals(eventsBefore, eventCount())
+        assertEquals("One", db.syncDao().categoryById("ex17-cat")?.name)
+    }
+
     // ---------------------------------------------------------------- EX1–EX9
 
     @Test fun ex1DefaultExportCarriesTheEventGraphAsASchema3File() = runBlocking {
@@ -427,10 +529,13 @@ class SyncEventExportTest {
             sync.exportPackage(USER)
             fail("expected the over-limit export to refuse; export gate: ${diagnose(sync.exportPackage(USER))}")
         } catch (e: UserError) {
-            assertTrue("message points at the legacy export: ${e.message}",
-                e.message!!.contains("legacy"))
+            // Defect B/C: honest over-limit error — no legacy-export instruction.
+            assertTrue("message states no export was created: ${e.message}",
+                e.message!!.contains("No export was created"))
             assertTrue("message states nothing changed: ${e.message}",
                 e.message!!.contains("Nothing was changed"))
+            assertFalse("no legacy instruction: ${e.message}",
+                e.message!!.contains("legacy"))
         }
         assertEquals("the refused export changed no events", before, eventCount())
         assertEquals("the refused export changed no rows", featureBefore, db.dao().feature("ex7-chain"))
