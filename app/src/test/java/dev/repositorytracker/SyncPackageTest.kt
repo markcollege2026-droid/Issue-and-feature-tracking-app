@@ -33,10 +33,23 @@ class SyncPackageTest {
         }
     }
 
-    @Test fun validPackageRoundTrips() {
-        val decoded = SyncPackageCodec.decode(SyncPackageCodec.encode(pkg(listOf(envelope(SYNC_CATEGORY, category.id, categoryJson)))))
-        assertEquals(1, decoded.records.size)
-        assertEquals(category.id, decoded.records.single().recordId)
+    /** The content rules stay enforced on the in-memory carrier even though files are schema-3. */
+    private fun rejectsValidate(p: SyncPackage) {
+        try {
+            SyncPackageCodec.validate(p)
+            fail("Expected validation rejection")
+        } catch (_: SyncRejectException) {
+        }
+    }
+
+    @Test fun schemaOneContentIsValidatedButSchemaOneFilesAreRejected() {
+        // Owner policy 2026-12-23 (defect C): schema 3 is the only file format. The content
+        // rules still apply to the in-memory package the validator sees.
+        val p = pkg(listOf(envelope(SYNC_CATEGORY, category.id, categoryJson)))
+        SyncPackageCodec.validate(p)
+        assertEquals(1, p.records.size)
+        assertEquals(category.id, p.records.single().recordId)
+        rejects(SyncPackageCodec.encode(p))
     }
 
     @Test fun credentialShapedNotesAreRejectedOnExportValidationAsWellAsImport() {
@@ -82,17 +95,21 @@ class SyncPackageTest {
             envelope(SYNC_FEATURE, removalFeature.id, featurePayloadJson(removalFeature))
         )
 
-        // Encoding is serialization only; decode exercises the production package validator.
-        val decoded = SyncPackageCodec.decode(SyncPackageCodec.encode(pkg(records)))
-        assertEquals(ADD, decoded.records.first { it.recordId == category.id }.let { decodeCategoryPayload(it.payload!!).type })
-        assertEquals(REMOVE, decoded.records.first { it.recordId == removalCategory.id }.let { decodeCategoryPayload(it.payload!!).type })
-        assertEquals(ADD, decoded.records.first { it.recordId == feature.id }.let { decodeFeaturePayload(it.payload!!).type })
-        assertEquals(REMOVE, decoded.records.first { it.recordId == removalFeature.id }.let { decodeFeaturePayload(it.payload!!).type })
-        assertEquals(1, decoded.schemaVersion) // Existing schema-1 packages remain valid.
+        // The production package validator still accepts these types in memory; the schema-1
+        // FILE they would serialize to is rejected (defect C).
+        val p = pkg(records)
+        SyncPackageCodec.validate(p)
+        assertEquals(ADD, p.records.first { it.recordId == category.id }.let { decodeCategoryPayload(it.payload!!).type })
+        assertEquals(REMOVE, p.records.first { it.recordId == removalCategory.id }.let { decodeCategoryPayload(it.payload!!).type })
+        assertEquals(ADD, p.records.first { it.recordId == feature.id }.let { decodeFeaturePayload(it.payload!!).type })
+        assertEquals(REMOVE, p.records.first { it.recordId == removalFeature.id }.let { decodeFeaturePayload(it.payload!!).type })
+        assertEquals(1, p.schemaVersion)
+        rejects(SyncPackageCodec.encode(p))
     }
 
     @Test fun malformedCategoryTypeAndNameKeysAreRejectedDuringDecode() {
         val wrongPrefix = category.copy(nameKey = "$REMOVE:${categoryKey(category.name)}")
+        rejectsValidate(pkg(listOf(envelope(SYNC_CATEGORY, wrongPrefix.id, categoryPayloadJson(wrongPrefix)))))
         rejects(SyncPackageCodec.encode(pkg(listOf(
             envelope(SYNC_CATEGORY, wrongPrefix.id, categoryPayloadJson(wrongPrefix))
         ))))
@@ -171,8 +188,9 @@ class SyncPackageTest {
             baseHash = v0, previousHash = v1, previousRevision = 2).copy(
             schemaVersion = 2, ancestorHashes = listOf(v1, v0))
         val v2Package = pkg(listOf(v2), schemaVersion = 2)
-        assertEquals(listOf(v1, v0), SyncPackageCodec.decode(SyncPackageCodec.encode(v2Package))
-            .records.single().ancestorHashes)
+        SyncPackageCodec.validate(v2Package)
+        assertEquals(listOf(v1, v0), v2Package.records.single().ancestorHashes)
+        rejects(SyncPackageCodec.encode(v2Package))
 
         // A full bounded list may legitimately have pruned a valid, older common base. Keep the
         // base field, but do not require the old hash to survive in the ancestry array.
@@ -182,29 +200,34 @@ class SyncPackageTest {
         val boundaryEnvelope = v2.copy(baseHash = prunedBaseHash,
             previousHash = fullHistory.first(), ancestorHashes = fullHistory)
         val boundaryPackage = pkg(listOf(boundaryEnvelope), schemaVersion = 2)
-        val decodedBoundary = SyncPackageCodec.decode(SyncPackageCodec.encode(boundaryPackage))
-        assertEquals(2, decodedBoundary.schemaVersion)
-        assertEquals(SYNC_MAX_ANCESTORS_PER_RECORD, decodedBoundary.records.single().ancestorHashes.size)
-        assertEquals(prunedBaseHash, decodedBoundary.records.single().baseHash)
-        assertTrue(prunedBaseHash !in decodedBoundary.records.single().ancestorHashes)
+        SyncPackageCodec.validate(boundaryPackage)
+        assertEquals(2, boundaryPackage.schemaVersion)
+        assertEquals(SYNC_MAX_ANCESTORS_PER_RECORD, boundaryPackage.records.single().ancestorHashes.size)
+        assertEquals(prunedBaseHash, boundaryPackage.records.single().baseHash)
+        assertTrue(prunedBaseHash !in boundaryPackage.records.single().ancestorHashes)
+        rejectsValidate(pkg(listOf(boundaryEnvelope.copy(baseHash = "g".repeat(64))), schemaVersion = 2))
         rejects(SyncPackageCodec.encode(pkg(listOf(boundaryEnvelope.copy(baseHash = "g".repeat(64))), schemaVersion = 2)))
 
         // Without a full history window, omission of the separately recorded base is malformed.
-        rejects(SyncPackageCodec.encode(pkg(listOf(v2.copy(ancestorHashes = listOf(v1))), schemaVersion = 2)))
+        rejectsValidate(pkg(listOf(v2.copy(ancestorHashes = listOf(v1))), schemaVersion = 2))
 
         // A v1 package may omit retained history, but may not smuggle v2 lineage fields under
         // the old schema number: old previousHash/baseHash keep their existing immediate meaning.
         val old = envelope(SYNC_CATEGORY, category.id, categoryJson)
         val oldPkg = pkg(listOf(old), schemaVersion = 1)
-        assertEquals(1, SyncPackageCodec.decode(SyncPackageCodec.encode(oldPkg)).schemaVersion)
+        SyncPackageCodec.validate(oldPkg)
+        assertEquals(1, oldPkg.schemaVersion)
+        // Every schema-1/2 file is rejected outright, whatever its content (defect C)…
+        rejects(SyncPackageCodec.encode(oldPkg))
+        // …while the content rules stay enforced on the in-memory packages the validator sees.
         val forgedV1 = old.copy(ancestorHashes = listOf(v0))
-        rejects(SyncPackageCodec.encode(pkg(listOf(forgedV1), schemaVersion = 1)))
-        rejects(SyncPackageCodec.encode(pkg(listOf(v2.copy(ancestorHashes = listOf(v1, v1, v0))), schemaVersion = 2)))
-        rejects(SyncPackageCodec.encode(pkg(listOf(v2.copy(ancestorHashes = listOf("bad", v1, v0))), schemaVersion = 2)))
-        rejects(SyncPackageCodec.encode(pkg(listOf(v2.copy(ancestorHashes = listOf(v0))), schemaVersion = 2)))
+        rejectsValidate(pkg(listOf(forgedV1), schemaVersion = 1))
+        rejectsValidate(pkg(listOf(v2.copy(ancestorHashes = listOf(v1, v1, v0))), schemaVersion = 2))
+        rejectsValidate(pkg(listOf(v2.copy(ancestorHashes = listOf("bad", v1, v0))), schemaVersion = 2))
+        rejectsValidate(pkg(listOf(v2.copy(ancestorHashes = listOf(v0))), schemaVersion = 2))
         val tooLong = (0..SYNC_MAX_ANCESTORS_PER_RECORD).map { it.toString(16).padStart(64, '0') }
-        rejects(SyncPackageCodec.encode(pkg(listOf(v2.copy(previousHash = tooLong.first(), baseHash = tooLong.last(),
-            ancestorHashes = tooLong)), schemaVersion = 2)))
+        rejectsValidate(pkg(listOf(v2.copy(previousHash = tooLong.first(), baseHash = tooLong.last(),
+            ancestorHashes = tooLong)), schemaVersion = 2))
     }
 
     @Test fun inconsistentAncestryIsRejected() {

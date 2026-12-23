@@ -71,10 +71,7 @@ data class WireRepoRef(
 )
 
 sealed class DecodedSyncPackage {
-    /** Legacy hashes are retained as data, never converted into proven event ancestry. */
-    data class Legacy(val value: SyncPackage) : DecodedSyncPackage() {
-        val eventAncestryKnown: Boolean get() = false
-    }
+    /** Schema-3 documents only: schema-1/2 files are rejected as of 2026-12-23 (defect C). */
     data class Events(val value: SyncPackageV3) : DecodedSyncPackage()
 }
 
@@ -142,7 +139,8 @@ object SyncPackageV3Codec {
         val version = (header["schemaVersion"] as? JsonPrimitive)?.content?.toIntOrNull()
             ?: reject("This sync package has no valid schema version.")
         return when (version) {
-            1, 2 -> DecodedSyncPackage.Legacy(SyncPackageCodec.decode(text))
+            // Owner policy 2026-12-23 (defect C): no legacy decoding branch exists.
+            1, 2 -> reject(SYNC_LEGACY_FORMAT_REJECTED)
             3 -> DecodedSyncPackage.Events(decode(text))
             else -> reject("Unsupported sync package version. Update Repo Ledger before importing.")
         }

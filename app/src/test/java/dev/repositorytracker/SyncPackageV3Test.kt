@@ -158,7 +158,8 @@ class SyncPackageV3Test {
         rejects(pkg().copy(repositories = listOf(WireRepoRef(0, "team", "test", ""))))
         rejects(pkg().copy(repositories = listOf(WireRepoRef(42, "x".repeat(SYNC_MAX_TEXT + 1), "test", ""))))
         rejects(pkg(heads = listOf(WireHead("wrong", "one"))))
-        assertThrows(SyncRejectException::class.java) { SyncPackageCodec.decode(encoded) }
+        // Defect C: the legacy codec's decode entry now reads schema-3 files itself.
+        assertNotNull(SyncPackageCodec.decode(encoded).eventGraph)
         // Defect A: repository metadata is mandatory on the wire — a document that omits a
         // field is malformed and is rejected by the real file decoder without any writes.
         val missingName = encoded.replaceFirst("\"name\":\"test\",", "")
@@ -273,14 +274,15 @@ class SyncPackageV3Test {
         assertTrue(error.message!!.contains("credentials"))
     }
 
-    @Test fun legacyVersionsDecodeWithoutFabricatingEventAncestry() {
+    @Test fun legacySchemaOneAndTwoFilesAreRejectedByEveryDecoder() {
+        // Owner policy 2026-12-23 (defect C): schema 3 is the only supported file format.
         for (version in listOf(1, 2)) {
             val old = SyncPackage(SYNC_FORMAT, "package-$version", version, 1, "device", 10)
-            val result = SyncPackageV3Codec.decodeAny(SyncPackageCodec.encode(old).toByteArray())
-            assertTrue(result is DecodedSyncPackage.Legacy)
-            result as DecodedSyncPackage.Legacy
-            assertEquals(old, result.value)
-            assertFalse(result.eventAncestryKnown)
+            val bytes = SyncPackageCodec.encode(old).toByteArray()
+            assertThrows(SyncRejectException::class.java) { SyncPackageV3Codec.decodeAny(bytes) }
+            assertThrows(SyncRejectException::class.java) { SyncPackageCodec.decodeBytes(bytes) }
+            assertThrows(SyncRejectException::class.java) {
+                SyncPackageCodec.decode(String(bytes, Charsets.UTF_8)) }
         }
         val oldPayload = CategoryPayload("cat", 10, 42, "Timers", "Add:timers", ADD, 1, 2)
         val payloadJson = categoryPayloadJson(oldPayload)
@@ -290,10 +292,11 @@ class SyncPackageV3Test {
             previousHash = ancestor, previousRevision = 1, ancestorHashes = listOf(ancestor))
         val oldPackage = SyncPackage(SYNC_FORMAT, "legacy-record", 2, 3, "device", 10,
             repositories = listOf(SyncRepoRef(42)), records = listOf(envelope))
-        val decoded = SyncPackageV3Codec.decodeAny(SyncPackageCodec.encode(oldPackage).toByteArray()) as DecodedSyncPackage.Legacy
-        assertEquals(oldPackage, decoded.value)
-        assertEquals(listOf(ancestor), decoded.value.records.single().ancestorHashes)
-        assertFalse(decoded.eventAncestryKnown)
-        assertTrue(SyncPackageV3Codec.decodeAny(SyncPackageV3Codec.encode(pkg()).toByteArray()) is DecodedSyncPackage.Events)
+        val bytes = SyncPackageCodec.encode(oldPackage).toByteArray()
+        assertThrows(SyncRejectException::class.java) { SyncPackageV3Codec.decodeAny(bytes) }
+        assertThrows(SyncRejectException::class.java) { SyncPackageCodec.decodeBytes(bytes) }
+        // The schema-3 dispatch itself is unchanged.
+        assertTrue(SyncPackageV3Codec.decodeAny(SyncPackageV3Codec.encode(pkg()).toByteArray())
+            is DecodedSyncPackage.Events)
     }
 }

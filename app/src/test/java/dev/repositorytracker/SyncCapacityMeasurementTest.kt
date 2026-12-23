@@ -219,10 +219,10 @@ class SyncCapacityMeasurementTest {
             failure.message!!.contains("No export was created") &&
                 failure.message!!.contains("Nothing was changed")
         )
-        val legacy = sync.exportLegacyPackage(USER)
-        assertNull(legacy.eventGraph)
-        assertEquals(500, legacy.records.size)
-        val legacyBytes = SyncPackageCodec.encode(legacy).toByteArray(Charsets.UTF_8).size
-        println("capacity: over-limit export failed safely (${failure.message!!.take(60)}…); legacy export still available ($legacyBytes bytes)")
+        // Defect C: no legacy export exists; the refusal is the whole story. The rows stay
+        // exactly as they were.
+        assertEquals("the refused export changed no rows", 500,
+            db.dao().features(USER).first().size)
+        println("capacity: over-limit export failed safely (${failure.message!!.take(80)}…); no export was created")
     }
 }

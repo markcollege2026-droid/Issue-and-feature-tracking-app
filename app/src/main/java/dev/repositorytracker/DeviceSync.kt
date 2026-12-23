@@ -175,24 +175,13 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
         if (userId <= 0) throw UserError("Connect a GitHub account before exporting a sync package. The sample workspace stays on this device.")
         // Baseline first (plan 5.1): a graph needs a sealed frontier for every record.
         return eventRecorder.local(setOf(userId)) {
-            if (db.inTransaction()) buildExportLocked(userId, createdAt, withGraph = true)
-            else db.withTransaction { buildExportLocked(userId, createdAt, withGraph = true) }
+            if (db.inTransaction()) buildExportLocked(userId, createdAt)
+            else db.withTransaction { buildExportLocked(userId, createdAt) }
         }
     }
 
-    /**
-     * Schema-2 compatibility export (D4-1): records and tombstones exactly as Stage 3 built
-     * them — no event graph, so the file stays readable by older installations. This is the
-     * export the over-limit message points at; it succeeds whenever Stage 3's export did.
-     */
-    suspend fun exportLegacyPackage(userId: Long, createdAt: Long = now()): SyncPackage {
-        if (userId <= 0) throw UserError("Connect a GitHub account before exporting a sync package. The sample workspace stays on this device.")
-        return if (db.inTransaction()) buildExportLocked(userId, createdAt, withGraph = false)
-        else db.withTransaction { buildExportLocked(userId, createdAt, withGraph = false) }
-    }
-
     /** Builds the export inside a transaction: its caller's, or one it opens itself. */
-    private suspend fun buildExportLocked(userId: Long, createdAt: Long, withGraph: Boolean): SyncPackage {
+    private suspend fun buildExportLocked(userId: Long, createdAt: Long): SyncPackage {
             val deviceId = recorder.deviceId()
             repairMetasLocked(userId, createdAt)
             val categories = dao.categories(userId).first()
@@ -232,11 +221,7 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
                 repositories,
                 records.sortedWith(compareBy({ it.recordType }, { it.recordId })),
                 tombstones.sortedWith(compareBy({ it.recordType }, { it.recordId })))
-            if (!withGraph) {
-                SyncPackageCodec.validate(base)
-                return base
-            }
-            // Defect B (owner policy 2026-12-23): the default export is a schema-3 package
+            // Defect B (owner policy 2026-12-23): the export is a schema-3 package
             // or it fails with a clear error — never a silent schema-2 fallback, never a
             // partial file or database write.
             val pkg = base.copy(eventGraph = eventGraphLocked(base))
@@ -377,6 +362,7 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
      */
     suspend fun preview(pkg: SyncPackage, targetUserId: Long): MergePlan {
         SyncPackageCodec.validate(pkg)
+        requireSchemaThree(pkg)
         if (pkg.gitHubUserId != targetUserId) {
             throw SyncRejectException("This package belongs to a different GitHub account and cannot be imported into this workspace.")
         }
@@ -397,7 +383,7 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
     }
 
     suspend fun previewJson(text: String, targetUserId: Long): Pair<SyncPackage, MergePlan> {
-        val pkg = SyncPackageCodec.decode(text)
+        val pkg = SyncPackageCodec.decodeBytes(text.toByteArray(Charsets.UTF_8))
         return pkg to preview(pkg, targetUserId)
     }
 
@@ -407,6 +393,7 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
      */
     suspend fun importPackage(pkg: SyncPackage, targetUserId: Long, expectedPlan: MergePlan? = null): ImportSummary {
         SyncPackageCodec.validate(pkg)
+        requireSchemaThree(pkg)
         if (pkg.gitHubUserId != targetUserId) {
             throw SyncRejectException("This package belongs to a different GitHub account and cannot be imported into this workspace.")
         }
@@ -467,15 +454,29 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
     }
 
     suspend fun importJson(text: String, targetUserId: Long): ImportSummary =
-        importPackage(SyncPackageCodec.decode(text), targetUserId)
+        importPackage(SyncPackageCodec.decodeBytes(text.toByteArray(Charsets.UTF_8)), targetUserId)
 
     /** Applies a previously computed plan transactionally. Used by tests to force a rollback. */
-    internal suspend fun applyPlan(pkg: SyncPackage, plan: MergePlan, targetUserId: Long): ImportSummary =
-        db.withTransaction {
+    internal suspend fun applyPlan(pkg: SyncPackage, plan: MergePlan, targetUserId: Long): ImportSummary {
+        requireSchemaThree(pkg)
+        return db.withTransaction {
             eventRecorder.legacy(setOf(targetUserId), "import:${pkg.packageId}", appliedKeysOf(plan, targetUserId)) {
                 applyPlanLocked(pkg, plan, targetUserId, now())
             }
         }
+    }
+
+    /**
+     * Owner policy 2026-12-23 (defect C): only schema-3 packages reach planning or apply —
+     * the in-memory carrier a schema-3 file decodes into (event graph attached, schema-2
+     * carrier number). Schema-1/2 objects passed directly to any import API are rejected
+     * before any transaction, write or plan.
+     */
+    private fun requireSchemaThree(pkg: SyncPackage) {
+        if (pkg.eventGraph == null || pkg.schemaVersion != SYNC_SCHEMA_VERSION) {
+            throw SyncRejectException(SYNC_LEGACY_FORMAT_REJECTED)
+        }
+    }
 
     suspend fun openConflicts(userId: Long): List<SyncConflict> =
         syncDao.conflictList(userId).filter { it.status == SyncConflict.OPEN }

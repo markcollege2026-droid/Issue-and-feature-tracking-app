@@ -415,7 +415,7 @@ class SyncEventExportTest {
         assertTrue("${error.message}", error.message!!.contains("missing a referenced event"))
         assertTrue("${error.message}", error.message!!.contains("No export was created"))
         assertNull(dao.event(seal.eventId))
-        assertEquals(setOf(seal.eventId),
+        assertEquals(setOf(seal.eventId!!),
             dao.heads(USER, REPO, SYNC_CATEGORY, seal.logicalId!!).map { it.eventId }.toSet())
     }
 
@@ -473,17 +473,6 @@ class SyncEventExportTest {
         assertFalse(eventPathUsable(pkg.copy(eventGraph = graph.copy(heads = emptyList()))))
         // Without a graph there is no event path at all.
         assertFalse(eventPathUsable(pkg.copy(eventGraph = null)))
-    }
-
-    @Test fun ex3LegacyExportCarriesNoGraphAndStaysSchema2() = runBlocking {
-        seedCategory("ex3-cat", "One")
-        val legacy = sync.exportLegacyPackage(USER)
-        assertNull(legacy.eventGraph)
-        assertEquals(SYNC_SCHEMA_VERSION, legacy.schemaVersion)
-        assertTrue(legacy.records.isNotEmpty())
-        val text = SyncPackageCodec.encode(legacy)
-        assertTrue(SyncPackageV3Codec.decodeAny(text.toByteArray()) is DecodedSyncPackage.Legacy)
-        assertTrue(SyncPackageCodec.decode(text).eventGraph == null)
     }
 
     @Test fun ex4Schema3RoundTripIsCanonicalAndStable() = runBlocking {
@@ -555,22 +544,6 @@ class SyncEventExportTest {
         val decoded = SyncPackageCodec.decodeBytes(SyncPackageCodec.encode(pkg).toByteArray())
         assertEquals(200, decoded.eventGraph!!.events.count { it.source.sourceId == "ex8-chain" })
         assertTrue(eventPathUsable(decoded))
-    }
-
-    @Test fun ex9LegacyExportStillWorksWhenSchema3IsRefused() = runBlocking {
-        seedFeatureChain("ex9-chain", edits = 119, notes = "x".repeat(160_000))
-        try {
-            sync.exportPackage(USER)
-            fail("expected the over-limit export to refuse; export gate: ${diagnose(sync.exportPackage(USER))}")
-        } catch (e: UserError) {
-            // The compatibility export is the documented escape hatch (D4-5).
-        }
-        val legacy = sync.exportLegacyPackage(USER)
-        assertNull(legacy.eventGraph)
-        assertTrue(legacy.records.any { it.recordId == "ex9-chain" })
-        assertTrue(legacy.records.any { it.recordId == "cat-1" })
-        assertTrue(SyncPackageV3Codec.decodeAny(SyncPackageCodec.encode(legacy).toByteArray())
-            is DecodedSyncPackage.Legacy)
     }
 
     companion object {

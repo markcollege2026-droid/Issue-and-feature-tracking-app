@@ -1,12 +1,16 @@
 # Device sync: manual workspace transfer between Android devices
 
-> **Status:** The default exchange is the schema-3 event package (Stage 4): both devices exchange
-> the recorded event graph, so ancestry is proven, equal states join their histories, and
-> concurrent or unknown versions become explicit conflicts instead of timestamp guesses. The older
-> schema-2 content-hash exchange is still accepted on import and still available as an explicit
-> **legacy export** for older installations; across that legacy path, repeated content (X → Y → X),
-> deletion/restoration and remapped histories can still be ambiguous. Do not rely on device sync as
-> a backup. Keep independent copies of important data.
+> **Status (owner decision, 2026-12-23):** The only supported exchange is the schema-3 event
+> package: both devices exchange the recorded event graph, so ancestry is proven, equal states
+> join their histories, and concurrent or unknown versions become explicit conflicts instead of
+> timestamp guesses. Schema-1/2 files and in-memory packages are rejected with a clear error and
+> no writes, the explicit legacy export no longer exists, and the default export never silently
+> downgrades to schema 2 — if a schema-3 package cannot be built safely (damaged seal, malformed
+> or drifted frontier, missing event, envelope/graph disagreement, or over the safe limits) the
+> export fails with an actionable error and no file is produced. There is no previous-version
+> migration and no history compaction: an over-limit workspace simply cannot export until its
+> history fits the safe limits. Do not rely on device sync as a backup. Keep independent copies of
+> important data.
 
 ## Stage 3: local event history (shipped)
 
@@ -124,18 +128,21 @@ scoped GitHub issue ID; schema-2 remapped ancestry has known limitations. A pack
 new live record and an older tombstone with the same natural key. Older schema-2 installations
 reject such files as conflicting; upgrade the receiving installation before importing them.
 
-## Package formats: schema 3 (default), schema 2 (legacy export), schema 1/2 (accepted on import)
+## Package formats: schema 3 only (schema-1/2 rejected since 2026-12-23)
 
-The **default export** is schema 3: the schema-2 record and tombstone envelopes shown below plus
-the full event graph (events with parents and payload hashes, declared heads, and explicit
-external boundary references). See `docs/sync-package-v3.md` for the codec contract and its
-limits. The **legacy export** writes schema 2 exactly as documented below, without the event
-graph, for older installations; it is also the export the over-limit rejection message points at.
-Imports accept schema 3, schema 2 and schema 1. Schema-1/2 content keeps its original hash-based
-merge semantics and becomes unknown-ancestry boundary history in the event graph.
+The **only export** is schema 3: the record and tombstone envelopes shown below (as the in-memory
+carrier) plus the full event graph (events with parents and payload hashes, declared heads, and
+explicit external boundary references), with every declared repository's owner, name and URL
+carried in the file itself so a fresh importing device creates a populated repository placeholder.
+See `docs/sync-package-v3.md` for the codec contract and its limits. There is no legacy export:
+`exportLegacyPackage` was removed with the 2026-12-23 compatibility policy. Imports accept
+schema 3 only — a schema-1/2 file is rejected during decoding before any parse side effect, and a
+schema-1/2 package object passed to `preview`/`importPackage` is rejected before any transaction;
+both paths write nothing (no rows, events, heads, seals, conflicts or import receipts). A schema-3
+file that cannot be decoded or validated is likewise rejected with no writes.
 
-The schema-2 envelope shape (legacy export and accepted imports), UTF-8 JSON, currently limited
-to 16 MB and 100,000 envelopes:
+The schema-2 envelope shape (retained as the in-memory carrier and digest format; no file is
+written in this shape anymore), UTF-8 JSON, currently limited to 16 MB and 100,000 envelopes:
 
 ```json
 {
@@ -202,7 +209,7 @@ hashes and recorded bases. Timestamps alone never decide anything:
 | Record unknown locally | Added with its original ID and relationships |
 | Identical content | Skipped (idempotent) |
 | Concurrent versions with the same payload and the same live/deleted state | The histories join without a conflict (schema 3; requires both to match — payload **and** deleted flag) |
-| One side's content hash appears in retained ancestry | Legacy schema-2 path only: the planner uses this as ancestry evidence; repeated content can make the result ambiguous |
+| One side's content hash appears in retained ancestry | Not reachable from any supported import (schema-1/2 rejected 2026-12-23); the hash planner remains only as the in-memory consistency fallback for hand-built packages, where repeated content can still be ambiguous |
 | A package's ancestry does not establish a relationship | It is not assumed to be older or newer; if both sides may have changed, both versions are preserved as a conflict |
 | Only one side changed since the common version | That change is applied |
 | Both sides changed since the common version | Conflict; both versions preserved, nothing overwritten |
@@ -228,10 +235,11 @@ Rules and safeguards:
   Device sync** with **Keep this device's** or **Use imported**. The losing version stays in the
   resolved conflict row. On the schema-3 path, resolution writes a resolve event whose parents are
   exactly the two reviewed heads and the chosen state becomes the record's new head, so the
-  decision propagates by fast-forward on the next exchange; on the legacy path, resolution creates
-  a fresh revision based on the other version.
-- On the legacy schema-2 path, each envelope carries the retained ancestor hashes for its record
-  lineage, plus the existing immediate predecessor fields. Records and tombstones retain at most 128 ancestor hashes
+  decision propagates by fast-forward on the next exchange; the hash-planner fallback (reachable
+  only for hand-built in-memory packages, not for any file) still resolves by fresh revision.
+- The in-memory carrier's envelopes carry retained ancestor hashes for their record
+  lineage, plus the existing immediate predecessor fields (no file carries them anymore).
+  Records and tombstones retain at most 128 ancestor hashes
   (nearest known ancestors first); anything older than that horizon is treated as unknown and may
   require conflict review rather than being guessed. Packages are also bounded by the existing
   16 MiB limit, 100,000-record limit, and a 20,000-total-ancestry-entry budget (schema 3 adds
@@ -240,10 +248,14 @@ Rules and safeguards:
   traversal). Exporting — including
   saving, sharing, cancelling or abandoning a package — never advances a record's common base,
   because creating a file proves nothing about receipt. Bases advance only when a version is
-  successfully imported or a conflict is resolved. The legacy hash-based planner can recognize some delayed distinct-content versions, but
-  repeated content and remapped IDs are ambiguous there; these hashes must not be treated as a
-  general proof of event identity or as a lossless synchronization guarantee. Schema-3 exchange
-  identifies versions by unique event IDs instead.
+  successfully imported or a conflict is resolved. The hash-based planner can recognize some
+  delayed distinct-content versions, but repeated content and remapped IDs are ambiguous there;
+  these hashes must not be treated as a general proof of event identity or as a lossless
+  synchronization guarantee — and since 2026-12-23 no supported import path reaches that planner
+  for a file. Schema-3 exchange identifies versions by unique event IDs instead. History
+  compaction does not exist in this version: an over the safe limit workspace (10,000 events,
+  50,000 edges, 16 MiB) is refused an export with an honest error and no file, and raising the
+  limits or compacting history is an owner decision that has not been taken.
 - Tombstones carry the last genuinely common version as their base, not the version that was
   deleted, and retain the same bounded ancestor history as live records. If the deleter had
   unsynchronized edits, those edits are included in the deleted payload and known lineage; an

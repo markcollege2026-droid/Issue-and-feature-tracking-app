@@ -20,6 +20,15 @@ import java.security.MessageDigest
  */
 const val SYNC_FORMAT = "repo-ledger-sync"
 const val SYNC_SCHEMA_VERSION = 2
+
+/**
+ * Owner policy 2026-12-23 (defect C): schema-1/2 packages — whether they arrive as files or
+ * are built directly against the in-memory import APIs — are rejected with this message and
+ * no writes. Schema 3 is the only supported exchange format; there is no migration path.
+ */
+internal const val SYNC_LEGACY_FORMAT_REJECTED =
+    "This sync package uses an older format (schema-1 or schema-2) that this version of " +
+        "Repo Ledger no longer supports. Nothing was changed."
 const val SYNC_MAX_PACKAGE_BYTES = 16 * 1024 * 1024
 const val SYNC_MAX_RECORDS = 100_000
 const val SYNC_MAX_ANCESTORS_PER_RECORD = 128
@@ -183,12 +192,25 @@ object SyncPackageCodec {
      * Parses and fully validates a package without touching any database. Throws
      * [SyncRejectException] with a user-safe explanation for corrupt, unsupported, mis-scoped or
      * credential-bearing input.
+     *
+     * Owner policy 2026-12-23 (defect C): schema 3 is the only supported file format. A
+     * schema-3 document is read through the event codec, schema-1/2 documents are rejected
+     * here before any parse or write, and only newer schema numbers reach the "update the
+     * app" branch of [validate].
      */
     fun decode(text: String): SyncPackage {
         if (text.toByteArray(Charsets.UTF_8).size > SYNC_MAX_PACKAGE_BYTES) {
             throw SyncRejectException("This sync package is too large to import safely.")
         }
         rejectCredentialMaterial(text)
+        when (rootSchemaVersion(text)) {
+            SYNC_EVENT_SCHEMA_VERSION -> {
+                val pkg = fromEventGraph(SyncPackageV3Codec.decode(text))
+                validate(pkg)
+                return pkg
+            }
+            1, 2 -> throw SyncRejectException(SYNC_LEGACY_FORMAT_REJECTED)
+        }
         val pkg = try {
             syncJson.decodeFromString<SyncPackage>(text)
         } catch (e: Exception) {
@@ -199,23 +221,14 @@ object SyncPackageCodec {
     }
 
     /**
-     * The import entry point: byte size and credential scans first, then schema-3 files are
-     * decoded through the event codec while schema-1/2 files follow [decode] unchanged.
-     * [decode] itself stays the compatibility reader and still rejects newer versions, so
-     * callers that must not silently upgrade keep their guard.
+     * The import entry point: byte size check first, then the full [decode] path, which
+     * dispatches schema-3 files to the event codec and rejects schema-1/2 files outright.
      */
     fun decodeBytes(bytes: ByteArray): SyncPackage {
         if (bytes.size > SYNC_MAX_PACKAGE_BYTES) {
             throw SyncRejectException("This sync package is too large to import safely.")
         }
-        val text = String(bytes, Charsets.UTF_8)
-        rejectCredentialMaterial(text)
-        if (rootSchemaVersion(text) == SYNC_EVENT_SCHEMA_VERSION) {
-            val pkg = fromEventGraph(SyncPackageV3Codec.decode(text))
-            validate(pkg)
-            return pkg
-        }
-        return decode(text)
+        return decode(String(bytes, Charsets.UTF_8))
     }
 
     /**
