@@ -1336,15 +1336,16 @@ class DeviceSyncTest {
         assertEquals("B2", a.dao.feature(feature.id)?.notes)
         assertEquals("B2", c.dao.feature(feature.id)?.notes)
 
-        // Convert a captured package to the supported schema-1 shape: it carries no retained
-        // ancestry list, while the existing v1 immediate predecessor/base fields keep their old
-        // semantics. The receiver's stored v0 lineage recognizes it as stale.
+        // Owner policy 2026-12-23 (defect C): a schema-1-shaped package — even one derived
+        // from a captured schema-3 file — is rejected outright with no writes; it is no longer
+        // merged as stale history. Repeated schema-3 delivery stays idempotent.
         val legacyRecord = v0.records.single { it.recordId == feature.id }.copy(
             schemaVersion = 1, ancestorHashes = emptyList())
         val legacy = v0.copy(packageId = uuid(), schemaVersion = 1, records = listOf(legacyRecord))
-        val result = a.sync.importPackage(legacy, USER)
-        assertEquals(0, result.conflictsCreated)
+        assertThrows(SyncRejectException::class.java) { runBlocking {
+            a.sync.importPackage(legacy, USER) } }
         assertEquals("B2", a.dao.feature(feature.id)?.notes)
+        assertNull("a rejected package records no import", a.db.syncDao().importById(legacy.packageId))
         assertEquals(0, a.sync.importPackage(b2.copy(packageId = uuid()), USER).conflictsCreated)
         assertEquals("B2", a.dao.feature(feature.id)?.notes)
         // Reopen A and C: the converged B2 state, frontiers, seals and import records
@@ -1359,9 +1360,10 @@ class DeviceSyncTest {
                 frontierOf(reopenedA, SYNC_FEATURE, feature.id))
             assertSealAt(reopenedA, SYNC_FEATURE, feature.id, aHead)
             assertNotNull("A's b2 import persists", reopenedA.syncDao().importById(b2.packageId))
-            assertNotNull("A's legacy-shaped import persists", reopenedA.syncDao().importById(legacy.packageId))
-            assertEquals("A recorded b2, the legacy copy and the repeated b2",
-                3, reopenedA.syncDao().imports(USER).size)
+            assertNull("A's rejected legacy-shaped package wrote no import record",
+                reopenedA.syncDao().importById(legacy.packageId))
+            assertEquals("A recorded b2 and the repeated b2 — the rejected legacy copy wrote nothing",
+                2, reopenedA.syncDao().imports(USER).size)
             assertEquals("B2", reopenedC.dao().feature(feature.id)!!.notes)
             assertEquals("C's frontier persists", setOf(cHead),
                 frontierOf(reopenedC, SYNC_FEATURE, feature.id))
@@ -1541,7 +1543,7 @@ class DeviceSyncTest {
         val aEvent = a.db.syncEventDao().event(aFrontier.single().eventId)!!
         assertEquals("create", aEvent.operation)
         assertEquals("a create event starts with no parents",
-            emptyList<String>(), a.db.syncEventDao().parents(aEvent.eventId).map { it.eventId })
+            emptyList<String>(), a.db.syncEventDao().parents(aEvent.eventId).map { it.parentEventId })
         assertFalse("creation seals known ancestry — no baseline needed", aEvent.ancestryUnknown)
         assertNotNull("creation writes a seal", a.db.syncEventDao().alignment(USER, REPO, SYNC_FEATURE, aFeature.id))
         // A second clean start creates its OWN record under its own category: a fresh uuid
@@ -1563,7 +1565,7 @@ class DeviceSyncTest {
             b.db.syncEventDao().sources(USER, REPO, SYNC_FEATURE, aFeature.id).single().logicalId)
             .single().eventId
         assertEquals("the edit is a child of the shared head",
-            listOf(aEvent.eventId), b.db.syncEventDao().parents(bHead).map { it.eventId })
+            listOf(aEvent.eventId), b.db.syncEventDao().parents(bHead).map { it.parentEventId })
         val back = b.exportTo(a)
         assertEquals("no false conflict after shared join", 0, back.conflictsCreated)
         assertEquals("B1", a.dao.feature(aFeature.id)!!.notes)
@@ -1981,7 +1983,9 @@ class DeviceSyncTest {
         assertNotNull("bug sealed", bugSeal)
         assertTrue("bug seal is a head", bugSeal!! in bugHeads.map { it.eventId })
         assertEquals("the incoming unlink head is the only head", 1, bugHeads.size)
-        assertEquals("unlink edit", b.db.syncEventDao().event(bugSeal!!)!!.operation)
+        // The unlink travels as the package's ordinary edit event (the event vocabulary has
+        // no separate "unlink" operation — the unlink is carried in the payload).
+        assertEquals("edit", b.db.syncEventDao().event(bugSeal!!)!!.operation)
         assertNull("bug unlinked", b.dao.bug(linker.id)!!.linkedItemId)
         assertNotNull("import recorded", b.db.syncDao().importById(pkg.packageId))
         // §11(8): reopen B and prove the applied deletion, unlink, heads, seals and exact

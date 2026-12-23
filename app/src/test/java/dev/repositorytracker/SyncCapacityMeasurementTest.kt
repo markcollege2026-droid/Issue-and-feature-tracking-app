@@ -211,6 +211,8 @@ class SyncCapacityMeasurementTest {
                     "cap-chain-0-over", encodeExpectedHeads(listOf("cap-chain-0-over")), null)
             )
         }
+        val featuresBefore = db.dao().features(USER).first().size
+        val categoriesBefore = db.dao().categories(USER).first().size
         val failure = org.junit.Assert.assertThrows(Exception::class.java) {
             runBlocking { sync.exportPackage(USER) }
         }
@@ -219,10 +221,12 @@ class SyncCapacityMeasurementTest {
             failure.message!!.contains("No export was created") &&
                 failure.message!!.contains("Nothing was changed")
         )
-        // Defect C: no legacy export exists; the refusal is the whole story. The rows stay
-        // exactly as they were.
-        assertEquals("the refused export changed no rows", 500,
+        // Defect C: no legacy export exists; the refusal is the whole story — the workspace
+        // is exactly as it was before the refused export (seed is 499 features + 1 category).
+        assertEquals("the refused export changed no feature rows", featuresBefore,
             db.dao().features(USER).first().size)
+        assertEquals("the refused export changed no category rows", categoriesBefore,
+            db.dao().categories(USER).first().size)
         println("capacity: over-limit export failed safely (${failure.message!!.take(80)}…); no export was created")
     }
 }
