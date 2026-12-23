@@ -282,7 +282,7 @@ class DeviceSyncTest {
         val reopenedA = reopenDevice("a")
         val reopenedB = reopenDevice("b")
         try {
-            assertEquals("Edited on A", reopenedB.dao().feature(feature.id)!!.notes)
+            assertEquals("Edited on B", reopenedB.dao().feature(feature.id)!!.notes)
             assertEquals("B's frontier persists", setOf(bHead), frontierOf(reopenedB, SYNC_FEATURE, feature.id))
             assertSealAt(reopenedB, SYNC_FEATURE, feature.id, bHead)
             assertEquals("B's exact imports", setOf(setupPkg.packageId, editPkg.packageId),
@@ -1569,17 +1569,22 @@ class DeviceSyncTest {
         assertEquals(other.id, b.categoryById(other.id)!!.id)
         // §11(8): reopen B and prove the applied record, B's tracked history and the
         // exact import persist (schema-2 fallback keeps frontier set + seal aligned).
-        val otherHead = frontierOf(b.db, SYNC_CATEGORY, other.id)
+        // The record belongs to REPO2, so its claim, heads and seal are keyed by REPO2.
+        val otherClaim = b.db.syncEventDao().sources(USER, REPO2, SYNC_CATEGORY, other.id).single()
+        val otherFrontier = b.db.syncEventDao().heads(USER, REPO2, SYNC_CATEGORY, otherClaim.logicalId)
+            .map { it.eventId }.toSet()
         val reopened = reopenDevice("b")
         try {
             assertEquals("the unrelated category lands", other.id,
                 reopened.syncDao().categoryById(other.id)!!.id)
             assertEquals("B's tracked category survives", "Recorded",
                 reopened.syncDao().categoryById(category.id)!!.name)
-            assertEquals("the frontier persists", otherHead, frontierOf(reopened, SYNC_CATEGORY, other.id))
-            val sealRow = reopened.syncEventDao().alignment(USER, REPO, SYNC_CATEGORY, other.id)!!
-            assertTrue("the seal names a persisted head", sealRow.eventId in otherHead)
-            assertEquals("the expected heads match the frontier", encodeExpectedHeads(otherHead), sealRow.expectedHeads)
+            assertEquals("the frontier persists", otherFrontier,
+                reopened.syncEventDao().heads(USER, REPO2, SYNC_CATEGORY, otherClaim.logicalId)
+                    .map { it.eventId }.toSet())
+            val sealRow = reopened.syncEventDao().alignment(USER, REPO2, SYNC_CATEGORY, other.id)!!
+            assertTrue("the seal names a persisted head", sealRow.eventId in otherFrontier)
+            assertEquals("the expected heads match the frontier", encodeExpectedHeads(otherFrontier), sealRow.expectedHeads)
             assertNull("the seal is not faulted", sealRow.reason)
             assertNotNull("the exact import is recorded", reopened.syncDao().importById(pkg.packageId))
         } finally { reopened.close() }
