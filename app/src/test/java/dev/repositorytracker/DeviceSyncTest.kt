@@ -1550,7 +1550,7 @@ class DeviceSyncTest {
         val bFeature = b.addFeature(bCategory, "Shared")
         assertNotEquals("clean starts mint distinct source IDs", aFeature.id, bFeature.id)
         // The only way to put A's record on B is an import — which shares the head.
-        val imported = a.sync.exportTo(b)
+        val imported = a.exportTo(b)
         assertFalse(imported.blocked)
         val bFrontier = b.db.syncEventDao().heads(USER, REPO, SYNC_FEATURE,
             b.db.syncEventDao().sources(USER, REPO, SYNC_FEATURE, aFeature.id).single().logicalId)
@@ -1564,7 +1564,7 @@ class DeviceSyncTest {
             .single().eventId
         assertEquals("the edit is a child of the shared head",
             listOf(aEvent.eventId), b.db.syncEventDao().parents(bHead).map { it.eventId })
-        val back = b.sync.exportTo(a)
+        val back = b.exportTo(a)
         assertEquals("no false conflict after shared join", 0, back.conflictsCreated)
         assertEquals("B1", a.dao.feature(aFeature.id)!!.notes)
         // The only way to produce unrelated parentless baselines for one logical record is a
