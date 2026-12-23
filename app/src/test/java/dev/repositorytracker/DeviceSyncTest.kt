@@ -674,11 +674,11 @@ class DeviceSyncTest {
             val legacyText = SyncPackageCodec.encode(SyncPackage(SYNC_FORMAT, uuid(), version, 1_000,
                 "device-x", USER, listOf(SyncRepoRef(REPO, "team", "test", "")),
                 listOf(SyncEnvelope(version, SYNC_CATEGORY, "legacy-cat-$version", USER, REPO, 1, 0,
-                    null, syncContentHash(categoryPayloadJson(Category("legacy-cat-$version", USER, REPO,
-                        "Old", "$ADD:${categoryKey("Old")}", ADD, 1, 1_000))),
+                    null, syncContentHash(categoryPayloadJson(CategoryPayload("legacy-cat-$version",
+                        USER, REPO, "Old", "$ADD:${categoryKey("Old")}", ADD, 1, 1_000))),
                     1_000, "device-x", payload = payloadJsonOf(SYNC_CATEGORY,
-                        categoryPayloadJson(Category("legacy-cat-$version", USER, REPO, "Old",
-                            "$ADD:${categoryKey("Old")}", ADD, 1, 1_000)))))))
+                        categoryPayloadJson(CategoryPayload("legacy-cat-$version", USER, REPO,
+                            "Old", "$ADD:${categoryKey("Old")}", ADD, 1, 1_000)))))))
             assertThrows(SyncRejectException::class.java) { SyncPackageCodec.decode(legacyText) }
             assertThrows(SyncRejectException::class.java) {
                 SyncPackageCodec.decodeBytes(legacyText.toByteArray()) }
@@ -1526,6 +1526,53 @@ class DeviceSyncTest {
         } finally { reopened.close() }
     }
 
+    @Test fun cleanStartDevicesShareAncestryForOneRecordAndNeverDivergeIntoUnrelatedBaselines() = runBlocking {
+        // Defect D / D4-3 analysis: could two clean-start devices create unrelated parentless
+        // baseline heads for the SAME logical record (the auditor's false-conflict sequence)?
+        // In the supported lifecycle the answer is no, for two reasons this test pins:
+        // 1. every creation goes through the coordinator, which seals a create event with an
+        //    empty parent set (not an unsealed row needing a baseline), and
+        // 2. a second device can only obtain the same source ID by importing, which fast-
+        //    forwards onto the SAME head rather than creating a second parentless baseline.
+        val (aFeature, aCategory) = a.syncedFeature("Shared")
+        val aClaim = a.db.syncEventDao().sources(USER, REPO, SYNC_FEATURE, aFeature.id).single()
+        val aFrontier = a.db.syncEventDao().heads(USER, REPO, SYNC_FEATURE, aClaim.logicalId)
+        assertEquals("the create event is the single sealed head", 1, aFrontier.size)
+        val aEvent = a.db.syncEventDao().event(aFrontier.single().eventId)!!
+        assertEquals("create", aEvent.operation)
+        assertEquals("a create event starts with no parents",
+            emptyList<String>(), a.db.syncEventDao().parents(aEvent.eventId).map { it.eventId })
+        assertFalse("creation seals known ancestry — no baseline needed", aEvent.ancestryUnknown)
+        assertNotNull("creation writes a seal", a.db.syncEventDao().alignment(USER, REPO, SYNC_FEATURE, aFeature.id))
+        // A second clean start creates its OWN record under its own category: a fresh uuid
+        // source ID, so two clean starts never yield two identities for one logical record.
+        val bCategory = b.addCategory("Shared B")
+        val bFeature = b.addFeature(bCategory, "Shared")
+        assertNotEquals("clean starts mint distinct source IDs", aFeature.id, bFeature.id)
+        // The only way to put A's record on B is an import — which shares the head.
+        val imported = a.sync.exportTo(b)
+        assertFalse(imported.blocked)
+        val bFrontier = b.db.syncEventDao().heads(USER, REPO, SYNC_FEATURE,
+            b.db.syncEventDao().sources(USER, REPO, SYNC_FEATURE, aFeature.id).single().logicalId)
+        assertEquals("B fast-forwards onto A's head instead of a second baseline",
+            aEvent.eventId, bFrontier.single().eventId)
+        // The auditor's sequence from there: a one-sided edit on B parents onto the shared
+        // head, so importing it back into A is a fast-forward — no false conflict.
+        b.store.save(b.dao.feature(aFeature.id)!!.copy(notes = "B1"), aCategory.name)
+        val bHead = b.db.syncEventDao().heads(USER, REPO, SYNC_FEATURE,
+            b.db.syncEventDao().sources(USER, REPO, SYNC_FEATURE, aFeature.id).single().logicalId)
+            .single().eventId
+        assertEquals("the edit is a child of the shared head",
+            listOf(aEvent.eventId), b.db.syncEventDao().parents(bHead).map { it.eventId })
+        val back = b.sync.exportTo(a)
+        assertEquals("no false conflict after shared join", 0, back.conflictsCreated)
+        assertEquals("B1", a.dao.feature(aFeature.id)!!.notes)
+        // The only way to produce unrelated parentless baselines for one logical record is a
+        // raw DAO write (test-only; exportPackage refuses such workspaces). The baseline
+        // exclusion tests pin what happens then: an honest boundary/conflict, never a tie-
+        // break or invented ancestry (no timestamp/revision/device-ID/payload tie-break).
+    }
+
     @Test fun unrelatedLegacyRecordCanStillImportWhenAnotherRecordHasEventHistory() = runBlocking {
         val category = b.addCategory("Tracked")
         SyncEventRecorder(b.db).local(setOf(USER)) { b.store.rename(category, "Recorded") }
@@ -1932,7 +1979,7 @@ class DeviceSyncTest {
         val bugHeads = b.db.syncEventDao().heads(USER, REPO, SYNC_BUG, bugClaim.logicalId)
         val bugSeal = b.db.syncEventDao().alignment(USER, REPO, SYNC_BUG, linker.id)!!.eventId
         assertNotNull("bug sealed", bugSeal)
-        assertTrue("bug seal is a head", bugSeal in bugHeads.map { it.eventId })
+        assertTrue("bug seal is a head", bugSeal!! in bugHeads.map { it.eventId })
         assertEquals("the incoming unlink head is the only head", 1, bugHeads.size)
         assertEquals("unlink edit", b.db.syncEventDao().event(bugSeal!!)!!.operation)
         assertNull("bug unlinked", b.dao.bug(linker.id)!!.linkedItemId)

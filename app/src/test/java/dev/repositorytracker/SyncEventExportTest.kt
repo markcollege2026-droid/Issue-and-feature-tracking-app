@@ -414,7 +414,7 @@ class SyncEventExportTest {
         val error = assertThrows(UserError::class.java) { runBlocking { sync.exportPackage(USER) } }
         assertTrue("${error.message}", error.message!!.contains("missing a referenced event"))
         assertTrue("${error.message}", error.message!!.contains("No export was created"))
-        assertNull(dao.event(seal.eventId))
+        assertNull(dao.event(seal.eventId!!))
         assertEquals(setOf(seal.eventId!!),
             dao.heads(USER, REPO, SYNC_CATEGORY, seal.logicalId!!).map { it.eventId }.toSet())
     }
