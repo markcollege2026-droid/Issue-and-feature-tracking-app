@@ -5,6 +5,7 @@ import android.content.Context
 import androidx.room.Room
 import androidx.room.withTransaction
 import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import org.junit.After
@@ -202,7 +203,7 @@ class SyncEventExportTest {
             heads += WireHead(logical, previous!!)
         }
         return SyncPackageV3(SYNC_FORMAT, SYNC_EVENT_SCHEMA_VERSION, "pkg-capacity", "device",
-            10, 5_000L, listOf(WireRepoRef(42, "team", "test")), events, emptyList(), heads, emptyList())
+            10, 5_000L, listOf(WireRepoRef(42, "team", "test", "")), events, emptyList(), heads, emptyList())
     }
 
     private class Measurement(val label: String, val events: Int, val edges: Int,
@@ -274,7 +275,7 @@ class SyncEventExportTest {
             pkg.eventGraph!!.repositories)
         val text = SyncPackageCodec.encode(pkg)
         // The metadata is present in the serialized FILE, not merely in the SyncPackage.
-        val file = SyncPackageV3Codec.decode(text.toByteArray())
+        val file = SyncPackageV3Codec.decodeBytes(text.toByteArray())
         assertEquals(listOf(WireRepoRef(REPO, "team", "test", "https://github.com/team/test")),
             file.repositories)
         val decoded = SyncPackageCodec.decodeBytes(text.toByteArray())
@@ -308,7 +309,7 @@ class SyncEventExportTest {
         seedCategory("ex11-cat-a", "One")
         val pkg = sync.exportPackage(USER)
         val text = SyncPackageCodec.encode(pkg)
-        val file = SyncPackageV3Codec.decode(text.toByteArray())
+        val file = SyncPackageV3Codec.decodeBytes(text.toByteArray())
         assertEquals(listOf(
             WireRepoRef(42, "alpha", "first", "https://github.com/alpha/first"),
             WireRepoRef(43, "beta", "second", "https://github.com/beta/second")),

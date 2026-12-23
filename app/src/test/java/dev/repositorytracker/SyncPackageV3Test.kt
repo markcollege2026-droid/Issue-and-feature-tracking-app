@@ -23,7 +23,7 @@ class SyncPackageV3Test {
     private fun pkg(events: List<WireEvent> = listOf(event("one")),
         external: List<WireExternalEvent> = emptyList(), heads: List<WireHead> = emptyList(),
         decisions: List<WireReconciliation> = emptyList()) = SyncPackageV3(
-        SYNC_FORMAT, 3, "pkg", "device", 10, 100, listOf(WireRepoRef(42, "team", "test")),
+        SYNC_FORMAT, 3, "pkg", "device", 10, 100, listOf(WireRepoRef(42, "team", "test", "")),
         events, external, heads, decisions)
     private fun rejects(p: SyncPackageV3) = assertThrows(SyncRejectException::class.java) { SyncPackageV3Codec.validate(p) }
     private fun rejectsText(t: String) = assertThrows(SyncRejectException::class.java) { SyncPackageV3Codec.decode(t) }
@@ -91,7 +91,7 @@ class SyncPackageV3Test {
         assertEquals(p, SyncPackageV3Codec.decode(SyncPackageV3Codec.encode(p)))
         rejects(pkg(listOf(one), listOf(boundary, boundary)))
         rejects(pkg(listOf(one), listOf(boundary.copy(source = a.copy(repoId = 43)))).copy(
-            repositories = listOf(WireRepoRef(42, "team", "test"), WireRepoRef(43, "other", "repo", ""))))
+            repositories = listOf(WireRepoRef(42, "team", "test", ""), WireRepoRef(43, "other", "repo", ""))))
         rejects(pkg(listOf(event("one")), listOf(boundary)))
     }
 
@@ -102,7 +102,7 @@ class SyncPackageV3Test {
         rejects(pkg(listOf(one.copy(source = a.copy(recordType = "other")))))
         val remote = event("two", source = a.copy(repoId = 43))
         rejects(pkg(listOf(one.copy(operation = "edit", parents = listOf("two")), remote)).copy(
-            repositories = listOf(WireRepoRef(42, "team", "test"), WireRepoRef(43, "other", "repo", ""))))
+            repositories = listOf(WireRepoRef(42, "team", "test", ""), WireRepoRef(43, "other", "repo", ""))))
         rejects(pkg(listOf(one.copy(payload = payload(a.copy(userId = 20)), payloadHash = SyncPackageV3Codec.payloadHash(payload(a.copy(userId = 20)))))))
         val missing = JsonObject(one.payload.filterKeys { it != "name" })
         rejects(pkg(listOf(one.copy(payload = missing, payloadHash = SyncPackageV3Codec.payloadHash(missing)))))
@@ -153,8 +153,8 @@ class SyncPackageV3Test {
         rejectsText(encoded.replace("\"schemaVersion\":3", "\"schemaVersion\":3,\"schemaVersion\":3"))
         rejectsText(encoded.dropLast(1))
         rejects(pkg().copy(packageId = ""))
-        rejects(pkg().copy(repositories = listOf(WireRepoRef(42, "team", "test"), WireRepoRef(42, "other", "repo", ""))))
-        rejects(pkg().copy(repositories = listOf(WireRepoRef(42, "team", "test"), WireRepoRef(41, "a", "b", ""))))
+        rejects(pkg().copy(repositories = listOf(WireRepoRef(42, "team", "test", ""), WireRepoRef(42, "other", "repo", ""))))
+        rejects(pkg().copy(repositories = listOf(WireRepoRef(42, "team", "test", ""), WireRepoRef(41, "a", "b", ""))))
         rejects(pkg().copy(repositories = listOf(WireRepoRef(0, "team", "test", ""))))
         rejects(pkg().copy(repositories = listOf(WireRepoRef(42, "x".repeat(SYNC_MAX_TEXT + 1), "test", ""))))
         rejects(pkg(heads = listOf(WireHead("wrong", "one"))))
