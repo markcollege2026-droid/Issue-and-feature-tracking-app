@@ -171,18 +171,22 @@ fun syncConflictKey(recordType: String, recordId: String, localHash: String, rem
 
 object SyncPackageCodec {
     /**
-     * D4-1: a package that carries its event graph is written as a schema-3 file — the graph
-     * is the wire document, with this package's identity fields authoritative over its own
-     * copy. Without a graph the schema-2 encoding is byte-for-byte what Stage 3 produced.
+     * D4-1: the only file this codec writes is schema 3 — the graph is the wire document,
+     * with this package's identity fields authoritative over its own copy.
+     *
+     * Stage 4 targeted corrections: the former silent schema-2 serialization paths are
+     * removed. A package without a graph, or whose records and graph disagree (a filtered
+     * or reshaped in-memory package), **fails encoding** instead of downgrading, so no
+     * public export path can produce a schema-2 file.
      */
     fun encode(pkg: SyncPackage): String {
-        val graph = pkg.eventGraph ?: return syncJson.encodeToString(pkg)
+        val graph = pkg.eventGraph ?: throw SyncRejectException(
+            "This package carries no event history; only a schema-3 package can be encoded.")
         // Validate first so tampered packages (schema version, duplicate records, content
-        // hashes) fail exactly as schema 2 always did. When records and graph disagree —
-        // a filtered or reshaped in-memory package — keep the records and drop the graph
-        // instead of laundering a graph-only file that silently loses them.
+        // hashes) fail exactly as they always did.
         validate(pkg)
-        if (!eventPathUsable(pkg)) return syncJson.encodeToString(pkg)
+        if (!eventPathUsable(pkg)) throw SyncRejectException(
+            "This package's records and event history disagree; it cannot be encoded as a schema-3 file.")
         return SyncPackageV3Codec.encode(graph.copy(
             packageId = pkg.packageId, sourceDeviceId = pkg.sourceDeviceId,
             gitHubUserId = pkg.gitHubUserId, createdAt = pkg.createdAt))

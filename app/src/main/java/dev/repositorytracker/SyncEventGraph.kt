@@ -152,11 +152,12 @@ internal fun envelopeMatchingHead(
  * The plan section 5.2 gate for taking the event path: the package's records and its graph
  * must describe exactly the same state — the same source sets, and every envelope equal to
  * one of its source's heads (same canonical payload and live/deleted flag). Anything else
- * falls back to the schema-2 planner with byte-identical behaviour.
+ * is rejected by the entry points before any transaction — the schema-2 planner is never
+ * routed (Stage 4 targeted corrections).
  */
 internal fun eventPathUsable(pkg: SyncPackage): Boolean {
-    // I16: schema-1/2 packages keep the legacy planner. Only the schema-2 carrier that a
-    // schema-3 file decodes into may take the event path, even when a graph rides along.
+    // requireSchemaThree rejects schema-1/2 packages earlier; only schema-3
+    // packages carrying an event graph ever reach this predicate.
     if (pkg.schemaVersion != SYNC_SCHEMA_VERSION) return false
     val graph = pkg.eventGraph ?: return false
     val eventsById = graph.events.associateBy { it.eventId }

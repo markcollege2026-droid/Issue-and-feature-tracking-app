@@ -138,7 +138,7 @@ class SyncRecorder(private val db: TrackerDatabase) {
 
 /**
  * Room-bound device synchronization service: export, validated preview, transactional import and
- * conflict resolution. Serialization ([SyncPackageCodec]), planning ([SyncMergePlanner]) and this
+ * conflict resolution. Serialization ([SyncPackageCodec]), event-path planning ([SyncEventMerge]) and this
  * persistence layer are separate so a future Firebase transport can reuse the same package format
  * and merge rules. This service never reads credentials or authentication state; synchronization
  * identity is solely the immutable GitHub user ID and repository IDs carried by the records.
@@ -363,21 +363,17 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
     suspend fun preview(pkg: SyncPackage, targetUserId: Long): MergePlan {
         SyncPackageCodec.validate(pkg)
         requireSchemaThree(pkg)
+        requireEventPathUsable(pkg)
         if (pkg.gitHubUserId != targetUserId) {
             throw SyncRejectException("This package belongs to a different GitHub account and cannot be imported into this workspace.")
         }
-        // §5.1 (I16): only a package whose records and event history agree takes the event
-        // path; anything else keeps the schema-2 planner and its byte-identical behaviour.
-        val eventPath = eventPathUsable(pkg)
-        if (eventPath) validateEventGraphScope(pkg, targetUserId)
+        // Stage 4 targeted corrections: only a package whose records and event history
+        // agree reaches planning; anything else was rejected above, before any transaction.
+        validateEventGraphScope(pkg, targetUserId)
         return db.withTransaction {
             validateExistingImportLocked(pkg, targetUserId)
             validateGlobalOwnershipLocked(pkg)
-            val plan = if (eventPath) {
-                SyncEventMerge.plan(pkg, loadEventViewLocked(pkg, targetUserId))
-            } else {
-                SyncMergePlanner.plan(pkg, loadLocalStateLocked(targetUserId))
-            }
+            val plan = SyncEventMerge.plan(pkg, loadEventViewLocked(pkg, targetUserId))
             fillPreviewTokensLocked(plan, targetUserId)
         }
     }
@@ -394,24 +390,24 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
     suspend fun importPackage(pkg: SyncPackage, targetUserId: Long, expectedPlan: MergePlan? = null): ImportSummary {
         SyncPackageCodec.validate(pkg)
         requireSchemaThree(pkg)
+        requireEventPathUsable(pkg)
         if (pkg.gitHubUserId != targetUserId) {
             throw SyncRejectException("This package belongs to a different GitHub account and cannot be imported into this workspace.")
         }
-        // §5.1 (I16): same gate as preview — a package whose records and event history
-        // disagree keeps the schema-2 path and its byte-identical behaviour.
-        val eventPath = eventPathUsable(pkg)
-        if (eventPath) validateEventGraphScope(pkg, targetUserId)
+        // Stage 4 targeted corrections: same gate as preview — a package whose records and
+        // event history disagree is rejected here, before any transaction. It is never
+        // routed to SyncMergePlanner or any other legacy merge path.
+        validateEventGraphScope(pkg, targetUserId)
         return db.withTransaction {
             val previousImport = validateExistingImportLocked(pkg, targetUserId)
             validateGlobalOwnershipLocked(pkg)
             // Plan before repair, using the same in-memory synthesis as preview. Both steps
             // run in the write transaction, so an approved plan cannot become stale while applied.
-            // The event path plans from causal frontiers; either way the plan is computed
-            // BEFORE the recorder's settle/baseline steps (§5.2 step 4: not even a baseline
-            // may change the plan behind the confirmation).
+            // The plan is computed from causal frontiers BEFORE the recorder's settle/baseline
+            // steps (§5.2 step 4: not even a baseline may change the plan behind the
+            // confirmation).
             val plan = fillPreviewTokensLocked(
-                if (eventPath) SyncEventMerge.plan(pkg, loadEventViewLocked(pkg, targetUserId))
-                else SyncMergePlanner.plan(pkg, loadLocalStateLocked(targetUserId)),
+                SyncEventMerge.plan(pkg, loadEventViewLocked(pkg, targetUserId)),
                 targetUserId)
             if (expectedPlan != null && plan != expectedPlan) throw SyncPreviewChangedException(plan)
             if (previousImport != null || plan.duplicatePackage)
@@ -421,34 +417,23 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
             if (plan.problems.isNotEmpty())
                 return@withTransaction ImportSummary(pkg.packageId, problems = plan.problems.size,
                     skipped = plan.skipped.size, blocked = true)
-            if (eventPath) {
-                // §5.2: ingest the package's own history, apply the plan, move the local
-                // frontiers onto the incoming heads, then — inside the recorder, after its
-                // settle/baseline steps — verify every applied key against its incoming
-                // event and clear its journal (§5.7: applied keys record no boundaries).
-                // The recorder wraps everything in one transaction (I13): any failure rolls
-                // back the ingest, the plan and the frontier move together.
-                val graph = pkg.eventGraph ?: throw SyncRejectException(
-                    "This package's records and event history disagree; it cannot be imported safely.")
-                eventRecorder.eventImport(setOf(targetUserId), "import:${pkg.packageId}",
-                    eventImportProofs(pkg, plan, targetUserId)) {
-                    SyncEventIngest.ingest(db, graph.events,
-                        graph.externalParents.mapTo(mutableSetOf()) { it.eventId })
-                    repairMetasLocked(targetUserId, now())
-                    val summary = applyPlanLocked(pkg, plan, targetUserId, now())
-                    moveFrontiersLocked(pkg, plan, targetUserId)
-                    applyJoinsLocked(plan, now())
-                    summary
-                }
-            } else {
-                // Record history for every changed record through the coordinator: baseline
-                // the old state, apply the merge, then a legacy boundary per changed record
-                // (or a child of the record's own seal when it is unchanged). Nothing here
-                // can refuse: the old guard's refusals were the bug this stage fixes.
-                eventRecorder.legacy(setOf(targetUserId), "import:${pkg.packageId}", appliedKeysOf(plan, targetUserId)) {
-                    repairMetasLocked(targetUserId, now())
-                    applyPlanLocked(pkg, plan, targetUserId, now())
-                }
+            // §5.2: ingest the package's own history, apply the plan, move the local
+            // frontiers onto the incoming heads, then — inside the recorder, after its
+            // settle/baseline steps — verify every applied key against its incoming
+            // event and clear its journal (§5.7: applied keys record no boundaries).
+            // The recorder wraps everything in one transaction (I13): any failure rolls
+            // back the ingest, the plan and the frontier move together.
+            val graph = pkg.eventGraph ?: throw SyncRejectException(
+                "This package's records and event history disagree; it cannot be imported safely.")
+            eventRecorder.eventImport(setOf(targetUserId), "import:${pkg.packageId}",
+                eventImportProofs(pkg, plan, targetUserId)) {
+                SyncEventIngest.ingest(db, graph.events,
+                    graph.externalParents.mapTo(mutableSetOf()) { it.eventId })
+                repairMetasLocked(targetUserId, now())
+                val summary = applyPlanLocked(pkg, plan, targetUserId, now())
+                moveFrontiersLocked(pkg, plan, targetUserId)
+                applyJoinsLocked(plan, now())
+                summary
             }
         }
     }
@@ -459,6 +444,7 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
     /** Applies a previously computed plan transactionally. Used by tests to force a rollback. */
     internal suspend fun applyPlan(pkg: SyncPackage, plan: MergePlan, targetUserId: Long): ImportSummary {
         requireSchemaThree(pkg)
+        requireEventPathUsable(pkg)
         return db.withTransaction {
             eventRecorder.legacy(setOf(targetUserId), "import:${pkg.packageId}", appliedKeysOf(plan, targetUserId)) {
                 applyPlanLocked(pkg, plan, targetUserId, now())
@@ -476,6 +462,17 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
         if (pkg.eventGraph == null || pkg.schemaVersion != SYNC_SCHEMA_VERSION) {
             throw SyncRejectException(SYNC_LEGACY_FORMAT_REJECTED)
         }
+    }
+
+    /**
+     * Stage 4 targeted corrections: a schema-3 package whose records and event graph disagree
+     * (a filtered, reshaped or otherwise unusable event path) is rejected before any
+     * transaction. Reaching this rejection instead of a [MergePlan] proves the legacy
+     * [SyncMergePlanner] was never routed for the package; nothing is written either way.
+     */
+    private fun requireEventPathUsable(pkg: SyncPackage) {
+        if (!eventPathUsable(pkg)) throw SyncRejectException(
+            "This package's records and event history disagree; it cannot be imported safely. Nothing was changed.")
     }
 
     suspend fun openConflicts(userId: Long): List<SyncConflict> =

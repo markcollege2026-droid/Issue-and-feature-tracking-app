@@ -7,8 +7,9 @@ package dev.repositorytracker
  * Pure planning: the caller supplies a read-only [LocalEventView] (local row state, one
  * frontier per package source, and a preloaded [GraphView] over the union of stored and
  * incoming events); nothing here touches the database. Only packages that pass
- * [eventPathUsable] reach this planner — anything else keeps the schema-2 planner and its
- * byte-identical behaviour (section 5.1, I16).
+ * [eventPathUsable] reach this planner — entry points reject anything else before any
+ * transaction, so the schema-2 planner is never routed for imports (Stage 4 targeted
+ * corrections; section 5.1, I16).
  */
 
 /** The stored state one event head represents, for D4-3 equal-state comparison. */
