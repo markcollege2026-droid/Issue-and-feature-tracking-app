@@ -503,9 +503,14 @@ class SyncEventExportTest {
      *  the service exposes exactly two export funnels, both end in the hardened codec. */
     @Test fun ex18PublicExportPathsCannotSerializeSchemaTwo() = runBlocking {
         seedCategory("ex18-cat", "One")
-        // Every public export entry point on the service (name contains "xport").
+        // Every public, non-synthetic method that PRODUCES an export document returns either
+        // SyncPackage or ExportedSyncPackage — exactly these two funnels (state-recording
+        // helpers return Unit; synthetic default-arg bridges are filtered out).
         val exportFunnels = DeviceSyncService::class.java.methods
-            .filter { Modifier.isPublic(it.modifiers) && it.name.contains("xport", ignoreCase = true) }
+            .filter {
+                Modifier.isPublic(it.modifiers) && !it.isSynthetic &&
+                    it.returnType.name.contains("SyncPackage")
+            }
             .map { it.name }.toSet()
         assertEquals(setOf("exportPackage", "createExport"), exportFunnels)
         // Both funnels produce a schema-3 document that carries its event graph.
