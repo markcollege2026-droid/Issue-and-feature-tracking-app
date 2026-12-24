@@ -204,8 +204,22 @@ class DeviceSyncRegressionTest {
         val category = a.category("Timers")
         val feature = a.feature(category)
         val full = a.sync.exportPackage(USER)
-        val featureOnly = full.copy(packageId = uuid(), records = full.records.filter { it.recordId == feature.id })
-        val categoryOnly = full.copy(packageId = uuid(), records = full.records.filter { it.recordId == category.id })
+        // Stage 4 targeted corrections: a partial package must keep its records and its
+        // event graph in step — the entry points reject any package whose sources disagree,
+        // so each partial file carries exactly its own source's heads and events.
+        fun only(recordType: String, recordId: String): SyncPackage {
+            val source = WireSource(USER, REPO, recordType, recordId)
+            val graph = full.eventGraph!!
+            return full.copy(
+                packageId = uuid(),
+                records = full.records.filter { it.recordId == recordId },
+                eventGraph = graph.copy(
+                    heads = graph.heads.filter { head ->
+                        graph.events.first { it.eventId == head.eventId }.source == source },
+                    events = graph.events.filter { it.source == source }))
+        }
+        val featureOnly = only(SYNC_FEATURE, feature.id)
+        val categoryOnly = only(SYNC_CATEGORY, category.id)
         val first = b.sync.importPackage(featureOnly, USER)
         assertTrue(first.problems > 0)
         b.sync.importPackage(categoryOnly, USER)

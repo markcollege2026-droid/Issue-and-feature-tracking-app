@@ -63,9 +63,11 @@ heads) instead of guessing ancestry from content hashes:
   workspace exactly as it was.
 
 Repeated content, deletion/restoration and remapped IDs are unambiguous on this path because
-versions have unique event IDs. The hash-based rules below apply only to hand-built in-memory
-packages that fail the event-path consistency check — no file import reaches them, because
-schema-1/2 files are rejected (see the format section above).
+versions have unique event IDs. The hash-based rules below no longer sit on any import path:
+schema-1/2 files are rejected (see the format section above), and schema-3 packages whose
+records and event graph disagree are rejected by preview/import **before any transaction**
+(Stage 4 targeted corrections) — the hash planner survives only as a directly unit-tested
+library, never as a merge route.
 
 Repo Ledger can exchange locally maintained workspace data between two Android devices without a
 server, an account service or Firebase. You export a checksum-verified sync package on one device,
@@ -212,16 +214,17 @@ written in this shape anymore), UTF-8 JSON, currently limited to 16 MB and 100,0
 ## Merge and conflict rules
 
 Import never wholesale-replaces the receiving workspace. For schema-3 packages the planner
-compares event frontiers and exact event bytes; the content-hash rules apply only to hand-built
-in-memory packages that fail the event-path consistency check (no schema-1/2 file can reach any
-planner). Timestamps alone never decide anything:
+compares event frontiers and exact event bytes; a package that fails the event-path consistency
+check is rejected before any transaction — no legacy merge path is routed for schema-3
+(Stage 4 targeted corrections), and no schema-1/2 file reaches any planner. Timestamps alone
+never decide anything:
 
 | Situation | Result |
 |---|---|
 | Record unknown locally | Added with its original ID and relationships |
 | Identical content | Skipped (idempotent) |
 | Concurrent versions with the same payload and the same live/deleted state | The histories join without a conflict (schema 3; requires both to match — payload **and** deleted flag) |
-| One side's content hash appears in retained ancestry | Not reachable from any supported import (schema-1/2 rejected 2026-12-23); the hash planner remains only as the in-memory consistency fallback for hand-built packages, where repeated content can still be ambiguous |
+| One side's content hash appears in retained ancestry | Not reachable from any import: schema-1/2 files are rejected (2026-12-23) and unusable-graph schema-3 packages are rejected pre-write (Stage 4 targeted corrections); no entry point routes the hash planner |
 | A package's ancestry does not establish a relationship | It is not assumed to be older or newer; if both sides may have changed, both versions are preserved as a conflict |
 | Only one side changed since the common version | That change is applied |
 | Both sides changed since the common version | Conflict; both versions preserved, nothing overwritten |
@@ -247,8 +250,9 @@ Rules and safeguards:
   Device sync** with **Keep this device's** or **Use imported**. The losing version stays in the
   resolved conflict row. On the schema-3 path, resolution writes a resolve event whose parents are
   exactly the two reviewed heads and the chosen state becomes the record's new head, so the
-  decision propagates by fast-forward on the next exchange; the hash-planner fallback (reachable
-  only for hand-built in-memory packages, not for any file) still resolves by fresh revision.
+  decision propagates by fast-forward on the next exchange; the hash-planner fallback sits on no
+  reachable path anymore (unusable packages are rejected before planning, Stage 4 targeted
+  corrections) and survives only in that planner's unit tests.
 - The in-memory carrier's envelopes carry retained ancestor hashes for their record
   lineage, plus the existing immediate predecessor fields (no file carries them anymore).
   Records and tombstones retain at most 128 ancestor hashes

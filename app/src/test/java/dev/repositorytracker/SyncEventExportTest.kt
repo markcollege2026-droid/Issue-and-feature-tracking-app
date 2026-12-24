@@ -524,6 +524,8 @@ class SyncEventExportTest {
         assertThrows(SyncRejectException::class.java) {
             SyncPackageCodec.encode(pkg.copy(records = pkg.records + extra))
         }
+        // Trailing Unit-valued assertion keeps the test method void for JUnit 4.
+        assertEquals("exportPackage stays schema 3", SYNC_SCHEMA_VERSION, pkg.schemaVersion)
     }
 
     @Test fun ex6EmptyWorkspaceExportsAndRoundTrips() = runBlocking {

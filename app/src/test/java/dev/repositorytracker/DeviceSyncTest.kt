@@ -2439,6 +2439,7 @@ class DeviceSyncTest {
         assertNull("no import record", b.db.syncDao().importById(broken.packageId))
         assertNull("no legacy boundary", b.db.syncEventDao().checkpoint(
             USER, REPO, SYNC_FEATURE, feature.id, "import:${broken.packageId}", b.sync.deviceId()))
+        val deviceId = b.sync.deviceId()
         // §11(8): reopen B and prove nothing of the package arrived.
         val reopened = reopenDevice("b")
         try {
@@ -2447,7 +2448,7 @@ class DeviceSyncTest {
                 reopened.syncDao().categoryById(seeded.id)!!.name)
             assertNull("still no import record", reopened.syncDao().importById(broken.packageId))
             assertNull("still no legacy boundary", reopened.syncEventDao().checkpoint(
-                USER, REPO, SYNC_FEATURE, feature.id, "import:${broken.packageId}", b.sync.deviceId()))
+                USER, REPO, SYNC_FEATURE, feature.id, "import:${broken.packageId}", deviceId))
         } finally { reopened.close() }
     }
 
