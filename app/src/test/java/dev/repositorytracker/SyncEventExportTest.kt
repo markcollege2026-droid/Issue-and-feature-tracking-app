@@ -503,13 +503,15 @@ class SyncEventExportTest {
      *  the service exposes exactly two export funnels, both end in the hardened codec. */
     @Test fun ex18PublicExportPathsCannotSerializeSchemaTwo() = runBlocking {
         seedCategory("ex18-cat", "One")
-        // Every public, non-synthetic method that PRODUCES an export document returns either
-        // SyncPackage or ExportedSyncPackage — exactly these two funnels (state-recording
-        // helpers return Unit; synthetic default-arg bridges are filtered out).
+        // Every public, non-synthetic method that SERIALIZES an export is one of these two
+        // funnels. (Suspend functions erase their return type to Object, so match on the
+        // name: synthetic default-arg bridges and access$ helpers are filtered out, and
+        // recordExport only stamps last-export state — it never serializes a package.)
         val exportFunnels = DeviceSyncService::class.java.methods
             .filter {
-                Modifier.isPublic(it.modifiers) && !it.isSynthetic &&
-                    it.returnType.name.contains("SyncPackage")
+                Modifier.isPublic(it.modifiers) && !it.isSynthetic && !it.isBridge &&
+                    !it.name.contains('$') && it.name.contains("xport", ignoreCase = true) &&
+                    it.name != "recordExport"
             }
             .map { it.name }.toSet()
         assertEquals(setOf("exportPackage", "createExport"), exportFunnels)
