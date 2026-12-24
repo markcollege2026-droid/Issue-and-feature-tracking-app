@@ -49,7 +49,7 @@ class SyncPackageTest {
         SyncPackageCodec.validate(p)
         assertEquals(1, p.records.size)
         assertEquals(category.id, p.records.single().recordId)
-        rejects(SyncPackageCodec.encode(p))
+        rejects(legacyPackageText(p))
     }
 
     @Test fun credentialShapedNotesAreRejectedOnExportValidationAsWellAsImport() {
@@ -61,7 +61,7 @@ class SyncPackageTest {
             fail("Export validation must not emit this token-shaped value")
         } catch (_: SyncRejectException) {
         }
-        rejects(SyncPackageCodec.encode(candidate))
+        rejects(legacyPackageText(candidate))
     }
 
     @Test fun totalHistoryLimitRejectsWithoutTruncating() {
@@ -104,44 +104,44 @@ class SyncPackageTest {
         assertEquals(ADD, p.records.first { it.recordId == feature.id }.let { decodeFeaturePayload(it.payload!!).type })
         assertEquals(REMOVE, p.records.first { it.recordId == removalFeature.id }.let { decodeFeaturePayload(it.payload!!).type })
         assertEquals(1, p.schemaVersion)
-        rejects(SyncPackageCodec.encode(p))
+        rejects(legacyPackageText(p))
     }
 
     @Test fun malformedCategoryTypeAndNameKeysAreRejectedDuringDecode() {
         val wrongPrefix = category.copy(nameKey = "$REMOVE:${categoryKey(category.name)}")
         rejectsValidate(pkg(listOf(envelope(SYNC_CATEGORY, wrongPrefix.id, categoryPayloadJson(wrongPrefix)))))
-        rejects(SyncPackageCodec.encode(pkg(listOf(
+        rejects(legacyPackageText(pkg(listOf(
             envelope(SYNC_CATEGORY, wrongPrefix.id, categoryPayloadJson(wrongPrefix))
         ))))
 
         val wrongNormalizedName = category.copy(nameKey = "${ADD}:timer")
-        rejects(SyncPackageCodec.encode(pkg(listOf(
+        rejects(legacyPackageText(pkg(listOf(
             envelope(SYNC_CATEGORY, wrongNormalizedName.id, categoryPayloadJson(wrongNormalizedName))
         ))))
 
         val unsupportedType = category.copy(type = "Archive", nameKey = "Archive:${categoryKey(category.name)}")
-        rejects(SyncPackageCodec.encode(pkg(listOf(
+        rejects(legacyPackageText(pkg(listOf(
             envelope(SYNC_CATEGORY, unsupportedType.id, categoryPayloadJson(unsupportedType))
         ))))
     }
 
     @Test fun unsupportedFeatureAndEnvelopeRecordTypesAreRejectedDuringDecode() {
         val unsupportedFeature = feature.copy(type = "Archive")
-        rejects(SyncPackageCodec.encode(pkg(listOf(
+        rejects(legacyPackageText(pkg(listOf(
             envelope(SYNC_FEATURE, unsupportedFeature.id, featurePayloadJson(unsupportedFeature))
         ))))
 
         val unsupportedRecord = envelope("task", category.id, categoryJson)
-        rejects(SyncPackageCodec.encode(pkg(listOf(unsupportedRecord))))
+        rejects(legacyPackageText(pkg(listOf(unsupportedRecord))))
     }
 
     @Test fun corruptFutureDuplicateAndTamperedPackagesAreRejected() {
         rejects("{broken")
-        rejects(SyncPackageCodec.encode(pkg(emptyList(), schemaVersion = 99)))
+        rejects(legacyPackageText(pkg(emptyList(), schemaVersion = 99)))
         val env = envelope(SYNC_CATEGORY, category.id, categoryJson)
-        rejects(SyncPackageCodec.encode(pkg(listOf(env, env))))
-        rejects(SyncPackageCodec.encode(pkg(listOf(env.copy(contentHash = "00")))))
-        rejects(SyncPackageCodec.encode(pkg(listOf(env.copy(gitHubUserId = 11)))))
+        rejects(legacyPackageText(pkg(listOf(env, env))))
+        rejects(legacyPackageText(pkg(listOf(env.copy(contentHash = "00")))))
+        rejects(legacyPackageText(pkg(listOf(env.copy(gitHubUserId = 11)))))
         rejects("""{"format":"repo-ledger-sync","access_token":"secret"}""")
     }
 
@@ -190,7 +190,7 @@ class SyncPackageTest {
         val v2Package = pkg(listOf(v2), schemaVersion = 2)
         SyncPackageCodec.validate(v2Package)
         assertEquals(listOf(v1, v0), v2Package.records.single().ancestorHashes)
-        rejects(SyncPackageCodec.encode(v2Package))
+        rejects(legacyPackageText(v2Package))
 
         // A full bounded list may legitimately have pruned a valid, older common base. Keep the
         // base field, but do not require the old hash to survive in the ancestry array.
@@ -206,7 +206,7 @@ class SyncPackageTest {
         assertEquals(prunedBaseHash, boundaryPackage.records.single().baseHash)
         assertTrue(prunedBaseHash !in boundaryPackage.records.single().ancestorHashes)
         rejectsValidate(pkg(listOf(boundaryEnvelope.copy(baseHash = "g".repeat(64))), schemaVersion = 2))
-        rejects(SyncPackageCodec.encode(pkg(listOf(boundaryEnvelope.copy(baseHash = "g".repeat(64))), schemaVersion = 2)))
+        rejects(legacyPackageText(pkg(listOf(boundaryEnvelope.copy(baseHash = "g".repeat(64))), schemaVersion = 2)))
 
         // Without a full history window, omission of the separately recorded base is malformed.
         rejectsValidate(pkg(listOf(v2.copy(ancestorHashes = listOf(v1))), schemaVersion = 2))
@@ -218,7 +218,7 @@ class SyncPackageTest {
         SyncPackageCodec.validate(oldPkg)
         assertEquals(1, oldPkg.schemaVersion)
         // Every schema-1/2 file is rejected outright, whatever its content (defect C)…
-        rejects(SyncPackageCodec.encode(oldPkg))
+        rejects(legacyPackageText(oldPkg))
         // …while the content rules stay enforced on the in-memory packages the validator sees.
         val forgedV1 = old.copy(ancestorHashes = listOf(v0))
         rejectsValidate(pkg(listOf(forgedV1), schemaVersion = 1))
@@ -233,9 +233,9 @@ class SyncPackageTest {
     @Test fun inconsistentAncestryIsRejected() {
         val env = envelope(SYNC_CATEGORY, category.id, categoryJson)
         // A previous hash without a previous revision (or vice versa) is malformed ancestry.
-        rejects(SyncPackageCodec.encode(pkg(listOf(env.copy(previousHash = syncContentHash(categoryJson))))))
-        rejects(SyncPackageCodec.encode(pkg(listOf(env.copy(previousRevision = 1)))))
-        rejects(SyncPackageCodec.encode(pkg(listOf(env.copy(previousHash = "short", previousRevision = 1)))))
+        rejects(legacyPackageText(pkg(listOf(env.copy(previousHash = syncContentHash(categoryJson))))))
+        rejects(legacyPackageText(pkg(listOf(env.copy(previousRevision = 1)))))
+        rejects(legacyPackageText(pkg(listOf(env.copy(previousHash = "short", previousRevision = 1)))))
     }
 
     @Test fun plannerFastForwardsWhenRemoteDescendsFromLocalCurrent() {

@@ -5,6 +5,7 @@ import android.content.Context
 import androidx.room.Room
 import androidx.room.withTransaction
 import androidx.test.core.app.ApplicationProvider
+import java.lang.reflect.Modifier
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -490,11 +491,39 @@ class SyncEventExportTest {
     @Test fun ex5MismatchedRecordsAndGraphRefuseTheEventPath() = runBlocking {
         seedCategory("ex5-cat", "One")
         val pkg = sync.exportPackage(USER)
-        // A record the graph does not know about: source sets differ, so schema-2 fallback.
+        // A record the graph does not know about: source sets differ, so the entry
+        // points reject the package (Stage 4 targeted corrections — no fallback path).
         val extra = pkg.records.single().copy(recordId = "some-other-record")
         assertFalse(eventPathUsable(pkg.copy(records = pkg.records + extra)))
         // The same package without its records list entirely.
         assertFalse(eventPathUsable(pkg.copy(records = emptyList(), tombstones = emptyList())))
+    }
+
+    /** Stage 4 targeted corrections: no public export path can serialize schema 2 —
+     *  the service exposes exactly two export funnels, both end in the hardened codec. */
+    @Test fun ex18PublicExportPathsCannotSerializeSchemaTwo() = runBlocking {
+        seedCategory("ex18-cat", "One")
+        // Every public export entry point on the service (name contains "xport").
+        val exportFunnels = DeviceSyncService::class.java.methods
+            .filter { Modifier.isPublic(it.modifiers) && it.name.contains("xport", ignoreCase = true) }
+            .map { it.name }.toSet()
+        assertEquals(setOf("exportPackage", "createExport"), exportFunnels)
+        // Both funnels produce a schema-3 document that carries its event graph.
+        val exported = sync.createExport(USER)
+        assertTrue("createExport is schema 3",
+            SyncPackageV3Codec.decodeAny(exported.json.toByteArray()) is DecodedSyncPackage.Events)
+        val pkg = sync.exportPackage(USER)
+        assertTrue("exportPackage carries the graph", eventPathUsable(pkg))
+        // The codec refuses both former schema-2 carriers outright.
+        val carrier = SyncPackage(SYNC_FORMAT, uuid(), SYNC_SCHEMA_VERSION, 1_000, "device-x", USER)
+        assertThrows(SyncRejectException::class.java) { SyncPackageCodec.encode(carrier) }
+        assertThrows(SyncRejectException::class.java) { SyncPackageCodec.encode(pkg.copy(eventGraph = null)) }
+        // Records and graph disagree: encode must fail instead of silently writing the
+        // legacy format (the removed line-185 fallback).
+        val extra = pkg.records.single().copy(recordId = "some-other-record")
+        assertThrows(SyncRejectException::class.java) {
+            SyncPackageCodec.encode(pkg.copy(records = pkg.records + extra))
+        }
     }
 
     @Test fun ex6EmptyWorkspaceExportsAndRoundTrips() = runBlocking {

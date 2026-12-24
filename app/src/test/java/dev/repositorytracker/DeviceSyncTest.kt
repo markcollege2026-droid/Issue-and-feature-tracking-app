@@ -671,7 +671,7 @@ class DeviceSyncTest {
         val before = b.snapshot()
         for (version in listOf(1, 2)) {
             // A schema-1/2 document: records/tombstones/envelopes under the old root version.
-            val legacyText = SyncPackageCodec.encode(SyncPackage(SYNC_FORMAT, uuid(), version, 1_000,
+            val legacyText = legacyPackageText(SyncPackage(SYNC_FORMAT, uuid(), version, 1_000,
                 "device-x", USER, listOf(SyncRepoRef(REPO, "team", "test", "")),
                 listOf(SyncEnvelope(version, SYNC_CATEGORY, "legacy-cat-$version", USER, REPO, 1, 0,
                     null, syncContentHash(categoryPayloadJson(CategoryPayload("legacy-cat-$version",
@@ -1452,7 +1452,7 @@ class DeviceSyncTest {
         val pkg = a.sync.exportPackage(USER)
         val plan = b.sync.preview(pkg, USER)
         // The temporary guard is gone: preview is not blocked, and because both sides
-        // changed the schema-2 planner records a conflict instead of refusing the file.
+        // changed, the event planner records a conflict instead of refusing the file.
         assertTrue(plan.problems.isEmpty())
         assertTrue(plan.conflicts.any { it.recordType == SYNC_FEATURE && it.recordId == feature.id })
         assertTrue(plan.warnings.any { it.contains("start new history") })
@@ -1585,7 +1585,7 @@ class DeviceSyncTest {
         assertFalse(result.blocked)
         assertEquals(other.id, b.categoryById(other.id)!!.id)
         // §11(8): reopen B and prove the applied record, B's tracked history and the
-        // exact import persist (schema-2 fallback keeps frontier set + seal aligned).
+        // exact import persist (the event path keeps frontier set + seal aligned).
         // The record belongs to REPO2, so its claim, heads and seal are keyed by REPO2.
         val otherClaim = b.db.syncEventDao().sources(USER, REPO2, SYNC_CATEGORY, other.id).single()
         val otherFrontier = b.db.syncEventDao().heads(USER, REPO2, SYNC_CATEGORY, otherClaim.logicalId)
@@ -2403,41 +2403,51 @@ class DeviceSyncTest {
         } finally { reopened.close() }
     }
 
-    @Test fun packageWhoseGraphDisagreesWithItsRecordsFallsBackToSchemaTwo() = runBlocking {
+    @Test fun packageWhoseGraphDisagreesWithItsRecordsIsRejectedWithoutWrites() = runBlocking {
         val category = a.addCategory()
         val feature = a.addFeature(category, "Gate check")
+        // B has its own data, so "nothing was written" is a meaningful snapshot.
+        val seeded = b.addCategory("Seeded")
         val full = a.sync.exportPackage(USER)
         val graph = full.eventGraph!!
         // Drop the feature source's heads: §5.1 says records and graph disagree, so the
-        // event path must refuse to engage and the schema-2 planner keeps the file usable.
+        // entry points must reject the package outright — no schema-2 planner, no writes
+        // (Stage 4 targeted corrections). validate() still passes: the carrier itself is
+        // structurally sound; the usable-event-path gate is what refuses it.
         val featureSource = WireSource(USER, REPO, SYNC_FEATURE, feature.id)
         val broken = full.copy(eventGraph = graph.copy(
             heads = graph.heads.filter { head ->
                 graph.events.first { it.eventId == head.eventId }.source != featureSource
             }))
         SyncPackageCodec.validate(broken)
-        val plan = b.sync.preview(broken, USER)
-        assertEquals(2, plan.additions.size)
-        b.sync.importPackage(broken, USER, plan)
-        // A legacy import boundary proves the schema-2 path ran for the applied keys.
-        assertNotNull(b.db.syncEventDao().checkpoint(
+        assertFalse(eventPathUsable(broken))
+        val before = b.snapshot()
+        // Reaching this message (never a MergePlan) proves preview refused before planning:
+        // SyncMergePlanner.plan would have returned a plan, not thrown this rejection.
+        val previewError = assertThrows(SyncRejectException::class.java) {
+            runBlocking { b.sync.preview(broken, USER) }
+        }
+        assertTrue("${previewError.message}", previewError.message!!.contains("records and event history disagree"))
+        val importError = assertThrows(SyncRejectException::class.java) {
+            runBlocking { b.sync.importPackage(broken, USER) }
+        }
+        assertEquals("preview and import share the same pre-transaction gate",
+            previewError.message, importError.message)
+        assertEquals("no writes on any rejection path", before, b.snapshot())
+        assertNull("no addition lands", b.dao.feature(feature.id))
+        assertEquals("B's own data survives", "Seeded", b.categoryById(seeded.id)!!.name)
+        assertNull("no import record", b.db.syncDao().importById(broken.packageId))
+        assertNull("no legacy boundary", b.db.syncEventDao().checkpoint(
             USER, REPO, SYNC_FEATURE, feature.id, "import:${broken.packageId}", b.sync.deviceId()))
-        // §11(8): reopen B and prove the fallback additions, schema-2 boundary, frontier,
-        // seal and exact import persist.
-        val deviceId = b.sync.deviceId()
-        val featureFrontier = frontierOf(b.db, SYNC_FEATURE, feature.id)
+        // §11(8): reopen B and prove nothing of the package arrived.
         val reopened = reopenDevice("b")
         try {
-            assertNotNull("the fallback addition persists", reopened.dao().feature(feature.id))
-            assertNotNull("the category addition persists", reopened.syncDao().categoryById(category.id))
-            assertEquals("the frontier persists", featureFrontier, frontierOf(reopened, SYNC_FEATURE, feature.id))
-            val sealRow = reopened.syncEventDao().alignment(USER, REPO, SYNC_FEATURE, feature.id)!!
-            assertTrue("the seal names a persisted head", sealRow.eventId in featureFrontier)
-            assertEquals("the expected heads match the frontier", encodeExpectedHeads(featureFrontier), sealRow.expectedHeads)
-            assertNull("the seal is not faulted", sealRow.reason)
-            assertNotNull("the schema-2 boundary proves the fallback ran", reopened.syncEventDao()
-                .checkpoint(USER, REPO, SYNC_FEATURE, feature.id, "import:${broken.packageId}", deviceId))
-            assertNotNull("the exact import is recorded", reopened.syncDao().importById(broken.packageId))
+            assertNull("no feature addition", reopened.dao().feature(feature.id))
+            assertEquals("B's own category survives", "Seeded",
+                reopened.syncDao().categoryById(seeded.id)!!.name)
+            assertNull("still no import record", reopened.syncDao().importById(broken.packageId))
+            assertNull("still no legacy boundary", reopened.syncEventDao().checkpoint(
+                USER, REPO, SYNC_FEATURE, feature.id, "import:${broken.packageId}", b.sync.deviceId()))
         } finally { reopened.close() }
     }
 

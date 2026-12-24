@@ -278,7 +278,7 @@ class SyncPackageV3Test {
         // Owner policy 2026-12-23 (defect C): schema 3 is the only supported file format.
         for (version in listOf(1, 2)) {
             val old = SyncPackage(SYNC_FORMAT, "package-$version", version, 1, "device", 10)
-            val bytes = SyncPackageCodec.encode(old).toByteArray()
+            val bytes = legacyPackageText(old).toByteArray()
             assertThrows(SyncRejectException::class.java) { SyncPackageV3Codec.decodeAny(bytes) }
             assertThrows(SyncRejectException::class.java) { SyncPackageCodec.decodeBytes(bytes) }
             assertThrows(SyncRejectException::class.java) {
@@ -292,7 +292,7 @@ class SyncPackageV3Test {
             previousHash = ancestor, previousRevision = 1, ancestorHashes = listOf(ancestor))
         val oldPackage = SyncPackage(SYNC_FORMAT, "legacy-record", 2, 3, "device", 10,
             repositories = listOf(SyncRepoRef(42)), records = listOf(envelope))
-        val bytes = SyncPackageCodec.encode(oldPackage).toByteArray()
+        val bytes = legacyPackageText(oldPackage).toByteArray()
         assertThrows(SyncRejectException::class.java) { SyncPackageV3Codec.decodeAny(bytes) }
         assertThrows(SyncRejectException::class.java) { SyncPackageCodec.decodeBytes(bytes) }
         // The schema-3 dispatch itself is unchanged.
