@@ -1,5 +1,13 @@
 # Stage 3 mutation inventory and boundary analysis
 
+> **NOTICE — Stage 4 supersession.** The controlling source of truth for Stage 4 scope,
+> behavior, invariants, compatibility, capacity, and acceptance criteria is
+> [`docs/stage-4-decisions-and-implementation-record.md`](stage-4-decisions-and-implementation-record.md).
+> Where this document conflicts with that record (for example, schema-1/2 compatibility, a
+> schema-2 fallback, or a legacy export), the conflicting Stage 4 content is superseded and
+> must not be treated as permission to restore it. This notice does not change Stage 5 or
+> later-stage requirements.
+
 Status: **Stage 3 recording is shipped on this branch.** Room v8 adds `sync_write_journal` and
 `sync_record_alignment`; a transaction-scoped `SyncEventRecorder` coordinator owns every canonical
 write on the editor, list, publication and refresh paths (see "Shipped Stage 3 recording" below).

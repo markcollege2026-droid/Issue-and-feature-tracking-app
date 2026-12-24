@@ -1,6 +1,15 @@
 # Event-sync persistence foundation (Room v6–v8)
 
-This document tracks the event-sync persistence foundation across its stages. Stages 1–2 were storage only; Stage 3 shipped the recording coordinator and Stage 4 shipped the schema-3 event-graph exchange (import, merge and conflict resolution) on top of these tables. The schema-2 exchange path remains available and unchanged as the legacy compatibility format.
+> **NOTICE — Stage 4 supersession.** The controlling source of truth for Stage 4 scope,
+> behavior, invariants, compatibility, capacity, and acceptance criteria is
+> [`docs/stage-4-decisions-and-implementation-record.md`](stage-4-decisions-and-implementation-record.md).
+> Where this document conflicts with that record (for example, schema-1/2 compatibility, a
+> schema-2 fallback, or a legacy export), the conflicting Stage 4 content is superseded and
+> must not be treated as permission to restore it. This notice does not change Stage 5 or
+> later-stage requirements.
+
+This document tracks the event-sync persistence foundation across its stages. Stages 1–2 were storage only; Stage 3 shipped the recording coordinator and Stage 4 shipped the schema-3 event-graph exchange (import, merge and conflict resolution) on top of these tables. The schema-2 exchange path was removed during Stage 4 (owner decision 2026-12-23): schema 3
+is the only supported package format and schema-1/2 files and packages are rejected with no writes.
 
 ## Identity and scope
 
@@ -102,8 +111,8 @@ content-hash guesses:
   cover each write boundary). Re-delivering a package is always a no-op.
 * **Bounded traversal.** Graph queries run under explicit budgets; the codec also caps packages at
   10,000 events, 50,000 edges/reviewed heads, 10,000 external references, 64 nesting levels and
-  16 MiB. Over-limit exports are rejected, never truncated, and the error points at the schema-2
-  legacy export (D4-5), which remains available.
+  16 MiB. Over-limit exports are rejected, never truncated, and the error states that no export
+  was created and nothing was changed — no legacy export exists (D4-5 as revised 2026-12-23).
 
 Category-name identity reconciliation (independently created same-named categories) is never
 merged automatically and is intentionally deferred to Stage 5.

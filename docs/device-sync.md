@@ -1,5 +1,13 @@
 # Device sync: manual workspace transfer between Android devices
 
+> **NOTICE — Stage 4 supersession.** The controlling source of truth for Stage 4 scope,
+> behavior, invariants, compatibility, capacity, and acceptance criteria is
+> [`docs/stage-4-decisions-and-implementation-record.md`](stage-4-decisions-and-implementation-record.md).
+> Where this document conflicts with that record (for example, schema-1/2 compatibility, a
+> schema-2 fallback, or a legacy export), the conflicting Stage 4 content is superseded and
+> must not be treated as permission to restore it. This notice does not change Stage 5 or
+> later-stage requirements.
+
 > **Status (owner decision, 2026-12-23):** The only supported exchange is the schema-3 event
 > package: both devices exchange the recorded event graph, so ancestry is proven, equal states
 > join their histories, and concurrent or unknown versions become explicit conflicts instead of
@@ -55,7 +63,9 @@ heads) instead of guessing ancestry from content hashes:
   workspace exactly as it was.
 
 Repeated content, deletion/restoration and remapped IDs are unambiguous on this path because
-versions have unique event IDs. The hash-based rules below describe the legacy schema-2 path.
+versions have unique event IDs. The hash-based rules below apply only to hand-built in-memory
+packages that fail the event-path consistency check — no file import reaches them, because
+schema-1/2 files are rejected (see the format section above).
 
 Repo Ledger can exchange locally maintained workspace data between two Android devices without a
 server, an account service or Firebase. You export a checksum-verified sync package on one device,
@@ -124,9 +134,10 @@ name happens to match.
 Record identity is the existing local UUID for categories, features and bugs. Category names
 are not identity: independently created categories with the same name are not silently merged.
 Such a collision blocks the import and requires review. Tracked bugs may still reconcile by
-scoped GitHub issue ID; schema-2 remapped ancestry has known limitations. A package may contain a
-new live record and an older tombstone with the same natural key. Older schema-2 installations
-reject such files as conflicting; upgrade the receiving installation before importing them.
+scoped GitHub issue ID. A package may contain a new live record and an older tombstone with the
+same natural key. Older application versions that only understand schema-1/2 cannot participate
+in this exchange at all — both devices must run the current baseline (see the format section
+above).
 
 ## Package formats: schema 3 only (schema-1/2 rejected since 2026-12-23)
 
@@ -188,9 +199,9 @@ written in this shape anymore), UTF-8 JSON, currently limited to 16 MB and 100,0
   are content identities, not sender-authenticated claims. `baseHash` remains a separate field and
   may fall outside (and therefore be absent from) a full 128-hash history window. Its absence from
   `ancestorHashes` is not proof of ancestry: only exact base/predecessor matches or retained lineage
-  establish a relationship; otherwise the planner uses its conservative conflict rules. Schema-1
-  packages remain accepted with their old base/immediate-predecessor semantics and are never silently
-  treated as having a complete history.
+  establish a relationship; otherwise the planner uses its conservative conflict rules. Schema-1/2
+  files are rejected outright (owner decision 2026-12-23); these fields survive only in the
+  in-memory carrier and digest format, and no file carries a schema-1/2 root version anymore.
 - `contentHash` is SHA-256 of the canonical payload JSON and is verified on import. It is a
   corruption checksum, not a sender signature (see Limitations).
 - `payload` is typed by `recordType` (`category`, `feature`, `bug`) and contains only
@@ -201,8 +212,9 @@ written in this shape anymore), UTF-8 JSON, currently limited to 16 MB and 100,0
 ## Merge and conflict rules
 
 Import never wholesale-replaces the receiving workspace. For schema-3 packages the planner
-compares event frontiers and exact event bytes; for schema-1/2 packages it compares content
-hashes and recorded bases. Timestamps alone never decide anything:
+compares event frontiers and exact event bytes; the content-hash rules apply only to hand-built
+in-memory packages that fail the event-path consistency check (no schema-1/2 file can reach any
+planner). Timestamps alone never decide anything:
 
 | Situation | Result |
 |---|---|

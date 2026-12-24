@@ -1,5 +1,13 @@
 # Schema-3 event package (codec foundation)
 
+> **NOTICE — Stage 4 supersession.** The controlling source of truth for Stage 4 scope,
+> behavior, invariants, compatibility, capacity, and acceptance criteria is
+> [`docs/stage-4-decisions-and-implementation-record.md`](stage-4-decisions-and-implementation-record.md).
+> Where this document conflicts with that record (for example, schema-1/2 compatibility, a
+> schema-2 fallback, or a legacy export), the conflicting Stage 4 content is superseded and
+> must not be treated as permission to restore it. This notice does not change Stage 5 or
+> later-stage requirements.
+
 `SyncPackageV3Codec` is the wire format of the default device-sync exchange since Stage 4. `DeviceSyncService.exportPackage` emits schema 3: the schema-2 record and tombstone envelopes plus the full event graph (events with parents and payload hashes, declared heads, explicit external boundary references). `importPackage`, `preview` and the file decoders accept schema 3 only (owner decision 2026-12-23): `decodeAny`, `decode` and `decodeBytes` reject schema-1/2 documents with a clear "older format" error before any parse side effect or write, and the in-memory import APIs reject schema-1/2 package objects before any transaction. There is no legacy export (`exportLegacyPackage` was removed) and no previous-version migration; the default export fails with an actionable error rather than ever downgrading to schema 2. Each declared repository travels as a full `WireRepoRef(repoId, owner, name, url)` in canonical ascending-ID order — mandatory fields, so a document omitting metadata is malformed — and the import side rebuilds exactly that metadata, creating a populated repository placeholder when no local row exists. Room remains at version 8 with no migration for the wire format (D4-4): package schema versions are independent of Room versions. Decoding applies bounded JSON preflight.
 
 A package identifies its version, package, source device, numeric GitHub user ID, creation time and declared repository IDs. Events contain globally unique event ID, original scoped `(userId, repoId, recordType, sourceId)`, logical ID, operation, parent event IDs, deleted state, payload snapshot and hash, origin device and informational timestamp. IDs are not hashes, revisions or clocks. Create/checkpoint events have no parents; checkpoints explicitly mark ancestry unknown. Edit/delete/restore have one parent; resolve/reconcile have at least two. A deletion retains its snapshot. The package can include multiple concurrent heads. Receiver-local projection IDs are never sent.

@@ -1,5 +1,13 @@
 # Stage 4 capacity design report (read-only — no implementation)
 
+> **NOTICE — Stage 4 supersession.** The controlling source of truth for Stage 4 scope,
+> behavior, invariants, compatibility, capacity, and acceptance criteria is
+> [`docs/stage-4-decisions-and-implementation-record.md`](stage-4-decisions-and-implementation-record.md).
+> Where this document conflicts with that record (for example, schema-1/2 compatibility, a
+> schema-2 fallback, or a legacy export), the conflicting Stage 4 content is superseded and
+> must not be treated as permission to restore it. This notice does not change Stage 5 or
+> later-stage requirements.
+
 **Status:** design-only document prepared alongside the 2026-12-23 defect-correction round
 (owner ledger, defect C / capacity item). Nothing in this file is implemented; the shipped
 behaviour remains: safe refusal with an honest error, no pruning, no raised limits, no
