@@ -308,6 +308,9 @@ approved**; each item requires its own explicit owner decision and plan.
   metadata round-trip / no compaction or limit increase:** implemented and covered by the
   tests listed in §6.2; user-facing docs contain no legacy-export instruction (verified by
   repository search during this record's preparation).
+- **Targeted correctness corrections (encode hardening, unusable-event-path rejection,
+  repo-metadata assessment):** see §9 — implemented after this record's §1–§8 state, with
+  their own test and CI evidence (run `51628960568`).
 
 ### 6.2 Tests added or changed for the Stage 4 corrections (names; all in the run above)
 
@@ -438,6 +441,157 @@ file in place, but **the repository itself does not contain or amend them**:
   no change to D4-3** (was: open whether a join/tie-break fix was needed).
 - History compaction / multipart / limit increases: **not authorized; owner-decision-only,
   evidence-gated** (was: open engineering options).
+- Hash-planner routing for event-path-inconsistent packages: **removed — such packages are
+  rejected before any transaction** (was: the in-memory consistency fallback, §9.2).
+
+---
+
+## 9. Amendment — targeted correctness corrections (owner-authorized)
+
+> This §9 is a documented amendment under §1: the owner authorized a targeted correction round
+> over the state recorded in §1–§8. It does not change any Stage 4 causal/atomicity/ancestry/
+> conflict/idempotency rule, capacity, limit, Room schema, or the two acceptance tests.
+
+### 9.1 Scope and SHAs
+
+- **Starting SHA:** `1d1e5eee0f5a313c27129831471eb28a5b299d25` (the documentation round's commit;
+  local checkout had to be re-synchronized to it first — same byte-identity recovery procedure
+  as prior rounds, no history rewrite).
+- **Commits (this branch, in order):**
+  - `85b3652` — enforcement: encode hardening + pre-transaction unusable-path gates.
+  - `23a7ea4` — tests: export-funnel proof, rejection rework, legacy carrier fixture.
+  - `d400710` — correction-test fixes found in run `51623286083` (+ `docs/device-sync.md`).
+  - `20af7f1`, `077973f` — ex18 reflection-filter refinements (runs `51627662603`, `51628960568`).
+- **Final SHA:** `077973f82ca1155095acadb981375f2eedf159a0` (= remote HEAD at this record's
+  update; re-verify with `git ls-remote` before relying on it).
+
+### 9.2 Finding A — silent schema-2 export paths removed (implemented)
+
+`SyncPackageCodec.encode` had two silent fallbacks: (a) a package with no `eventGraph`
+returned the schema-2 carrier serialization; (b) a package whose records and graph disagree
+(`!eventPathUsable`) also returned the schema-2 carrier ("keep the records and drop the
+graph"). Both are removed: `encode` now throws `SyncRejectException` in each case, so the
+codec's only output is a usable schema-3 document. Public export funnels are exactly
+`DeviceSyncService.exportPackage` and `DeviceSyncService.createExport` (asserted by the new
+`ex18PublicExportPathsCannotSerializeSchemaTwo`, which enumerates the service's public
+non-synthetic `*xport*` methods); both funnel into the hardened codec, and export failures
+still surface as the existing user-facing `UserError` ("No export was created…"). No legacy
+export path exists anywhere.
+
+### 9.3 Finding B — unusable event paths rejected; no legacy merge routing (implemented)
+
+- `preview`, `importPackage` and `applyPlan` now call a new `requireEventPathUsable` gate
+  **after** `requireSchemaThree` and **before any transaction**: a schema-3 package whose
+  records and event graph disagree (filtered/reshaped carriers, dropped heads) is rejected
+  with *"…records and event history disagree; it cannot be imported safely. Nothing was
+  changed."* — no `withTransaction` is entered, no partial write is possible.
+- The `else SyncMergePlanner.plan(...)` routing in `preview`/`importPackage` and the legacy
+  `eventRecorder.legacy` import branch are **removed**. `SyncMergePlanner` is now referenced
+  only by its own definition and its unit tests — production entry points can never route a
+  schema-3 package through it (or through any other legacy merge path). Reaching the
+  pre-transaction rejection *instead of* a `MergePlan` is what the rework test asserts, which
+  is the direct proof the legacy planner was not invoked.
+- **Synthetic revision/hash audit (no decision-logic change):** re-read `SyncEventMerge.plan`
+  end-to-end. Merge relations come only from `SyncEventGraph.compare` over head event IDs,
+  parent edges, canonical payload bytes (`contentEqual` is a payload digest comparison —
+  derivable content, not synthetic lineage) and `headStateOf`. `revision`, `baseHash`,
+  `previousHash` and `ancestorHashes` appear only in `SyncConflict` row construction and skip
+  metadata — storage of established conflict rules, never inputs to a schema-3 decision.
+  Nothing was changed here.
+
+### 9.4 Tests added or changed (all in run `51628960568`)
+
+- **New:** `ex18PublicExportPathsCannotSerializeSchemaTwo` — export funnels enumerated and
+  pinned; `createExport`/`exportPackage` proven schema-3; `encode` proven to reject a
+  null-graph carrier, a hand-built schema-1/2 carrier, and a records/graph-disagreeing
+  package (the removed fallback).
+- **Reworked:** `packageWhoseGraphDisagreesWithItsRecordsFallsBackToSchemaTwo` →
+  `packageWhoseGraphDisagreesWithItsRecordsIsRejectedWithoutWrites` — preview and
+  importPackage both throw the same pre-transaction rejection (never a plan), workspace
+  snapshot unchanged, no import record, no legacy boundary, still nothing after reopen.
+- **Reworked:** `skippedRecordCanBeRetriedAfterItsDependencyArrives` — partial packages now
+  carry their own source's graph heads and events (a records-only filter is exactly the
+  rejected disagreement); the dependency-blocked → retry → apply behavior itself is
+  unchanged and still asserted.
+- **Fixture:** new test-only `legacyPackageText()` replaces 22 in-test `SyncPackageCodec.encode`
+  carrier call sites (`SyncPackageTest` ×18, `SyncPackageV3Test` ×2, `DeviceSyncTest` ×1,
+  plus the ex18 carrier) — the production codec can no longer produce those bytes.
+- **Comment-only fixes:** stale "schema-2 fallback/planner" attributions in
+  `DeviceSyncTest` and `SyncEventExportTest` corrected.
+- **Unchanged:** both acceptance tests byte-for-byte untouched and passing; no test filters.
+
+### 9.5 Finding C — repository metadata: assessed, no identity impact, deferred
+
+**Question:** when a referenced repository has no local `Repo` row at export time, the export
+emits `SyncRepoRef(repoId, "", "", "")` (empty owner/name/url), and import materialises
+`Repo(userId, repoId, "", "", …, available=false)` placeholder rows.
+
+**Assessment (verified in code):**
+- **Stable repository identity cannot be affected.** The `repos` table's primary key is
+  `(userId, id)` (`Models.kt`); `id` is the immutable GitHub repository ID. Owner, name and
+  URL are mutable display metadata (they even change on rename/transfer) and are not part of
+  any identity or uniqueness constraint anywhere in sync.
+- **Import targeting cannot be affected.** Every sync path keys by repository ID only:
+  envelope scopes (`gitHubRepositoryId`), event sources, `validateEventGraphScope`
+  (`repoId !in repoIds`), dependency ownership checks (`userId to repoId` pairs), and the
+  placeholder lookup (`dao.repo(userId, ref.repoId)`). No name/owner-based matching exists in
+  any sync path (verified by repository search).
+- **Wrong-repository application is impossible via this path.** An incoming empty owner/name
+  never overwrites an existing `Repo` row (import only creates the placeholder when no row
+  exists; existing rows are refreshed from GitHub metadata, never clobbered), and records
+  still land strictly by `(userId, repoId)`.
+
+**Disposition — deferred with no code change (as instructed):** this is a display/placeholder
+quality limitation, not an identity or targeting defect. **Limitation:** a repository that is
+referenced by records but was never listed locally exports blank owner/name/url, and a fresh
+device imports a blank-name placeholder (`available=false`) until the next GitHub repository
+refresh repopulates it. **Affected paths:** export `buildExportLocked` repository assembly;
+import placeholder creation. **Risk:** LOW — no data-routing, identity, or merge impact;
+worst case is a blank repository name in UI until refresh. **Recommended cleanup (not done
+here):** export-side annotation or omission of refs with no local row, and/or an explicit
+"metadata pending refresh" UI hint — owner/backlog decision, suited to Stage 5/6 polish.
+
+### 9.6 CI evidence (run `51628960568`)
+
+- URL: <https://github.com/markcollege2026-droid/Issue-and-feature-tracking-app/actions/runs/51628960568>
+  — head SHA `077973f82ca1155095acadb981375f2eedf159a0`, dispatched with the **full** SHA as
+  `lint_ref` (short-SHA `lint_ref` values make `actions/checkout` fail — diagnosed below).
+- `Test APK (primary)`: `tests=291, failures=1, errors=0, skipped=0`.
+- `Test APK (independent)`: `tests=291, failures=1, errors=0, skipped=0`.
+- **The one failure on both runners is the permitted Stage 5 baseline:** `DeviceSyncRegressionTest.reconciledCategoryIdentitySurvivesRenameOnOtherDevice` — `expected:<1> but was:<2>`. Both Stage 4 acceptance tests passed (they are among the 290 previously counted tests; no other failure exists).
+- `Standalone Android release lint`: **success**. `Android emulator instrumentation`:
+  **success**. `OAuth broker contract tests`: **success**.
+- The run overall reports `conclusion: failure` solely because the permitted baseline failure
+  fails the Gradle test task — the same accepted pattern as runs `51286393338`,
+  `51448668675`, `51450860408`, `51559281018`. No test filters were used.
+- **Intermediate runs (transparent record, all diagnosed and fixed):** `51623286083` (`23a7ea4`,
+  291-ish/4): ex18 non-void return (`InvalidTestClassError`), rejection test reading
+  `deviceId` from a closed DB (`JobCancellationException`), records-only partial package
+  correctly rejected by the new gate — all fixed in `d400710`; `51626150529` (`d400710`,
+  291/2 + lint checkout failure): ex18 reflection over-matched synthetic bridges; independent
+  runner hit the known Robolectric-fetch flake (217 download failures); lint checkout failed
+  because `lint_ref` was a short SHA; `51627662603` (`20af7f1`, 291/2, **lint success** —
+  full-SHA fix confirmed): suspend methods erase return types to `Object`, so the return-type
+  filter matched nothing — fixed in `077973f` → green pattern above.
+
+### 9.7 Remaining issues and assigned stage
+
+1. **`reconciledCategoryIdentitySurvivesRenameOnOtherDevice` (`expected:<1> but was:<2>`):**
+   the sole permitted failure — Stage 5 category-identity reconciliation (unchanged handoff).
+2. **`SyncMergePlanner` is now production-unreachable** but retained as a unit-tested library
+   (`SyncPackageTest` planner sections, `SyncPlannerRegressionTest`). Removing it and those
+   tests is an owner-visible cleanup decision — **backlog, post-Stage-5**; not done in this
+   round (no unrelated refactors).
+3. **Blank repository metadata placeholder** (§9.5): deferred display-quality cleanup —
+   Stage 5/6 backlog.
+4. **Stage 5 pre-note (audit observation, not a defect today):** `fromEventGraph` deduplicates
+   envelopes by `logicalId`; a future reconciliation-produced package in which one logical
+   carries heads from two different sources could decode to a package whose envelope sources
+   disagree with its head sources, which the new gate would then reject. Stage 4 never
+   produces such packages. **Stage 5 must verify this interaction** when identity
+   reconciliation lands.
+5. **Lint `lint_ref` input requires a full 40-character SHA** (short SHAs fail
+   `actions/checkout`); worth a workflow-guard note for future dispatches.
 
 ---
 
