@@ -462,8 +462,9 @@ file in place, but **the repository itself does not contain or amend them**:
   - `23a7ea4` — tests: export-funnel proof, rejection rework, legacy carrier fixture.
   - `d400710` — correction-test fixes found in run `51623286083` (+ `docs/device-sync.md`).
   - `20af7f1`, `077973f` — ex18 reflection-filter refinements (runs `51627662603`, `51628960568`).
-- **Final SHA:** `077973f82ca1155095acadb981375f2eedf159a0` (= remote HEAD at this record's
-  update; re-verify with `git ls-remote` before relying on it).
+- **Final code SHA:** `077973f82ca1155095acadb981375f2eedf159a0` — the CI-verified head of all
+  code/test changes; this record's amendment commit follows it (re-verify with
+  `git ls-remote` before relying on any SHA).
 
 ### 9.2 Finding A — silent schema-2 export paths removed (implemented)
 
