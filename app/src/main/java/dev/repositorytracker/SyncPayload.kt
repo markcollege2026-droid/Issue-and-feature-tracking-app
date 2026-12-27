@@ -473,8 +473,8 @@ object SyncPackageCodec {
         }
         return SyncPackage(SYNC_FORMAT, graph.packageId, SYNC_SCHEMA_VERSION, graph.createdAt,
             graph.sourceDeviceId, graph.gitHubUserId,
-            // Defect A: rebuild the exact owner/name/url metadata the file declared, so the
-            // import side never materialises blank placeholders from a schema-3 package.
+            // Defect A: rebuild the exact owner/name/url values the file declared, including
+            // empty values; import can then create a placeholder with blank descriptive metadata.
             repositories = graph.repositories.map { SyncRepoRef(it.repoId, it.owner, it.name, it.url) },
             records = records.sortedWith(compareBy({ it.recordType }, { it.recordId })),
             tombstones = tombstones.sortedWith(compareBy({ it.recordType }, { it.recordId })),

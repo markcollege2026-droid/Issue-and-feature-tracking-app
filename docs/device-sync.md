@@ -103,8 +103,8 @@ For the signed-in GitHub user, across all locally stored repositories:
 - Bugs, including severity, status, notes, archive state, linked feature, and the GitHub issue
   they track (issue ID/number/URL).
 - Deletions of the above, as tombstones.
-- Minimal repository identity metadata (immutable repository ID, owner, name, URL) so records can
-  be associated correctly and renames are recognised.
+- Repository identity and advisory metadata: the immutable numeric repository ID is stable;
+  owner, name and URL are descriptive fields and may be empty when no local metadata is available.
 
 ## What never leaves the device
 
@@ -145,8 +145,10 @@ above).
 
 The **only export** is schema 3: the record and tombstone envelopes shown below (as the in-memory
 carrier) plus the full event graph (events with parents and payload hashes, declared heads, and
-explicit external boundary references), with every declared repository's owner, name and URL
-carried in the file itself so a fresh importing device creates a populated repository placeholder.
+explicit external boundary references), with each declared repository's `WireRepoRef` fields
+present in the file. Owner, name and URL values may be empty when local metadata is unavailable;
+import can therefore create a placeholder with blank descriptive metadata, keyed by repository ID,
+and an existing local repository row is not overwritten by that placeholder.
 See `docs/sync-package-v3.md` for the codec contract and its limits. There is no legacy export:
 `exportLegacyPackage` was removed with the 2026-12-23 compatibility policy. Imports accept
 schema 3 only — a schema-1/2 file is rejected during decoding before any parse side effect, and a

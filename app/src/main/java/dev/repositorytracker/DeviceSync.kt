@@ -300,8 +300,9 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
         }
         return SyncPackageV3(SYNC_FORMAT, SYNC_EVENT_SCHEMA_VERSION, pkg.packageId,
             pkg.sourceDeviceId, pkg.gitHubUserId, pkg.createdAt,
-            // Defect A: the wire file itself carries each declared repository's owner, name
-            // and URL so a fresh importing device materialises a populated placeholder.
+            // Defect A: the wire file carries each declared repository's owner, name and URL.
+            // The fields are structurally required, but their values may be empty when no local
+            // metadata row exists; import then creates a placeholder with those values.
             pkg.repositories.map { WireRepoRef(it.repoId, it.owner, it.name, it.url) }, shipped,
             external.values.toList(), heads, emptyList())
     }
@@ -441,7 +442,12 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
     suspend fun importJson(text: String, targetUserId: Long): ImportSummary =
         importPackage(SyncPackageCodec.decodeBytes(text.toByteArray(Charsets.UTF_8)), targetUserId)
 
-    /** Applies a previously computed plan transactionally. Used by tests to force a rollback. */
+    /**
+     * Retained for schema-rejection and forced-rollback tests; current source has no production
+     * callers. It applies a caller-supplied plan through the legacy recorder and is not the
+     * production import path. Production importPackage plans with SyncEventMerge and uses
+     * eventRecorder.eventImport.
+     */
     internal suspend fun applyPlan(pkg: SyncPackage, plan: MergePlan, targetUserId: Long): ImportSummary {
         requireSchemaThree(pkg)
         requireEventPathUsable(pkg)
@@ -467,8 +473,10 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
     /**
      * Stage 4 targeted corrections: a schema-3 package whose records and event graph disagree
      * (a filtered, reshaped or otherwise unusable event path) is rejected before any
-     * transaction. Reaching this rejection instead of a [MergePlan] proves the legacy
-     * [SyncMergePlanner] was never routed for the package; nothing is written either way.
+     * transaction. On production preview/importPackage, reaching this rejection instead of a
+     * [MergePlan] proves the legacy [SyncMergePlanner] was not routed for the package. The
+     * test-only [applyPlan] helper accepts an already-supplied plan and is not a production
+     * planning path; nothing is written by the rejection.
      */
     private fun requireEventPathUsable(pkg: SyncPackage) {
         if (!eventPathUsable(pkg)) throw SyncRejectException(

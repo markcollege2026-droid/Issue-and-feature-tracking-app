@@ -46,7 +46,8 @@
 - **Schema 1 and schema 2 packages are rejected.** No compatibility import path remains, on any
   entry point: file decoding (`SyncPackageV3Codec.decodeAny`, `SyncPackageCodec.decode`,
   `SyncPackageCodec.decodeBytes`), the JSON convenience APIs (`previewJson`, `importJson`), and
-  the in-memory APIs (`preview`, `importPackage`, `applyPlan`). The in-memory gate
+  the in-memory APIs (`preview`, `importPackage`, and the internal test-only `applyPlan` helper;
+  see §9.3). The in-memory gate
   (`requireSchemaThree`) rejects any package without an attached event graph or without the
   schema-3 carrier version **before any transaction, plan, or write**.
 - **Default export must produce a valid schema-3 package or fail safely.** `exportPackage`
@@ -92,29 +93,34 @@
 
 **Decisions and implemented behavior**
 
-- Schema-3 packages carry the required repository identity and metadata: **immutable repository
-  ID, owner, name, and URL**, as the mandatory wire type
-  `WireRepoRef(repoId, owner, name, url)` — no defaulted/omitted fields. A document that omits
-  repository metadata is malformed and rejected (audit finding 2: files previously dropped
-  owner/name/url, producing blank placeholders).
+- **Repository ID is the stable identity.** Within a GitHub account, `(userId, repoId)` is the
+  stable scoped identity. Schema-3 packages carry a repository reference with structurally required
+  wire fields `WireRepoRef(repoId, owner, name, url)` — no omitted fields. A document that omits
+  any field is malformed and rejected. Owner, name and URL are descriptive metadata, not identity:
+  their values may be empty when local repository metadata is unavailable. The in-memory
+  `SyncRepoRef` likewise defaults those descriptive values to empty strings.
 - **Validation** (`SyncPackageV3Codec.validate`): repository ID must be positive; IDs must be
   unique; the list must be in strictly ascending ID order (canonical form, byte-stable
-  round-trips); owner/name/url must each fit `SYNC_MAX_TEXT` (500,000). Rejections are explicit:
+  round-trips); owner/name/url must each fit `SYNC_MAX_TEXT` (500,000). Validation bounds these
+  strings but does not require them to be nonblank. Rejections are explicit:
   *"invalid repository identifier"*, *"lists the same repository twice"*, *"lists repositories
   out of order"*, *"oversized repository metadata"*. A pre-scan rejects a `repositories` key
   that fails structural decoding before typed decoding.
 - **Canonicalization:** the repository list is serialized in ascending-ID order, so equivalent
   packages encode identically (deterministic encoding).
-- **Decode reconstructs the exact metadata** from the file. On import, a repository absent
-  locally is created as a **correctly populated placeholder** (`Repo` row with the file's
-  owner/name/url) — never an empty or ambiguous identity.
-- **Richer local metadata is never overwritten:** the import guard only saves a repo row when
-  none exists (`if (existing == null)`); imported names/URLs are untrusted hints, and existing
-  GitHub-refreshed metadata remains authoritative.
+- **Decode and import:** decoding reconstructs the file's values exactly, including empty strings.
+  If a repository is absent locally, import creates a placeholder keyed by `(userId, repoId)` with
+  the file's owner/name/url values; those values can be blank, so the placeholder is not necessarily
+  fully populated. Export can therefore carry blank descriptive metadata when no local row supplies
+  them.
+- **Existing local metadata is not overwritten by an imported placeholder:** the import guard only
+  saves a repo row when none exists (`if (existing == null)`). An existing local row keeps its
+  metadata; imported names/URLs are untrusted hints. This is separate from any later GitHub refresh.
 
-**Consequence:** missing local repository data can no longer cause an incomplete or ambiguous
-package identity; the file itself is sufficient to rebuild repository identity on a fresh
-device (pinned by tests in §6).
+**Consequence / disposition:** missing local descriptive metadata cannot change repository-ID-based
+identity or import targeting. It can produce blank owner/name/url fields and a blank placeholder on a
+fresh device. This is a deferred display-quality limitation, not an identity or import-targeting
+defect, provided the implementation continues to enforce repository-ID-based targeting (see §9.5).
 
 ### 2.3 Identity and causal semantics
 
@@ -392,17 +398,17 @@ not GO for Stage 5.
 
 | Document | Conflicting Stage 4 statement(s) found | Action taken |
 |---|---|---|
-| `docs/stage-3-mutation-and-boundary-analysis.md` | "Production sync remains wire schema 2; no schema-3 import/export exists." and other pre-Stage-4 current-state claims | Top notice added; content preserved as historical Stage 3 record |
+| `docs/stage-3-mutation-and-boundary-analysis.md` | "Production sync remains wire schema 2; no schema-3 import/export exists." and other pre-Stage-4 current-state claims | Top notice added; content preserved as historical Stage 3 record; current import/test-helper distinction added |
 | `docs/sync-event-storage-contract.md` | "The application still imports and exports schema 1/2." | Top notice added; content preserved |
 | `docs/sync-event-persistence.md` | "The schema-2 exchange path remains available and unchanged as the legacy compatibility format."; "the error points at the schema-2 legacy export (D4-5), which remains available." | Top notice added; both current-state sentences corrected to the final behavior |
-| `docs/device-sync.md` | Residual legacy-path framing ("hash-based rules … describe the legacy schema-2 path"; "Schema-1 packages remain accepted…"; "Older schema-2 installations reject such files…"; "for schema-1/2 packages it compares content hashes") | Top notice added; those sentences corrected to the final behavior; historical envelope-shape reference retained with its existing annotation |
+| `docs/device-sync.md` | Residual legacy-path framing ("hash-based rules … describe the legacy schema-2 path"; "Schema-1 packages remain accepted…"; "Older schema-2 installations reject such files…"; "for schema-1/2 packages it compares content hashes") and an incorrect assumption that every imported placeholder is populated | Top notice added; those sentences corrected to the final behavior; repository metadata wording reconciled with §2.2/§9.5; historical envelope-shape reference retained with its existing annotation |
 | `docs/device-testing.md` | Automated-coverage claim listing "schema-1 compatibility" | Corrected to the schema-1/2-rejection coverage |
 | `README.md` | (Already corrected in the correction round; no conflict found) | Pointer to this record added |
-| `docs/sync-package-v3.md` | (Already corrected in the correction round; no conflict found) | Pointer to this record added |
+| `docs/sync-package-v3.md` | Repository metadata wording incorrectly implied a populated placeholder | Pointer to this record added; structural wire fields distinguished from potentially empty descriptive values |
 | `docs/stage-4-capacity-design-report.md` | (Consistent with final decisions) | Subordination pointer to this record added |
 
-No production code, tests, Room schema, protocol limits, or workflows were changed by this
-documentation task.
+No executable production code, tests, Room schema, protocol limits, or workflows were changed by
+this documentation task; source changes are limited to comments/KDoc.
 
 ### 8.2 External (untracked) planning documents — not in the repository
 
@@ -479,19 +485,29 @@ non-synthetic `*xport*` methods); both funnel into the hardened codec, and expor
 still surface as the existing user-facing `UserError` ("No export was created…"). No legacy
 export path exists anywhere.
 
-### 9.3 Finding B — unusable event paths rejected; no legacy merge routing (implemented)
+### 9.3 Finding B — unusable event paths rejected; no production legacy merge routing (implemented)
 
-- `preview`, `importPackage` and `applyPlan` now call a new `requireEventPathUsable` gate
-  **after** `requireSchemaThree` and **before any transaction**: a schema-3 package whose
-  records and event graph disagree (filtered/reshaped carriers, dropped heads) is rejected
-  with *"…records and event history disagree; it cannot be imported safely. Nothing was
-  changed."* — no `withTransaction` is entered, no partial write is possible.
-- The `else SyncMergePlanner.plan(...)` routing in `preview`/`importPackage` and the legacy
-  `eventRecorder.legacy` import branch are **removed**. `SyncMergePlanner` is now referenced
-  only by its own definition and its unit tests — production entry points can never route a
-  schema-3 package through it (or through any other legacy merge path). Reaching the
-  pre-transaction rejection *instead of* a `MergePlan` is what the rework test asserts, which
-  is the direct proof the legacy planner was not invoked.
+- `preview`, `importPackage` and the internal test helper `applyPlan` now call a new
+  `requireEventPathUsable` gate **after** `requireSchemaThree` and **before any transaction**: a
+  schema-3 package whose records and event graph disagree (filtered/reshaped carriers, dropped
+  heads) is rejected with *"…records and event history disagree; it cannot be imported safely.
+  Nothing was changed."* — no `withTransaction` is entered, no partial write is possible.
+- The legacy `SyncMergePlanner.plan(...)` routing in `preview`/`importPackage` and the legacy
+  `eventRecorder.legacy` import branch in production `importPackage` were removed. Production
+  `importPackage` computes its plan with `SyncEventMerge.plan` and applies it through
+  `applyPlanLocked` inside `eventRecorder.eventImport`; it does not call `applyPlan`.
+  `SyncMergePlanner` has no production call sites (its references are its definition, comments,
+  and unit tests).
+- **Entry-point audit:** `DeviceSyncService.applyPlan` is an `internal` helper with no production
+  callers. Source search finds its definition and two test calls: `DeviceSyncTest`
+  `schemaOneAndTwoPackagesAreRejectedByInMemoryApisWithoutWrites` (schema-1/2 rejection) and
+  `transactionFailureRollsBackAllChanges` (forced transaction rollback). It is retained only for
+  those tests, accepts a caller-supplied `MergePlan`, and still uses `eventRecorder.legacy`; it is
+  not the production import path and must not be used to bypass causal planning. The remaining
+  production `eventRecorder.legacy` call is `resolveConflict`, whose established conflict behavior
+  is unchanged. Reaching the pre-transaction rejection instead of a `MergePlan` in
+  `preview`/`importPackage` proves the legacy planner was not invoked on those production paths;
+  it is not a claim that every legacy recorder occurrence was removed.
 - **Synthetic revision/hash audit (no decision-logic change):** re-read `SyncEventMerge.plan`
   end-to-end. Merge relations come only from `SyncEventGraph.compare` over head event IDs,
   parent edges, canonical payload bytes (`contentEqual` is a payload digest comparison —
@@ -525,22 +541,24 @@ export path exists anywhere.
 
 **Question:** when a referenced repository has no local `Repo` row at export time, the export
 emits `SyncRepoRef(repoId, "", "", "")` (empty owner/name/url), and import materialises
-`Repo(userId, repoId, "", "", …, available=false)` placeholder rows.
+`Repo(userId, repoId, "", "", …, available=false)` placeholder rows. The owner/name/url wire
+fields remain structurally required; their values are the part that can be empty.
 
 **Assessment (verified in code):**
 - **Stable repository identity cannot be affected.** The `repos` table's primary key is
-  `(userId, id)` (`Models.kt`); `id` is the immutable GitHub repository ID. Owner, name and
-  URL are mutable display metadata (they even change on rename/transfer) and are not part of
-  any identity or uniqueness constraint anywhere in sync.
+  `(userId, id)` (`Models.kt`); `id` is the immutable GitHub repository ID. Within an account,
+  `(userId, repoId)` is the stable scoped identity. Owner, name and URL are mutable display
+  metadata (they even change on rename/transfer) and are not part of any identity or uniqueness
+  constraint anywhere in sync.
 - **Import targeting cannot be affected.** Every sync path keys by repository ID only:
   envelope scopes (`gitHubRepositoryId`), event sources, `validateEventGraphScope`
   (`repoId !in repoIds`), dependency ownership checks (`userId to repoId` pairs), and the
   placeholder lookup (`dao.repo(userId, ref.repoId)`). No name/owner-based matching exists in
   any sync path (verified by repository search).
-- **Wrong-repository application is impossible via this path.** An incoming empty owner/name
-  never overwrites an existing `Repo` row (import only creates the placeholder when no row
-  exists; existing rows are refreshed from GitHub metadata, never clobbered), and records
-  still land strictly by `(userId, repoId)`.
+- **Metadata alone cannot redirect application while targeting remains repository-ID-based.**
+  An incoming empty owner/name does not overwrite an existing `Repo` row (import only creates the
+  placeholder when no row exists); records still land strictly by `(userId, repoId)`. Any later
+  GitHub metadata refresh is separate from placeholder creation.
 
 **Disposition — deferred with no code change (as instructed):** this is a display/placeholder
 quality limitation, not an identity or targeting defect. **Limitation:** a repository that is

@@ -57,10 +57,11 @@ data class SyncPackageV3(
 
 /**
  * A repository reference on the schema-3 wire (owner policy 2026-12-23, defect A): the file
- * itself carries every declared repository's identity and metadata, so an importing device
- * with no matching local row materialises a correctly populated placeholder instead of blank
- * fields. Canonical form is strictly ascending [repoId]; every field is mandatory on the wire
- * (no defaults) — a document that omits any of them is malformed and rejected without writes.
+ * carries every declared repository's ID and descriptive metadata. Canonical form is strictly
+ * ascending [repoId]; every field is mandatory on the wire (no defaults), so a document that
+ * omits any field is malformed and rejected without writes. Owner, name and URL values may be
+ * empty when local metadata is unavailable; import can therefore create a placeholder with blank
+ * descriptive fields. Repository ID remains the stable identity.
  */
 @Serializable
 data class WireRepoRef(
@@ -164,8 +165,8 @@ object SyncPackageV3Codec {
             pkg.reconciliations.size > SYNC_V3_MAX_EVENTS)
             reject("This sync package has too many records or references.")
         // Defect A: each declared repository must carry valid, bounded metadata in canonical
-        // ascending-ID order so encoding is deterministic and the import side can rebuild an
-        // exactly-matching placeholder.
+        // ascending-ID order so encoding is deterministic. The descriptive values may be blank;
+        // import uses the declared values without making them part of repository identity.
         var lastRepoId = 0L
         val seenRepoIds = mutableSetOf<Long>()
         for (repo in pkg.repositories) {

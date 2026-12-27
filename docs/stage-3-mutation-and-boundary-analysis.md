@@ -118,8 +118,16 @@ and records the journaled keys — one event per changed record, then clears the
 | Editor and list | `createCategory`, `rename`, `merge`, `reorderCategories`, `reorderFeatures`, `save`, `bulk`, `delete`, `mark`, `saveBug`, `archiveBug` | `TrackerStore`, each wrapped in `eventRecorder.local` |
 | Publication | publish pre-send guard, rejection transition, success acknowledgement, `resetUnconfirmedPublish` | `TrackerStore`, three short coordinator transactions; the POST itself runs outside any transaction |
 | Refresh | `refreshIssues` → `linkPublishedIssue` (linked bugs only); `refreshRepos` and issue cache stay raw because they are auxiliary | `TrackerStore` |
-| Import and conflict | `preview`, `importPackage`, `applyPlan`, `resolveConflict` | `DeviceSync`, `eventRecorder.legacy` |
+| Import and conflict (historical Stage 3 inventory) | `preview`, `importPackage`, `applyPlan`, `resolveConflict` | `DeviceSync`; current-path distinction below |
 | Excluded | `sample` (user −1, excluded by the trigger condition), users, repos, cached issues, links, preferences, credentials, `sync_meta`/`sync_conflicts`/`sync_imports`/`sync_device`/`sync_state` | no events |
+
+> **Current Stage 4 entry-point note:** production `importPackage` plans with
+> `SyncEventMerge.plan` and applies through `applyPlanLocked` inside
+> `eventRecorder.eventImport`. The internal `applyPlan` helper has no production callers; it is
+> retained only for schema-rejection and rollback tests and
+> still uses `eventRecorder.legacy` with a caller-supplied plan. `resolveConflict` also retains the
+> established legacy recorder path. The table row above is historical, not a claim that every
+> import uses `eventRecorder.legacy`.
 
 Bypass prevention is enforced by `MainSourceScanTest` (MP10): canonical DAO write call sites may
 appear only in `TrackerStore.kt` and `DeviceSync.kt`, each allowlist entry carrying a written
