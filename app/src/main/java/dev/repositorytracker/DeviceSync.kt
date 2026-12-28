@@ -512,7 +512,8 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
         }
         return LocalSyncState(userId, records, tombstones,
             syncDao.conflictList(userId).map { it.conflictKey }.toSet(),
-            syncDao.imports(userId).map { it.packageId }.toSet())
+            syncDao.imports(userId).map { it.packageId }.toSet(),
+            syncDao.categoryAliases(userId).associate { it.remoteId to it.canonicalId })
     }
 
     private fun lineageFromEnvelope(envelope: SyncEnvelope): List<String> = retainAncestorHashes(
@@ -596,6 +597,13 @@ class DeviceSyncService @Inject constructor(private val db: TrackerDatabase) {
                 syncDao.saveMeta(meta.copy(revision = maxOf(meta.revision, envelope.revision),
                     baseRevision = envelope.revision, baseHash = skip.contentHash))
             }
+        }
+        if (plan.categoryAliases.isNotEmpty()) {
+            syncDao.saveCategoryAliases(plan.categoryAliases.map { (remoteId, canonicalId) ->
+                val category = syncDao.categoryById(canonicalId)
+                SyncCategoryAlias(remoteId, canonicalId,
+                    category?.userId ?: targetUserId, category?.repoId ?: 0)
+            })
         }
         val summary = ImportSummary(pkg.packageId, plan.additions.size, plan.updates.size,
             plan.deletionCount, plan.conflicts.size, plan.skipped.size, plan.problems.size)

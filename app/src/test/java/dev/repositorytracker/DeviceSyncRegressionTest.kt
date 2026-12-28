@@ -84,7 +84,7 @@ class DeviceSyncRegressionTest {
                 val dbName = "sync-regression-$label.db"
                 context.deleteDatabase(dbName)
                 val db = Room.databaseBuilder(context, TrackerDatabase::class.java, dbName)
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_9, MIGRATION_6_9, MIGRATION_7_9, MIGRATION_8_9).build()
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_9, MIGRATION_6_9, MIGRATION_7_9, MIGRATION_8_9, MIGRATION_9_10).build()
                 val device = Device(label, db)
                 devices += device
                 device.sync.setDeviceIdForTests("device-$label")
@@ -275,15 +275,39 @@ class DeviceSyncRegressionTest {
         assertEquals("Alpha", b.db.syncDao().categoryById(beta.id)!!.name)
     }
 
-    @Test fun differentCategoryIdsWithSameNameAreNotSilentlyMerged() = runBlocking {
+    @Test fun sameNameCategoriesAutoReconcileOnImport() = runBlocking {
+        // Interim two-phone behavior: "Timers" created independently on both devices is one
+        // category. Import proceeds, the local ID stays canonical, and incoming features are
+        // remapped onto it instead of the import blocking for manual review.
         val source = a.category("Timers")
+        val feature = a.feature(source)
         val target = b.category("Timers")
         val result = a.sendTo(b)
-        assertTrue(result.blocked)
+        assertFalse(result.blocked)
         assertTrue(source.id != target.id)
         assertNotNull(a.db.syncDao().categoryById(source.id))
-        assertNotNull(b.db.syncDao().categoryById(target.id))
+        assertEquals(listOf(target.id), b.dao.categories(USER).first().map { it.id })
         assertNull(b.db.syncDao().categoryById(source.id))
+        assertEquals(target.id, b.dao.feature(feature.id)!!.categoryId)
+        assertTrue(b.sync.openConflicts(USER).isEmpty())
+    }
+
+    @Test fun sameNameCategoryReconciliationConvergesBothDirections() = runBlocking {
+        val source = a.category("Timers")
+        a.feature(source)
+        val target = b.category("Timers")
+        b.feature(target)
+        a.sendTo(b)
+        b.sendTo(a)
+        // Repeated syncs in both directions must not duplicate the category or its features.
+        a.sendTo(b)
+        b.sendTo(a)
+        assertEquals(1, a.dao.categories(USER).first().size)
+        assertEquals(1, b.dao.categories(USER).first().size)
+        assertEquals(2, a.dao.features(USER).first().size)
+        assertEquals(2, b.dao.features(USER).first().size)
+        assertTrue(a.sync.openConflicts(USER).isEmpty())
+        assertTrue(b.sync.openConflicts(USER).isEmpty())
     }
 
     @Test fun featureDeletionWithLocalDependentsIsBlockedInsteadOfUnlinking() = runBlocking {

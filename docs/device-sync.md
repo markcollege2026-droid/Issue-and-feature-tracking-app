@@ -72,9 +72,13 @@ account) therefore does not create a new sync identity, duplicate repositories, 
 invalidate revision history. A package for a different GitHub user is rejected even if a repository
 name happens to match.
 
-Record identity is the existing local UUID for categories, features and bugs. Category names
-are not identity: independently created categories with the same name are not silently merged.
-Such a collision blocks the import and requires review. Tracked bugs may still reconcile by
+Record identity is the existing local UUID for categories, features and bugs. Categories also
+reconcile by scoped name (account + repository + kind + normalized name): a category created
+independently on both devices with the same name merges into the receiving device's existing
+category instead of blocking the import, incoming features are remapped onto it, and the
+remote-to-local ID mapping is remembered so a later rename or deletion of that category lands
+on the same record rather than duplicating it. Renaming a category into a name another local
+category already holds still blocks for review. Tracked bugs may still reconcile by
 scoped GitHub issue ID; schema-2 remapped ancestry has known limitations. A package may contain a
 new live record and an older tombstone with the same natural key. Older schema-2 installations
 reject such files as conflicting; upgrade the receiving installation before importing them.

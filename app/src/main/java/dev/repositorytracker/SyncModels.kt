@@ -85,6 +85,16 @@ data class SyncConflict(
     }
 }
 
+/**
+ * A same-name category created independently on another device, reconciled into the local
+ * category [canonicalId]. Persisted so later renames and deletions arriving under [remoteId]
+ * still land on the same local record instead of creating a duplicate.
+ */
+@Entity(tableName = "sync_category_aliases", indices = [Index(value = ["userId", "repoId"])])
+data class SyncCategoryAlias(
+    @PrimaryKey val remoteId: String, val canonicalId: String, val userId: Long, val repoId: Long
+)
+
 /** A successfully applied import. Failed or rejected imports are never recorded here. */
 @Entity(tableName = "sync_imports")
 data class SyncImport(
@@ -141,6 +151,10 @@ interface SyncDao {
     @Query("SELECT * FROM sync_imports WHERE gitHubUserId = :user ORDER BY importedAt DESC")
     fun importsFlow(user: Long): Flow<List<SyncImport>>
     @Upsert suspend fun saveImport(value: SyncImport)
+
+    @Query("SELECT * FROM sync_category_aliases WHERE userId = :user")
+    suspend fun categoryAliases(user: Long): List<SyncCategoryAlias>
+    @Upsert suspend fun saveCategoryAliases(values: List<SyncCategoryAlias>)
 
     @Query("SELECT * FROM sync_state WHERE id = 1") suspend fun state(): SyncStateRow?
     @Query("SELECT * FROM sync_state WHERE id = 1") fun stateFlow(): Flow<SyncStateRow?>
@@ -273,4 +287,19 @@ val MIGRATION_7_9 = object : Migration(7, 9) {
 
 val MIGRATION_8_9 = object : Migration(8, 9) {
     override fun migrate(db: SupportSQLiteDatabase) = dropEventSyncTables(db)
+}
+
+/** Version 9 to 10 adds the category alias table for same-name category reconciliation. */
+val MIGRATION_9_10 = object : Migration(9, 10) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `sync_category_aliases` (" +
+                "`remoteId` TEXT NOT NULL, `canonicalId` TEXT NOT NULL, " +
+                "`userId` INTEGER NOT NULL, `repoId` INTEGER NOT NULL, PRIMARY KEY(`remoteId`))"
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_sync_category_aliases_userId_repoId` " +
+                "ON `sync_category_aliases` (`userId`, `repoId`)"
+        )
+    }
 }

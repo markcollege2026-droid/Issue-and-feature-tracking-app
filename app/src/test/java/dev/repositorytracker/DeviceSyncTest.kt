@@ -125,7 +125,7 @@ class DeviceSyncTest {
         val name = "sync-test-$label.db"
         context.deleteDatabase(name)
         val db = Room.databaseBuilder(context, TrackerDatabase::class.java, name)
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_9, MIGRATION_6_9, MIGRATION_7_9, MIGRATION_8_9).build()
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_9, MIGRATION_6_9, MIGRATION_7_9, MIGRATION_8_9, MIGRATION_9_10).build()
         val device = Device(label, db, FakeVault(credential))
         devices += device
         runBlocking {
@@ -190,18 +190,20 @@ class DeviceSyncTest {
         a.addFeature(categoryA, "From A")
         val categoryB = b.addCategory()
         b.addFeature(categoryB, "From B")
-        // Equal names are not proof that two independently created categories are the
-        // same identity. The blocked file must not discard either device's local work.
-        val blocked = a.exportTo(b)
-        assertTrue(blocked.blocked)
-        assertEquals(setOf("From A"), a.featureTitles())
-        assertEquals(setOf("From B"), b.featureTitles())
-        b.store.rename(categoryB, "B timers")
+        // Same-name categories auto-reconcile: the import proceeds, both devices' features
+        // land in the one "Timers" category, and neither side's local work is discarded.
         val imported = a.exportTo(b)
         assertFalse(imported.blocked)
         assertEquals(setOf("From A", "From B"), b.featureTitles())
-        assertEquals(setOf("Timers", "B timers"), b.dao.categories(USER).first().map { it.name }.toSet())
+        assertEquals(setOf("Timers"), b.dao.categories(USER).first().map { it.name }.toSet())
         b.exportTo(a)
+        assertEquals(setOf("From A", "From B"), a.featureTitles())
+        assertEquals(setOf("Timers"), a.dao.categories(USER).first().map { it.name }.toSet())
+        // A later rename of the reconciled category propagates instead of duplicating it.
+        b.store.rename(categoryB, "B timers")
+        val renamed = b.exportTo(a)
+        assertFalse(renamed.blocked)
+        assertEquals(setOf("B timers"), a.dao.categories(USER).first().map { it.name }.toSet())
         assertEquals(setOf("From A", "From B"), a.featureTitles())
     }
 
@@ -527,7 +529,7 @@ class DeviceSyncTest {
         val name = "sync-migration.db"
         context.deleteDatabase(name)
         var db = Room.databaseBuilder(context, TrackerDatabase::class.java, name)
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_9, MIGRATION_6_9, MIGRATION_7_9, MIGRATION_8_9).build()
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_9, MIGRATION_6_9, MIGRATION_7_9, MIGRATION_8_9, MIGRATION_9_10).build()
         val category = Category(userId = USER, repoId = REPO, name = "Timers", nameKey = "Add:timers")
         val feature = Feature(userId = USER, repoId = REPO, categoryId = category.id, title = "Keep me", notes = "sentinel")
         val bug = Bug(userId = USER, repoId = REPO, title = "Keep bug", severity = "High")
@@ -540,7 +542,7 @@ class DeviceSyncTest {
         sqlite.version = 2
         db.close()
         db = Room.databaseBuilder(context, TrackerDatabase::class.java, name)
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_9, MIGRATION_6_9, MIGRATION_7_9, MIGRATION_8_9).build()
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_9, MIGRATION_6_9, MIGRATION_7_9, MIGRATION_8_9, MIGRATION_9_10).build()
         assertEquals(feature, db.dao().feature(feature.id))
         assertEquals(bug, db.dao().bug(bug.id))
         assertEquals(category, db.syncDao().categoryById(category.id))

@@ -140,7 +140,8 @@ interface TrackerDao {
 }
 
 @Database(entities = [User::class, Repo::class, Category::class, Feature::class, RemoteIssue::class, Bug::class, Link::class,
-    SyncRecordMeta::class, SyncTombstone::class, SyncConflict::class, SyncImport::class, SyncDeviceRow::class, SyncStateRow::class], version = 9)
+    SyncRecordMeta::class, SyncTombstone::class, SyncConflict::class, SyncImport::class, SyncDeviceRow::class, SyncStateRow::class,
+    SyncCategoryAlias::class], version = 10)
 abstract class TrackerDatabase : RoomDatabase() {
     abstract fun dao(): TrackerDao
     abstract fun syncDao(): SyncDao
